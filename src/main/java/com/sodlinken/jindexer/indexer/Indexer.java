@@ -44,6 +44,17 @@ public class Indexer {
      */
     public static final String INDEX_FORMAT_VERSION = "4";
 
+    /**
+     * index_metadata 中记录 AST 用法数据版本（symbol_usages）的键。
+     *
+     * 格式版本表只说明“数据库结构已经升级”，并不表示历史文件已经重新解析过。
+     * 旧索引升级时增量索引会因 SHA-1 未变而跳过所有文件，导致新表始终为空。
+     * 因此这里用独立标记：首次升级（包括 2.6.0 已把格式写为 4 但未回填的索引）
+     * 和以后任何改变用法数据语义的升级都必须完整重解析一次。
+     */
+    public static final String META_AST_USAGE_VERSION = "ast_usage_version";
+    public static final String AST_USAGE_VERSION = "1";
+
     /** index_metadata 中记录扫描范围指纹（ProjectScope#fingerprint）的键。 */
     public static final String META_SCOPE_FINGERPRINT = "scope_fingerprint";
 
@@ -129,6 +140,19 @@ public class Indexer {
             List<String> toDelete = new ArrayList<>();
             Map<String, String> sha1Cache = new ConcurrentHashMap<>();
 
+            // 结构升级不等于数据已经回填：格式版本变化，或 AST 用法版本尚未落账时，
+            // 即使源码 SHA-1 没变也必须重新解析每个文件。仅当上次升级完整成功
+            // （无解析错误）才写入新标记，下一次真正的增量索引才会恢复跳过未修改文件。
+            String indexedFormat = storage.getIndexMetadata(META_FORMAT_VERSION).orElse("");
+            String indexedUsageVersion = storage.getIndexMetadata(META_AST_USAGE_VERSION).orElse("");
+            boolean requiresFullParse = !INDEX_FORMAT_VERSION.equals(indexedFormat)
+                || !AST_USAGE_VERSION.equals(indexedUsageVersion);
+            if (requiresFullParse) {
+                log.info("检测到索引格式或用法数据需要升级（format={} → {}，AST 用法={} → {}），本轮完整重解析所有文件",
+                    indexedFormat.isEmpty() ? "未记录" : indexedFormat, INDEX_FORMAT_VERSION,
+                    indexedUsageVersion.isEmpty() ? "未记录" : indexedUsageVersion, AST_USAGE_VERSION);
+            }
+
             Set<String> currentFiles = ConcurrentHashMap.newKeySet();
             List<Path> allFiles = new ArrayList<>();
             allFiles.addAll(javaFiles);
@@ -154,7 +178,7 @@ public class Indexer {
                             String sha1 = Sha1Util.compute(file);
                             sha1Cache.put(relativePath, sha1);
                             FileMeta existing = existingMeta.get(relativePath);
-                            if (existing == null || !existing.sha1().equals(sha1)) {
+                            if (requiresFullParse || existing == null || !existing.sha1().equals(sha1)) {
                                 synchronized (toUpdate) {
                                     toUpdate.add(file);
                                 }
@@ -266,6 +290,10 @@ public class Indexer {
             storage.upsertIndexMetadata("last_indexed_commit", GitInfo.headCommit(projectRoot).orElse(""));
             // 标记索引数据格式版本，供健康度评估识别旧版本建立的索引
             storage.upsertIndexMetadata(META_FORMAT_VERSION, INDEX_FORMAT_VERSION);
+            // 只有完整解析成功且没有文件错误时才确认 AST 用法已回填
+            if (errors.isEmpty()) {
+                storage.upsertIndexMetadata(META_AST_USAGE_VERSION, AST_USAGE_VERSION);
+            }
             // 记录本次生效的扫描范围指纹，配置变化后健康度评估可识别需要重建
             storage.upsertIndexMetadata(META_SCOPE_FINGERPRINT, scope.fingerprint());
 

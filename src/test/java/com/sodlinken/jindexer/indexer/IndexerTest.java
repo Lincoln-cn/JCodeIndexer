@@ -141,6 +141,56 @@ class IndexerTest {
     }
 
     @Test
+    void formatUpgradeReparsesUnchangedFilesAndBackfillsAstUsages() throws Exception {
+        createUpgradeProbe();
+        assertTrue(indexer.index().updatedFiles() > 0);
+        assertTrue(storage.countSymbolUsages() > 0, "fresh format-4 index should contain AST usages");
+        assertEquals(Indexer.AST_USAGE_VERSION,
+            storage.getIndexMetadata(Indexer.META_AST_USAGE_VERSION).orElse(null));
+
+        // Simulate a true format-3 database reopened by an upgrader which only bumped
+        // the schema marker: source hashes are still present but the new table is empty.
+        try (var conn = db.getConnection().createStatement()) {
+            conn.executeUpdate("DELETE FROM symbol_usages");
+            conn.executeUpdate("DELETE FROM index_metadata WHERE key IN ('index_format_version','ast_usage_version')");
+        }
+
+        IndexResult upgraded = indexer.index();
+        assertTrue(upgraded.updatedFiles() > 0, "format upgrade must not skip unchanged source files");
+        assertTrue(storage.countSymbolUsages() > 0, "upgrade must backfill symbol_usages from AST");
+        assertEquals(Indexer.INDEX_FORMAT_VERSION,
+            storage.getIndexMetadata(Indexer.META_FORMAT_VERSION).orElse(null));
+        assertEquals(Indexer.AST_USAGE_VERSION,
+            storage.getIndexMetadata(Indexer.META_AST_USAGE_VERSION).orElse(null));
+
+        // Once the upgrade succeeded, normal incremental indexing remains incremental.
+        assertEquals(0, indexer.index().updatedFiles());
+    }
+
+    @Test
+    void alreadyMarkedFormat4ButMissingUsageBackfillStillForcesFullReparse() throws Exception {
+        createUpgradeProbe();
+        indexer.index();
+        assertTrue(storage.countSymbolUsages() > 0);
+
+        // 2.6.0 could persist format=4 without parsing unchanged files. Such a database
+        // looks new to the health checker, so the independent usage marker must repair it.
+        try (var conn = db.getConnection().createStatement()) {
+            conn.executeUpdate("DELETE FROM symbol_usages");
+            conn.executeUpdate("DELETE FROM index_metadata WHERE key = 'ast_usage_version'");
+        }
+        assertEquals(Indexer.INDEX_FORMAT_VERSION,
+            storage.getIndexMetadata(Indexer.META_FORMAT_VERSION).orElse(null));
+
+        IndexResult repaired = indexer.index();
+        assertTrue(repaired.updatedFiles() > 0, "missing AST backfill must force reparsing even when format already says 4");
+        assertTrue(storage.countSymbolUsages() > 0, "reparse should restore AST usage evidence");
+        assertEquals(Indexer.AST_USAGE_VERSION,
+            storage.getIndexMetadata(Indexer.META_AST_USAGE_VERSION).orElse(null));
+        assertEquals(0, indexer.index().updatedFiles());
+    }
+
+    @Test
     void indexDetectsFileChange() throws Exception {
         Path fooFile = createJavaFile("Foo.java", """
             package com.example;
@@ -618,6 +668,16 @@ class IndexerTest {
     }
 
     // ==================== Helper Methods ====================
+
+    private void createUpgradeProbe() throws Exception {
+        createJavaFile("UpgradeProbe.java", """
+            package com.example;
+            public class UpgradeProbe {
+                public String greet(String name) { return name; }
+                public String run() { return greet("world"); }
+            }
+            """);
+    }
 
     private Path createJavaFile(String fileName, String content) throws Exception {
         Path file = tempDir.resolve(fileName);

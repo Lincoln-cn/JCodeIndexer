@@ -10,6 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - **release 流水线 Docker 离线镜像资产**: 修复 `docker-image-*.tar.gz` 始终为空(20 字节)的问题 —— 构建输出改用 buildx `type=docker` 直接导出离线 tar(原 `docker save` 在 `docker-container` driver 下无法访问 buildkit 内的镜像)
 
+## [2.6.1] - 2026-12-19
+
+### Fixed
+- **旧索引升级必须真正回填 AST 用法**: 新增独立元数据 `ast_usage_version`。当索引格式版本变化或该标记缺失时，即使源码 SHA-1 未变、甚至 `index_format_version` 已被写成 4（2.6.0 升级过程中可能出现但 `symbol_usages` 仍为空），完整索引也会强制重新解析全部文件，写入 `symbol_usages` 后再记录标记。完整成功后的下一次增量索引仍会跳过未修改文件。修复从 2.3–2.5 或 2.6.0 升级后运行 `reindex` 却因旧哈希命中而只更新格式标记、引用仍回退 `code_references`、死代码仍显示 `usages_indexed=0` 的问题。
+
 ## [2.6.0] - 2026-12-19
 
 ### Added
