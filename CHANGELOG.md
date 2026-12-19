@@ -10,6 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - **release 流水线 Docker 离线镜像资产**: 修复 `docker-image-*.tar.gz` 始终为空(20 字节)的问题 —— 构建输出改用 buildx `type=docker` 直接导出离线 tar(原 `docker save` 在 `docker-container` driver 下无法访问 buildkit 内的镜像)
 
+## [2.6.2] - 2026-12-19
+
+### Fixed
+- **完整索引遇到无法归属的关联时不再写入非法外键**: `api_routes`、`bean_dependencies` 与 `test_mappings` 只有在能解析到真实符号时才写入，避免把 `-1`/`0` 哨兵写入严格外键列；`config_bindings` 的读取点在无法确定所属符号时保留文件与行号，并将可空的 `symbol_id` 写为 `NULL`。这修复了部分 Spring 项目在 2.6.1 的 AST 用法回填全量重建时，第二阶段因 `SQLITE_CONSTRAINT_FOREIGNKEY` 中断并残留部分新数据的回归。关联无法归属的索引项现在表达“位置已知、所属符号未知”，不再用虚构符号 ID 污染引用图。
+
 ## [2.6.1] - 2026-12-19
 
 ### Fixed

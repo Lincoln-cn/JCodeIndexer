@@ -1284,7 +1284,10 @@ public class StorageService implements AutoCloseable {
         String sql = "INSERT INTO config_bindings (symbol_id, config_key, field_name, binding_type, file_path, start_line) VALUES (?, ?, ?, ?, ?, ?)";
         try (PreparedStatement ps = db.getConnection().prepareStatement(sql)) {
             for (ConfigBinding b : bindings) {
-                ps.setLong(1, b.symbolId());
+                // 无法把读取点归属到具体符号时，extractor 用 0 表示未知；
+                // 数据库该列为可空外键，必须写 NULL 而不是不合法的 0。
+                if (b.symbolId() > 0) ps.setLong(1, b.symbolId());
+                else ps.setNull(1, Types.BIGINT);
                 ps.setString(2, b.configKey());
                 ps.setString(3, b.fieldName());
                 ps.setString(4, b.bindingType());

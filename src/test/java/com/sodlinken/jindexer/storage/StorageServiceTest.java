@@ -277,6 +277,21 @@ class StorageServiceTest {
     // ==================== Project Stats ====================
 
     @Test
+    void unresolvedConfigBindingKeepsFileLocationWithoutBreakingForeignKey() throws SQLException {
+        storage.insertConfigBindings(List.of(
+            new ConfigBinding(0, 0, "app.unknown", "value", "VALUE", "src/A.java", 12)
+        ));
+
+        List<ConfigBinding> bindings = storage.findConfigBindingsByPrefix("app.");
+        assertEquals(1, bindings.size());
+        assertEquals("src/A.java", bindings.get(0).filePath());
+        assertEquals(0, bindings.get(0).symbolId());
+        assertTrue(db.getConnection().prepareStatement(
+            "SELECT symbol_id FROM config_bindings WHERE config_key = 'app.unknown'")
+            .executeQuery().getObject(1) == null);
+    }
+
+    @Test
     void getProjectStats() throws SQLException {
         storage.insertSymbol(new Symbol(0, "a.java", 1, 10,
             Symbol.SymbolKind.CLASS, "A", "com.A", "", "", "", 1, ""));

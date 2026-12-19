@@ -570,10 +570,12 @@ public class Indexer {
                         break;
                     }
                 }
-                routesToInsert.add(new ApiRoute(0, symbolId, route.httpMethod(), route.path(),
-                    route.basePath(), route.methodPath(), relativePath, route.startLine()));
+                if (symbolId > 0) {
+                    routesToInsert.add(new ApiRoute(0, symbolId, route.httpMethod(), route.path(),
+                        route.basePath(), route.methodPath(), relativePath, route.startLine()));
+                }
             }
-            storage.insertApiRoutes(routesToInsert);
+            if (!routesToInsert.isEmpty()) storage.insertApiRoutes(routesToInsert);
         }
 
         // --- Bean 依赖 ---
@@ -599,11 +601,13 @@ public class Indexer {
                         break;
                     }
                 }
-                depsToInsert.add(new BeanDependency(0, beanSymbolId, dependsOnSymbolId,
-                    dep.dependsOnType(), dep.injectionType(), dep.fieldName(),
-                    relativePath, dep.startLine()));
+                if (beanSymbolId > 0) {
+                    depsToInsert.add(new BeanDependency(0, beanSymbolId, dependsOnSymbolId,
+                        dep.dependsOnType(), dep.injectionType(), dep.fieldName(),
+                        relativePath, dep.startLine()));
+                }
             }
-            storage.insertBeanDependencies(depsToInsert);
+            if (!depsToInsert.isEmpty()) storage.insertBeanDependencies(depsToInsert);
         }
 
         // --- 测试映射 ---
@@ -621,13 +625,15 @@ public class Indexer {
                         sourceSymbolId = s.id();
                     }
                 }
-                mappingsToInsert.add(new TestMapping(0,
-                    testSymbolId != null ? testSymbolId : 0,
-                    sourceSymbolId,
-                    mapping.testClassName(), mapping.sourceClassName(),
-                    mapping.mappingType(), relativePath));
+                // test_symbol_id 是 NOT NULL 外键；解析器可能给不出匹配的测试类符号，
+                // 此时不能写入哨兵 0，否则严格外键校验会让整批索引事务回滚。
+                if (testSymbolId != null && testSymbolId > 0) {
+                    mappingsToInsert.add(new TestMapping(0, testSymbolId, sourceSymbolId,
+                        mapping.testClassName(), mapping.sourceClassName(),
+                        mapping.mappingType(), relativePath));
+                }
             }
-            storage.insertTestMappings(mappingsToInsert);
+            if (!mappingsToInsert.isEmpty()) storage.insertTestMappings(mappingsToInsert);
         }
 
         // --- 块 diff ---
