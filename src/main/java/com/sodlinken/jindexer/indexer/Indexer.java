@@ -814,18 +814,22 @@ public class Indexer {
             newMap.put(e.key(), e);
         }
 
+        // config_entries 没有 (file_path, key) 唯一约束；值变更的旧 key 必须先删除，
+        // 否则重复插入旧行。YAML 空值会解析为 null，比较必须 null-safe。
         List<String> keysToDelete = new ArrayList<>();
-        for (String key : oldMap.keySet()) {
-            if (!newMap.containsKey(key)) {
-                keysToDelete.add(key);
-            }
-        }
-
         List<ConfigEntry> entriesToUpsert = new ArrayList<>();
         for (Map.Entry<String, ConfigEntry> entry : newMap.entrySet()) {
             ConfigEntry old = oldMap.get(entry.getKey());
-            if (old == null || !old.value().equals(entry.getValue().value())) {
+            if (old == null) {
                 entriesToUpsert.add(entry.getValue());
+            } else if (!java.util.Objects.equals(old.value(), entry.getValue().value())) {
+                keysToDelete.add(entry.getKey());
+                entriesToUpsert.add(entry.getValue());
+            }
+        }
+        for (String key : oldMap.keySet()) {
+            if (!newMap.containsKey(key) && !keysToDelete.contains(key)) {
+                keysToDelete.add(key);
             }
         }
 

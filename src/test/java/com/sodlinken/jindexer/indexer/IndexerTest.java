@@ -679,6 +679,53 @@ class IndexerTest {
             """);
     }
 
+    @Test
+    void writeConfigEntriesHandlesNullValuesAndReplacesChangedRows() throws Exception {
+        Path yml = createFile("application.yml", """
+            spring:
+              datasource:
+                password:
+                url: jdbc:mysql://localhost:3306/app
+            """);
+        IndexResult first = assertDoesNotThrow(() -> indexer.index());
+        assertTrue(first.errors().isEmpty(), first.errors().toString());
+        List<ConfigEntry> entries = storage.findConfigEntriesByFile("application.yml");
+        List<ConfigEntry> passwordRows = entries.stream()
+            .filter(e -> "spring.datasource.password".equals(e.key())).toList();
+        assertEquals(1, passwordRows.size(), entries.toString());
+        assertNull(passwordRows.get(0).value());
+
+        Files.writeString(yml, """
+            spring:
+              datasource:
+                password: s3cret
+                url: jdbc:mysql://localhost:3306/app
+            """);
+        IndexResult second = assertDoesNotThrow(() -> indexer.index());
+        assertTrue(second.errors().isEmpty(), second.errors().toString());
+        entries = storage.findConfigEntriesByFile("application.yml");
+        passwordRows = entries.stream()
+            .filter(e -> "spring.datasource.password".equals(e.key())).toList();
+        assertEquals(1, passwordRows.size(), "changed key must replace old row: " + passwordRows);
+        assertEquals("s3cret", passwordRows.get(0).value());
+        assertEquals(1, entries.stream().filter(e -> "spring.datasource.url".equals(e.key())).count());
+
+        Files.writeString(yml, """
+            spring:
+              datasource:
+                password:
+                url: jdbc:mysql://localhost:3306/app
+            """);
+        IndexResult third = assertDoesNotThrow(() -> indexer.index());
+        assertTrue(third.errors().isEmpty(), third.errors().toString());
+        entries = storage.findConfigEntriesByFile("application.yml");
+        passwordRows = entries.stream()
+            .filter(e -> "spring.datasource.password".equals(e.key())).toList();
+        assertEquals(1, passwordRows.size(), passwordRows.toString());
+        assertNull(passwordRows.get(0).value());
+        assertEquals(2, entries.size(), entries.toString());
+    }
+
     private Path createJavaFile(String fileName, String content) throws Exception {
         Path file = tempDir.resolve(fileName);
         Files.writeString(file, content);
