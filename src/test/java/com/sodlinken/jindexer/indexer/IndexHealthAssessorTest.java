@@ -219,6 +219,52 @@ class IndexHealthAssessorTest {
         assertEquals("", fixed.get("message"), fixed.toString());
     }
 
+    @Test
+    void completeIndexReportsAstUsageComplete() throws Exception {
+        writeApp();
+        indexer.index();
+
+        Map<String, Object> health = assessor.assess(false);
+        assertEquals("fresh", health.get("state"), health.toString());
+        assertEquals(Indexer.AST_USAGE_VERSION, health.get("ast_usage_version"), health.toString());
+        assertEquals(Boolean.TRUE, health.get("ast_usage_complete"), health.toString());
+        assertEquals(0, health.get("ast_usage_pending_files"), health.toString());
+        assertEquals(List.of(), health.get("ast_usage_pending_sample"), health.toString());
+    }
+
+    @Test
+    void missingAstUsageVersionIsStaleWithDedicatedDetection() throws Exception {
+        writeApp();
+        indexer.index();
+        deleteMetadata(Indexer.META_AST_USAGE_VERSION);
+
+        Map<String, Object> health = assessor.assess(false);
+        assertEquals("stale", health.get("state"),
+            "格式为当前版本但 AST 用法证据版本缺失时不能被误报为就绪: " + health);
+        assertEquals("ast_usage_missing", health.get("detection"), health.toString());
+        assertEquals(Boolean.FALSE, health.get("ast_usage_complete"), health.toString());
+        assertNull(health.get("ast_usage_version"), health.toString());
+        assertTrue(String.valueOf(health.get("message")).contains("AST 用法"), health.toString());
+        assertTrue(assessor.needsNotice(health));
+    }
+
+    @Test
+    void pendingAstUsageFailureFilesAreStaleAndReported() throws Exception {
+        writeApp();
+        indexer.index();
+        storage.upsertIndexMetadata(Indexer.META_AST_USAGE_VERSION, Indexer.AST_USAGE_VERSION);
+        storage.upsertIndexMetadata(Indexer.META_AST_USAGE_FAILED_FILES, "src/main/java/demo/App.java");
+
+        Map<String, Object> health = assessor.assess(false);
+        assertEquals("stale", health.get("state"), health.toString());
+        assertEquals("ast_usage_incomplete", health.get("detection"), health.toString());
+        assertEquals(Boolean.FALSE, health.get("ast_usage_complete"), health.toString());
+        assertEquals(1, health.get("ast_usage_pending_files"), health.toString());
+        assertEquals(List.of("src/main/java/demo/App.java"), health.get("ast_usage_pending_sample"), health.toString());
+        assertTrue(String.valueOf(health.get("message")).contains("降级为不确定"), health.toString());
+        assertTrue(assessor.needsNotice(health));
+    }
+
     // ==================== helpers ====================
 
     private Path writeApp() throws Exception {

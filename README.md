@@ -168,8 +168,8 @@ When running as an MCP server, Java Code Indexer exposes these tools:
 | `get_bean_dependencies` | Find Bean's dependencies (what it depends on) |
 | `get_bean_dependents` | Find Beans that depend on this Bean |
 | `find_related_tests` | Find test classes related to source code |
-| `reindex` | Trigger full re-indexing in the background; returns `status=accepted` + `job_id` immediately (no MCP timeout) |
-| `index_status` | Index statistics, freshness (`last_indexed_commit` vs `head_commit`, `changed_files`, `state`) and background job progress (`job.status/phase/current/total`) |
+| `reindex` | Trigger full re-indexing in the background; returns `status=accepted` + `job_id` immediately (no MCP timeout). The finished `job` reports `errors`, `warnings` and `ast_usage_pending_files` (Java files whose AST usage extraction failed and will be retried) |
+| `index_status` | Index statistics, freshness (`last_indexed_commit` vs `head_commit`, `changed_files`, `state`), AST usage evidence completeness (`ast_usage_version`, `ast_usage_expected_version`, `ast_usage_complete`, `ast_usage_pending_files`, `ast_usage_pending_sample`) and background job progress (`job.status/phase/current/total/errors/warnings/ast_usage_pending_files`) |
 | `search_symbols` | Advanced symbol search with kind/annotation filters |
 | `get_code_metrics` | Get code metrics (LOC, method/field count) for a class |
 | `list_modules` | List auto-discovered sub-modules (auto_discover mode) |
@@ -427,6 +427,17 @@ Notes:
   (`state == "fresh"` and not indexing), `empty_projects`, `stale_projects` and `indexing_projects`; `list_projects`
   exposes `ready` / `not_ready`. A project in `empty`/`unknown`/`stale` or with an indexing job is **not** ready —
   empty structural results from it must not be read as “nothing found in the code”.
+- **AST usage evidence completeness and retry (2.6.3)**: the indexer records `ast_usage_version` (expected `"1"`)
+  after every run once it has *attempted* AST usage extraction for all Java files, and records Java files that
+  failed extraction in `ast_usage_failed_files`. The next incremental or full index re-parses only those failed
+  files in addition to changed files, so one broken Java file no longer forces every index run to re-parse the
+  whole repository. When all failed files recover, the key is removed. `index_status`/`health` (including
+  `health.project_stats[]` and `list_projects` entries) expose `ast_usage_version`, `ast_usage_expected_version`,
+  `ast_usage_complete`, `ast_usage_pending_files` (count) and `ast_usage_pending_sample`. A missing version
+  reports `state:"stale"`, `detection:"ast_usage_missing"`; a version mismatch or pending files report
+  `state:"stale"`, `detection:"ast_usage_incomplete"`. An empty `symbol_usages` table on a healthy project is
+  **not** treated as incomplete. Java parser read/parse errors are aggregated into `IndexResult.errors` /
+  `job.errors`; non-Java parser errors go to `IndexResult.warnings` / `job.warnings`.
 
 ### Local Index Control Plane (HTTP, for editor/plugin panels)
 
@@ -684,11 +695,24 @@ candidates:
      non-public-API symbols (private/package-local) whose text scan is complete; public/protected API symbols are
      `medium` with `reason: "public_api_no_internal_usage"` (they may be used by other modules or consumers), and a
      missing or incomplete text scan also caps confidence at `medium`. There is no "confident absent" class.
+   - **Evidence completeness gate (2.6.3)** — before scoring, the detector checks whether AST usage evidence is
+     complete. If an index job is running for the project (`usage_status: "indexing"`), `ast_usage_version` is
+     missing (`"ast_usage_missing"`) or not the expected `"1"` (`"ast_usage_version_mismatch"`), or
+     `ast_usage_failed_files` is non-empty (`"ast_usage_pending_files"`), then `usage_status` is not `"complete"`,
+     `summary.usage_evidence_complete` is `false`, **no item enters `dead_code[]`**, and every candidate that would
+     otherwise have been reported is moved to `uncertain[]` with `reason: "usage_index_incomplete"` and
+     `confidence: "low"` (folded unless `include_uncertain: true`). The response also carries a top-level
+     `warning`, and `coverage` states that AST usage evidence is incomplete. When this happens the detector
+     invalidates the project's health cache so an immediately following `index_status` reflects the stale state. An empty
+     `symbol_usages` table alone never triggers this gate.
 
 - Output: `summary { total_candidates, uncertain_total, uncertain_by_reason, high_confidence, medium_confidence,
   scanned_symbols, java_unreferenced_symbols, include_fields, include_uncertain, uncertain_expanded, usages_indexed,
-  unresolved_usages, external_usages, returned, truncated }`, `dead_code[]`, optional `uncertain[]`, `excluded_by`,
-  `text_scan { performed, files_scanned, files_unreadable, complete }`, `coverage` and a `notice`. Each item carries
+  unresolved_usages, external_usages, usage_status, usage_evidence_complete, ast_usage_version,
+  ast_usage_expected_version, ast_usage_pending_files, returned, truncated }`, `dead_code[]`, optional `uncertain[]`,
+  `excluded_by`, `text_scan { performed, files_scanned, files_unreadable, complete }`, `coverage`, a `notice` and
+  (when evidence is incomplete) a `warning`. `usage_status` is one of `complete`, `indexing`, `ast_usage_missing`,
+  `ast_usage_version_mismatch`, `ast_usage_pending_files`. Each item carries
   `name`, `qualified_name`, `kind`, `file`, `line`, `reason`, `confidence`, `category`, `text_occurrences`,
   `resolution_bases`, `evidence { exact_usages, ambiguous_usages, test_usages, self_usages, annotation_string_mentions,
   unresolved_same_name_usages, resolution_bases, sample_locations }`, plus `is_field: true` for field candidates.

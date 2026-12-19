@@ -97,6 +97,11 @@ public final class IndexHealthAssessor {
             error.put("changed_paths_sample", List.of());
             error.put("scope_fingerprint", null);
             error.put("current_scope_fingerprint", null);
+            error.put("ast_usage_version", null);
+            error.put("ast_usage_expected_version", Indexer.AST_USAGE_VERSION);
+            error.put("ast_usage_complete", false);
+            error.put("ast_usage_pending_files", null);
+            error.put("ast_usage_pending_sample", List.of());
             error.put("detection", "error");
             error.put("message", "无法评估索引新鲜度: " + e.getMessage());
             return error;
@@ -126,6 +131,11 @@ public final class IndexHealthAssessor {
             out.put("changed_paths_sample", List.of());
             out.put("scope_fingerprint", null);
             out.put("current_scope_fingerprint", null);
+            out.put("ast_usage_version", null);
+            out.put("ast_usage_expected_version", Indexer.AST_USAGE_VERSION);
+            out.put("ast_usage_complete", false);
+            out.put("ast_usage_pending_files", null);
+            out.put("ast_usage_pending_sample", List.of());
             out.put("detection", "config_error");
             out.put("message", "扫描范围配置非法：" + e.getMessage()
                 + "。当前沿用上一次有效配置；修正配置后再重建索引，此期间索引结果可能不可信。");
@@ -143,6 +153,17 @@ public final class IndexHealthAssessor {
         if (formatVersion != null && formatVersion.isBlank()) formatVersion = null;
         String storedScopeFingerprint = storage.getIndexMetadata(Indexer.META_SCOPE_FINGERPRINT).orElse(null);
         if (storedScopeFingerprint != null && storedScopeFingerprint.isBlank()) storedScopeFingerprint = null;
+        String astUsageVersion = storage.getIndexMetadata(Indexer.META_AST_USAGE_VERSION).orElse(null);
+        if (astUsageVersion != null && astUsageVersion.isBlank()) astUsageVersion = null;
+        List<String> astUsagePending = new ArrayList<>();
+        String storedPending = storage.getIndexMetadata(Indexer.META_AST_USAGE_FAILED_FILES).orElse("");
+        if (storedPending != null) {
+            for (String part : storedPending.split("\n")) {
+                String p = part.trim();
+                if (!p.isEmpty()) astUsagePending.add(p);
+            }
+        }
+        boolean astUsageComplete = Indexer.AST_USAGE_VERSION.equals(astUsageVersion) && astUsagePending.isEmpty();
 
         ProjectScope scope = ProjectScope.forIndex(root, config);
         String currentScopeFingerprint = scope.fingerprint();
@@ -163,6 +184,12 @@ public final class IndexHealthAssessor {
         out.put("changed_paths_sample", List.of());
         out.put("scope_fingerprint", storedScopeFingerprint);
         out.put("current_scope_fingerprint", currentScopeFingerprint);
+        out.put("ast_usage_version", astUsageVersion);
+        out.put("ast_usage_expected_version", Indexer.AST_USAGE_VERSION);
+        out.put("ast_usage_complete", astUsageComplete);
+        out.put("ast_usage_pending_files", astUsagePending.size());
+        out.put("ast_usage_pending_sample", astUsagePending.size() > MAX_CHANGED_SAMPLE
+            ? new ArrayList<>(astUsagePending.subList(0, MAX_CHANGED_SAMPLE)) : astUsagePending);
         out.put("detection", "mtime");
         out.put("message", "");
 
@@ -185,6 +212,31 @@ public final class IndexHealthAssessor {
                 + "，当前为 " + Indexer.INDEX_FORMAT_VERSION
                 + "），缺少条件装配、配置绑定、方法引用调用边与 AST 用法（symbol_usages）等数据；相关查询为空不代表不存在。"
                 + "请调用 reindex 完整重建一次（增量索引不会补齐这些数据）。");
+            return out;
+        }
+
+        // 2.5 AST 用法证据回填状态：格式已是当前版本，但用法版本缺失/不匹配，或上次索引有 Java 文件提取失败。
+        // 这两种情况下 detect_dead_code 的证据不完整，会降级为 uncertain；健康度也必须如实报告 stale。
+        if (!Indexer.AST_USAGE_VERSION.equals(astUsageVersion)) {
+            out.put("state", "stale");
+            out.put("detection", "ast_usage_missing");
+            out.put("changed_files", null);
+            out.put("changed_paths_sample", List.of());
+            out.put("message", "索引缺少 AST 用法证据版本（ast_usage_version="
+                + (astUsageVersion == null ? "缺失" : astUsageVersion) + "，期望 " + Indexer.AST_USAGE_VERSION
+                + "）：find_references / detect_dead_code 的 AST 用法证据未回填或不完整，"
+                + "detect_dead_code 不会给出确定性的未使用结论。请调用 reindex 完成一次 AST 用法回填。");
+            return out;
+        }
+        if (!astUsagePending.isEmpty()) {
+            out.put("state", "stale");
+            out.put("detection", "ast_usage_incomplete");
+            out.put("changed_files", null);
+            out.put("changed_paths_sample", List.of());
+            String sample = String.join("、", astUsagePending.subList(0, Math.min(3, astUsagePending.size())));
+            out.put("message", "上次索引有 " + astUsagePending.size() + " 个 Java 文件的 AST 用法提取失败（如 " + sample
+                + "）：这些文件的引用证据不完整，detect_dead_code 的结论已降级为不确定。"
+                + "请查看索引 errors 并修复解析问题后调用 reindex；增量索引会定向重试这些文件。");
             return out;
         }
 

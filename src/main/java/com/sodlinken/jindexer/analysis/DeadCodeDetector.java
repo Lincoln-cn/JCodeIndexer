@@ -5,6 +5,7 @@ import com.sodlinken.jindexer.model.Call;
 import com.sodlinken.jindexer.model.Reference;
 import com.sodlinken.jindexer.model.Symbol;
 import com.sodlinken.jindexer.model.SymbolUsage;
+import com.sodlinken.jindexer.indexer.Indexer;
 import com.sodlinken.jindexer.storage.StorageService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -91,6 +92,15 @@ public class DeadCodeDetector {
      * @param includeFields 是否把字段也列入候选（默认 false：字段受序列化/注入/反射影响最大）
      */
     public Report analyze(boolean includeFields) throws SQLException {
+        return analyze(includeFields, false);
+    }
+
+    /**
+     * @param includeFields 是否把字段也列入候选（默认 false：字段受序列化/注入/反射影响最大）
+     * @param indexing      项目当前是否有后台索引任务进行中；为 true 时 AST 用法数据可能处于中间状态，
+     *                      证据视为不完整，原本的 dead_code 候选一律降级为 uncertain。
+     */
+    public Report analyze(boolean includeFields, boolean indexing) throws SQLException {
         List<Symbol> allSymbols = storage.listAllSymbols(Integer.MAX_VALUE);
         Map<Long, Set<String>> annotationsBySymbol = new HashMap<>();
         for (Annotation a : storage.findAnnotationsByNames(FrameworkRules.allAnnotations())) {
@@ -105,6 +115,26 @@ public class DeadCodeDetector {
         // ---- P1：索引格式 4 的 AST 用法（symbol_usages）在查询时由 UsageResolver 重算目标 ----
         List<SymbolUsage> allUsages = storage.findAllSymbolUsages();
         boolean usagesAvailable = !allUsages.isEmpty();
+        // ---- P2（2.6.3）：AST 用法证据完整性判定。证据未回填/部分文件失败/索引进行中时，
+        // 不能再把“没有查到使用”当成 high/medium 的 dead_code 结论，必须降级为 uncertain。----
+        String astUsageVersion = trimToNull(storage.getIndexMetadata(Indexer.META_AST_USAGE_VERSION).orElse(null));
+        List<String> astUsagePending = parsePendingFiles(
+            storage.getIndexMetadata(Indexer.META_AST_USAGE_FAILED_FILES).orElse(null));
+        // 注意：不能以“symbol_usages 为空”判定证据缺失——健康的项目可能确实没有任何用法记录
+        // （例如全是未被调用的私有/公开方法）。是否完成回填以 ast_usage_version + 待重试文件为准。
+        String usageStatus;
+        if (indexing) {
+            usageStatus = "indexing";
+        } else if (astUsageVersion == null) {
+            usageStatus = "ast_usage_missing";
+        } else if (!Indexer.AST_USAGE_VERSION.equals(astUsageVersion)) {
+            usageStatus = "ast_usage_version_mismatch";
+        } else if (!astUsagePending.isEmpty()) {
+            usageStatus = "ast_usage_pending_files";
+        } else {
+            usageStatus = "complete";
+        }
+        boolean usageEvidenceComplete = "complete".equals(usageStatus);
         UsageResolver.Result usageResult = new UsageResolver(allSymbols, allUsages).resolveAll();
         Map<String, Integer> unresolvedByName = new HashMap<>();
         if (usagesAvailable) {
@@ -273,6 +303,10 @@ public class DeadCodeDetector {
             } else if (totalSelf > 0) {
                 info = uncertainInfo(sym, "self_reference_only", mentions, totalExact, totalAmbiguous, totalTest,
                         totalSelf, unresolvedSameName, resolutionBases, evidenceSamples, annotationStringMentions);
+            } else if (!usageEvidenceComplete) {
+                // 证据未回填/不完整：不给 high/medium 结论，降级为低置信不确定项
+                info = uncertainInfo(sym, "usage_index_incomplete", mentions, totalExact, totalAmbiguous, totalTest,
+                        totalSelf, unresolvedSameName, resolutionBases, evidenceSamples, annotationStringMentions);
             } else {
                 boolean apiSurface = isApiSurface(sym);
                 boolean scanComplete = textScan.complete() && structureComplete;
@@ -298,11 +332,29 @@ public class DeadCodeDetector {
         uncertain.sort(order);
 
         String coverage = buildCoverage(textScan, includeFields, usagesAvailable, allUsages.size(),
-                usageResult.unresolvedCount(), usageResult.externalCount());
+                usageResult.unresolvedCount(), usageResult.externalCount(),
+                usageStatus, astUsageVersion, astUsagePending.size());
         TextScanInfo textScanInfo = new TextScanInfo(textScan.performed, textScan.filesScanned, textScan.filesUnreadable, textScan.complete());
         return new Report(List.copyOf(candidates), Map.copyOf(excludedBy), scannedSymbols, javaUnreferenced,
                 candidates.size(), textScanInfo, coverage, List.copyOf(uncertain), Map.copyOf(uncertainByReason), uncertain.size(),
-                allUsages.size(), usageResult.unresolvedCount(), usageResult.externalCount());
+                allUsages.size(), usageResult.unresolvedCount(), usageResult.externalCount(),
+                usageStatus, astUsageVersion, astUsagePending.size(), usageEvidenceComplete);
+    }
+
+    private static String trimToNull(String value) {
+        if (value == null) return null;
+        String trimmed = value.trim();
+        return trimmed.isEmpty() ? null : trimmed;
+    }
+
+    private static List<String> parsePendingFiles(String stored) {
+        List<String> out = new ArrayList<>();
+        if (stored == null || stored.isBlank()) return out;
+        for (String part : stored.split("\n")) {
+            String p = part.trim();
+            if (!p.isEmpty() && !out.contains(p)) out.add(p);
+        }
+        return out;
     }
 
     private static boolean isSelfUsage(Symbol sym, SymbolUsage u) {
@@ -627,9 +679,19 @@ public class DeadCodeDetector {
     }
 
     private static String buildCoverage(TextScan textScan, boolean includeFields, boolean usagesAvailable,
-                                        int usagesIndexed, int unresolvedUsages, int externalUsages) {
+                                        int usagesIndexed, int unresolvedUsages, int externalUsages,
+                                        String usageStatus, String astUsageVersion, int astUsagePendingFiles) {
         StringBuilder sb = new StringBuilder();
         sb.append("死代码是“证据驱动”的疑似未使用候选清单，不是证明：");
+        if (!"complete".equals(usageStatus)) {
+            sb.append("⚠ AST 用法证据不完整（usage_status=").append(usageStatus)
+                    .append("，ast_usage_version=").append(astUsageVersion == null ? "缺失" : astUsageVersion)
+                    .append("，期望 ").append(Indexer.AST_USAGE_VERSION);
+            if (astUsagePendingFiles > 0) sb.append("，待重试 Java 文件 ").append(astUsagePendingFiles).append(" 个");
+            sb.append("）：没有 AST 用法证据不等于没有使用，原本会列为 dead_code 的符号已全部降级为 uncertain")
+                    .append("（reason=usage_index_incomplete, confidence=low），本结果不给出确定性未使用结论。")
+                    .append("请先查看 index_status 并调用 reindex 完成 AST 用法回填/修复解析错误后重试；");
+        }
         if (usagesAvailable) {
             sb.append("方法/字段/类型证据来自 symbol_usages（共 ").append(usagesIndexed)
                     .append(" 条 AST 用法，查询时按 receiver 类型与原参数个数解析为 exact/ambiguous）；unresolved=")
@@ -1101,6 +1163,10 @@ public class DeadCodeDetector {
             int uncertainCount,
             int usagesIndexed,
             int unresolvedUsages,
-            int externalUsages
+            int externalUsages,
+            String usageStatus,
+            String astUsageVersion,
+            int astUsagePendingFiles,
+            boolean usageEvidenceComplete
     ) {}
 }

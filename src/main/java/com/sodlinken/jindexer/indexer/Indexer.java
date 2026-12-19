@@ -54,6 +54,11 @@ public class Indexer {
      */
     public static final String META_AST_USAGE_VERSION = "ast_usage_version";
     public static final String AST_USAGE_VERSION = "1";
+    /**
+     * 上一次索引中 AST 用法提取失败的 Java 文件清单（换行分隔，相对路径）。
+     * 这些文件会在后续增量索引中被定向重试，而不必因为个别文件失败就让整仓永远全量重解析。
+     */
+    public static final String META_AST_USAGE_FAILED_FILES = "ast_usage_failed_files";
 
     /** index_metadata 中记录扫描范围指纹（ProjectScope#fingerprint）的键。 */
     public static final String META_SCOPE_FINGERPRINT = "scope_fingerprint";
@@ -141,12 +146,15 @@ public class Indexer {
             Map<String, String> sha1Cache = new ConcurrentHashMap<>();
 
             // 结构升级不等于数据已经回填：格式版本变化，或 AST 用法版本尚未落账时，
-            // 即使源码 SHA-1 没变也必须重新解析每个文件。仅当上次升级完整成功
-            // （无解析错误）才写入新标记，下一次真正的增量索引才会恢复跳过未修改文件。
+            // 即使源码 SHA-1 没变也必须重新解析每个文件。回填标记一旦写入（即使个别 Java 文件
+            // 提取失败，失败清单也会落账），后续索引只重试失败清单中的文件，不再整仓重解析。
             String indexedFormat = storage.getIndexMetadata(META_FORMAT_VERSION).orElse("");
             String indexedUsageVersion = storage.getIndexMetadata(META_AST_USAGE_VERSION).orElse("");
             boolean requiresFullParse = !INDEX_FORMAT_VERSION.equals(indexedFormat)
                 || !AST_USAGE_VERSION.equals(indexedUsageVersion);
+            // 上次回填时个别 Java 文件解析失败：只重试这些文件，不把整仓重新解析一遍。
+            Set<String> pendingUsageRetry = parseStoredFileList(
+                storage.getIndexMetadata(META_AST_USAGE_FAILED_FILES).orElse(""));
             if (requiresFullParse) {
                 log.info("检测到索引格式或用法数据需要升级（format={} → {}，AST 用法={} → {}），本轮完整重解析所有文件",
                     indexedFormat.isEmpty() ? "未记录" : indexedFormat, INDEX_FORMAT_VERSION,
@@ -178,7 +186,8 @@ public class Indexer {
                             String sha1 = Sha1Util.compute(file);
                             sha1Cache.put(relativePath, sha1);
                             FileMeta existing = existingMeta.get(relativePath);
-                            if (requiresFullParse || existing == null || !existing.sha1().equals(sha1)) {
+                            if (requiresFullParse || pendingUsageRetry.contains(relativePath)
+                                || existing == null || !existing.sha1().equals(sha1)) {
                                 synchronized (toUpdate) {
                                     toUpdate.add(file);
                                 }
@@ -218,6 +227,11 @@ public class Indexer {
             progress.onPhaseStart("解析文件", toUpdate.size());
 
             List<String> errors = Collections.synchronizedList(new ArrayList<String>());
+            // 非 Java 文件（Kotlin/Scala/Shell 等）的解析失败降级为告警：不影响索引返回，也不阻塞 AST 用法回填标记。
+            List<String> warnings = Collections.synchronizedList(new ArrayList<String>());
+            // Java 文件解析/用法提取失败：本轮仍写入 ast_usage_version，但把这些文件记为待重试，
+            // 后续索引只定向重试它们；期间健康度与 detect_dead_code 会把用法证据标为不完整。
+            Set<String> astUsagePendingFiles = ConcurrentHashMap.newKeySet();
             List<FileParseResult> parseResults = new ArrayList<>();
             AtomicInteger parsed = new AtomicInteger(0);
 
@@ -230,8 +244,14 @@ public class Indexer {
                             result = parseFile(projectRoot, file,
                                 sha1Cache.get(projectRoot.relativize(file).toString().replace("\\", "/")));
                         } catch (Exception e) {
-                            String relPath = projectRoot.relativize(file).toString();
-                            errors.add(relPath + ": " + e.getMessage());
+                            String relPath = projectRoot.relativize(file).toString().replace("\\", "/");
+                            String message = relPath + ": " + e.getMessage();
+                            if (isAstUsageSource(relPath)) {
+                                errors.add(message);
+                                astUsagePendingFiles.add(relPath);
+                            } else {
+                                warnings.add(message);
+                            }
                             log.warn("解析文件失败: {}", relPath, e);
                         } finally {
                             progress.onProgress("解析文件", parsed.incrementAndGet(), toUpdate.size());
@@ -245,6 +265,21 @@ public class Indexer {
                         if (r != null) parseResults.add(r);
                     } catch (Exception e) {
                         log.warn("等待解析任务完成失败", e);
+                    }
+                }
+            }
+            // 解析器（Java/Kotlin/Scala/Shell 等适配器）把失败记录在 ParseResult.errors 中而不是抛出：
+            // 这里汇总并按语言分类，避免 Java 解析失败被静默忽略、也避免非 Java 告警阻塞回填标记。
+            for (FileParseResult r : parseResults) {
+                if (r.parseErrors() == null || r.parseErrors().isEmpty()) continue;
+                String relPath = r.relativePath().replace("\\", "/");
+                for (String pe : r.parseErrors()) {
+                    String message = relPath + ": " + pe;
+                    if (isAstUsageSource(relPath)) {
+                        if (!errors.contains(message)) errors.add(message);
+                        astUsagePendingFiles.add(relPath);
+                    } else if (!warnings.contains(message)) {
+                        warnings.add(message);
                     }
                 }
             }
@@ -290,9 +325,18 @@ public class Indexer {
             storage.upsertIndexMetadata("last_indexed_commit", GitInfo.headCommit(projectRoot).orElse(""));
             // 标记索引数据格式版本，供健康度评估识别旧版本建立的索引
             storage.upsertIndexMetadata(META_FORMAT_VERSION, INDEX_FORMAT_VERSION);
-            // 只有完整解析成功且没有文件错误时才确认 AST 用法已回填
-            if (errors.isEmpty()) {
-                storage.upsertIndexMetadata(META_AST_USAGE_VERSION, AST_USAGE_VERSION);
+            // AST 用法回填语义（2.6.3 起）：
+            // - ast_usage_version 表示"已对当前版本的全部 Java 文件尝试提取 AST 用法"；
+            // - 个别 Java 文件提取失败不会再让标记永不落账（否则每次索引都会全量重解析），
+            //   而是记录到 ast_usage_failed_files，下次索引只重试这些文件；
+            // - 健康度 / detect_dead_code 会结合失败清单判断证据是否完整，不完整时不输出确定候选。
+            storage.upsertIndexMetadata(META_AST_USAGE_VERSION, AST_USAGE_VERSION);
+            if (astUsagePendingFiles.isEmpty()) {
+                storage.deleteIndexMetadata(META_AST_USAGE_FAILED_FILES);
+            } else {
+                List<String> sortedPending = new ArrayList<>(astUsagePendingFiles);
+                Collections.sort(sortedPending);
+                storage.upsertIndexMetadata(META_AST_USAGE_FAILED_FILES, String.join("\n", sortedPending));
             }
             // 记录本次生效的扫描范围指纹，配置变化后健康度评估可识别需要重建
             storage.upsertIndexMetadata(META_SCOPE_FINGERPRINT, scope.fingerprint());
@@ -307,11 +351,12 @@ public class Indexer {
                 totalFiles, toUpdate.size(), toDelete.size(),
                 stats[0], stats[1], stats[2], stats[3],
                 stats[5], stats[6],
-                durationMs, errors, maintenance
+                durationMs, errors, warnings, new ArrayList<>(astUsagePendingFiles), maintenance
             );
 
-            log.info("索引完成: 更新={} 删除={} 耗时={}ms 错误={} WAL清理={}",
-                toUpdate.size(), toDelete.size(), durationMs, errors.size(), maintenance.get("status"));
+            log.info("索引完成: 更新={} 删除={} 耗时={}ms 错误={} 告警={} AST用法待重试={} WAL清理={}",
+                toUpdate.size(), toDelete.size(), durationMs, errors.size(), warnings.size(),
+                astUsagePendingFiles.size(), maintenance.get("status"));
 
             return result;
         } finally {
@@ -350,7 +395,7 @@ public class Indexer {
                 chunks, List.of(), List.of(),
                 parsed.annotations(), parsed.apiRoutes(), parsed.beanDependencies(),
                 parsed.testMappings(), parsed.annotationRefs(), parsed.beanSources(),
-                configBindings, parsed.symbolUsages());
+                configBindings, parsed.symbolUsages(), parsed.errors());
         } else if (KotlinParserAdapter.isKotlinFile(fileName)) {
             ParseResult parsed = kotlinParser.parse(relativePath, filePath);
             String packageName = "";
@@ -366,7 +411,7 @@ public class Indexer {
                 parsed.symbols(), parsed.references(), parsed.calls(),
                 chunks, List.of(), List.of(),
                 List.of(), List.of(), List.of(), List.of(), List.of(), List.of(),
-                List.of(), List.of());
+                List.of(), List.of(), parsed.errors());
         } else if (ScalaParserAdapter.isScalaFile(fileName)) {
             ParseResult parsed = scalaParser.parse(relativePath, filePath);
             String packageName = "";
@@ -382,7 +427,7 @@ public class Indexer {
                 parsed.symbols(), parsed.references(), parsed.calls(),
                 chunks, List.of(), List.of(),
                 List.of(), List.of(), List.of(), List.of(), List.of(), List.of(),
-                List.of(), List.of());
+                List.of(), List.of(), parsed.errors());
         } else if (ShellParserAdapter.isShellFile(fileName)) {
             ParseResult parsed = shellParser.parse(relativePath, filePath);
             List<Chunk> chunks = chunker.chunkFile(relativePath, filePath, "");
@@ -390,30 +435,30 @@ public class Indexer {
                 parsed.symbols(), parsed.references(), parsed.calls(),
                 chunks, List.of(), List.of(),
                 List.of(), List.of(), List.of(), List.of(), List.of(), List.of(),
-                List.of(), List.of());
+                List.of(), List.of(), parsed.errors());
         } else if (PomParser.isPomFile(fileName)) {
             List<Dependency> deps = pomParser.parse(relativePath, filePath);
             return new FileParseResult(relativePath, fileName, sha1,
                 List.of(), List.of(), List.of(), List.of(), List.of(), deps,
                 List.of(), List.of(), List.of(), List.of(), List.of(), List.of(),
-                List.of(), List.of());
+                List.of(), List.of(), List.of());
         } else if (GradleParser.isGradleFile(fileName)) {
             List<Dependency> deps = gradleParser.parse(relativePath, filePath);
             return new FileParseResult(relativePath, fileName, sha1,
                 List.of(), List.of(), List.of(), List.of(), List.of(), deps,
                 List.of(), List.of(), List.of(), List.of(), List.of(), List.of(),
-                List.of(), List.of());
+                List.of(), List.of(), List.of());
         } else if (ConfigFileParser.isConfigFile(fileName)) {
             List<ConfigEntry> entries = configFileParser.parse(relativePath, filePath);
             return new FileParseResult(relativePath, fileName, sha1,
                 List.of(), List.of(), List.of(), List.of(), entries, List.of(),
                 List.of(), List.of(), List.of(), List.of(), List.of(), List.of(),
-                List.of(), List.of());
+                List.of(), List.of(), List.of());
         }
         return new FileParseResult(relativePath, fileName, sha1,
             List.of(), List.of(), List.of(), List.of(), List.of(), List.of(),
             List.of(), List.of(), List.of(), List.of(), List.of(), List.of(),
-            List.of(), List.of());
+            List.of(), List.of(), List.of());
     }
 
     /**
@@ -454,6 +499,22 @@ public class Indexer {
     private static String symbolIdentityKey(Symbol s) {
         String signature = s.signature() != null ? s.signature().trim() : "";
         return s.qualifiedName() + "|" + s.kind() + "|" + signature;
+    }
+
+    /** 只有 Java 文件参与 AST 用法（symbol_usages）提取；其它语言/配置的解析失败不阻塞回填标记。 */
+    private static boolean isAstUsageSource(String relativePath) {
+        return relativePath != null && relativePath.toLowerCase(java.util.Locale.ROOT).endsWith(".java");
+    }
+
+    /** 读取 metadata 中换行分隔的待重试文件清单（忽略空行）。 */
+    private static Set<String> parseStoredFileList(String stored) {
+        Set<String> out = new java.util.LinkedHashSet<>();
+        if (stored == null || stored.isBlank()) return out;
+        for (String part : stored.split("\n")) {
+            String p = part.trim();
+            if (!p.isEmpty()) out.add(p);
+        }
+        return out;
     }
 
     private void writeParsedFile(FileParseResult result) throws Exception {
@@ -814,8 +875,10 @@ public class Indexer {
             newMap.put(e.key(), e);
         }
 
-        // config_entries 没有 (file_path, key) 唯一约束；值变更的旧 key 必须先删除，
-        // 否则重复插入旧行。YAML 空值会解析为 null，比较必须 null-safe。
+        // 注意：config_entries 表对 (file_path, key) 没有唯一约束，insertConfigEntries 也是纯 INSERT。
+        // 因此"值发生变化的已有 key"必须先删除旧行（含旧库里可能存在的重复行）再插入新行，否则会留下陈旧/重复配置项。
+        // 旧库中 value IS NULL 的行是合法的（如空 volume、未加引号的 YAML on: 被解析为布尔键等），
+        // 比较必须 null-safe（报告 2026-12-19 P0：old.value().equals(...) 对旧 NULL 行抛 NPE）。
         List<String> keysToDelete = new ArrayList<>();
         List<ConfigEntry> entriesToUpsert = new ArrayList<>();
         for (Map.Entry<String, ConfigEntry> entry : newMap.entrySet()) {

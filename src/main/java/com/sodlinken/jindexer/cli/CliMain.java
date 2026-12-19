@@ -153,9 +153,18 @@ public class CliMain {
         CliProgressListener progress = new CliProgressListener(System.err);
         IndexResult result = indexer.index(progress);
 
+        if (!result.warnings().isEmpty()) {
+            System.out.println("Warnings (" + result.warnings().size() + "):");
+            result.warnings().forEach(w -> System.out.println("  - " + w));
+        }
         if (!result.errors().isEmpty()) {
             System.out.println("Errors (" + result.errors().size() + "):");
             result.errors().forEach(e -> System.out.println("  - " + e));
+            if (!result.astUsagePendingFiles().isEmpty()) {
+                System.out.println("AST usage will retry these Java files on next index ("
+                    + result.astUsagePendingFiles().size() + "):");
+                result.astUsagePendingFiles().forEach(f -> System.out.println("  - " + f));
+            }
             System.exit(1);
         }
 

@@ -2289,6 +2289,15 @@ public class StorageService implements AutoCloseable {
         }
     }
 
+    /** 删除一个索引元数据键（不存在时静默忽略）。 */
+    public void deleteIndexMetadata(String key) throws SQLException {
+        String sql = "DELETE FROM index_metadata WHERE key = ?";
+        try (PreparedStatement ps = db.getConnection().prepareStatement(sql)) {
+            ps.setString(1, key);
+            ps.executeUpdate();
+        }
+    }
+
     // ==================== Code Metrics ====================
 
     public void upsertCodeMetrics(CodeMetrics metrics) throws SQLException {

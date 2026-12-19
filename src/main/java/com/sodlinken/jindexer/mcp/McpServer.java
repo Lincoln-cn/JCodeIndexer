@@ -719,7 +719,7 @@ public class McpServer {
         toolsArray.add(createTool("detect_dead_code",
             "【死代码候选检测】只返回未被否证的候选，绝不是“死代码清单”。索引格式 4 起证据来自 symbol_usages：AST 提取的方法/字段/类型用法在查询时按 receiver 声明类型、同类/父类成员、参数个数解析为 exact 或 ambiguous；"
                 + "exact 生产使用直接排除（含接口/父类方法经子类型分派展开到覆盖方法，resolution_bases 标注 +subtype_dispatch）；ambiguous/仅测试/仅注解字符串提及/仅文本提及/仅自引用进入 uncertain 并附 resolution_bases（如 receiver_type、unique_name_overload、this_or_owner_type）。summary 给出 usages_indexed/unresolved_usages/external_usages；旧索引回退 calls 表。"
-                + "排除顺序：非 Java 源码/测试源码 → 接口与重写方法（@Override/实现/族谱）→ record/enum → Lombok 类与合成访问器 → 框架入口（规则数据化：@Bean/@Scheduled/@EventListener/@*Mapping/@ConfigurationProperties/@SpringBootApplication/@WebServlet/@ServerEndpoint/@KafkaListener/@JmsListener 等）→ 注入/持久化/配置绑定字段 → 默认折叠字段（include_fields=true 展开）。判定依据是结构化引用、AST symbol_usages、以及索引内 Java 源码的全仓词法扫描（先剥离注释、字符串与符号声明本身；注解实参字符串如 SpEL/EL 另行抽取为低置信线索）。已确认被引用/调用 → 已使用不列出；仅有模糊证据（仅测试引用、仅注解字符串提及 annotation_string_mention、仅文本提及、仅名称级调用、仅自身引用）→ 默认折叠的 uncertain（低置信，计 uncertain_total/uncertain_by_reason，include_uncertain=true 展开）；证据干净但为 public/protected API 面的符号 → medium（public_api_no_internal_usage），非 API 面（private/包级）→ high（no_usage_evidence，文本扫描不完整时降为 medium）。返回 confidence/evidence（含 annotation_string_mentions）/excluded_by/text_scan/coverage；不存在任何 confident-absent 类别；反射求值、动态代理、模板、跨模块/未索引源码不在覆盖范围内，删除前必须结合调用图 coverage、grep 与运行态复核。",
+                + "排除顺序：非 Java 源码/测试源码 → 接口与重写方法（@Override/实现/族谱）→ record/enum → Lombok 类与合成访问器 → 框架入口（规则数据化：@Bean/@Scheduled/@EventListener/@*Mapping/@ConfigurationProperties/@SpringBootApplication/@WebServlet/@ServerEndpoint/@KafkaListener/@JmsListener 等）→ 注入/持久化/配置绑定字段 → 默认折叠字段（include_fields=true 展开）。判定依据是结构化引用、AST symbol_usages、以及索引内 Java 源码的全仓词法扫描（先剥离注释、字符串与符号声明本身；注解实参字符串如 SpEL/EL 另行抽取为低置信线索）。已确认被引用/调用 → 已使用不列出；仅有模糊证据（仅测试引用、仅注解字符串提及 annotation_string_mention、仅文本提及、仅名称级调用、仅自身引用）→ 默认折叠的 uncertain（低置信，计 uncertain_total/uncertain_by_reason，include_uncertain=true 展开）；证据干净但为 public/protected API 面的符号 → medium（public_api_no_internal_usage），非 API 面（private/包级）→ high（no_usage_evidence，文本扫描不完整时降为 medium）。返回 confidence/evidence（含 annotation_string_mentions）/excluded_by/text_scan/coverage；不存在任何 confident-absent 类别；反射求值、动态代理、模板、跨模块/未索引源码不在覆盖范围内，删除前必须结合调用图 coverage、grep 与运行态复核。证据完整性门槛（2.6.3）：若索引正在后台更新、ast_usage_version 缺失/不匹配、或上次索引有 Java 文件 AST 用法提取失败（ast_usage_pending_files 非空），则 summary.usage_evidence_complete=false、usage_status 标出原因，原本的 dead_code 候选全部降级为 uncertain（reason=usage_index_incomplete, confidence=low），响应附带 warning，不给出确定性未使用结论；此时 index_status 也会报告 stale 且 detection=ast_usage_missing / ast_usage_incomplete。",
             deadCodeParams));
 
         // 29. find_circular_deps（循环依赖检测）
@@ -752,7 +752,7 @@ public class McpServer {
         indexStatusParams.put("job_id", Map.of("type", "string", "description", "reindex 返回的 job_id（可选；不传则返回该项目最近一次任务的状态）"));
         if (multiProject) indexStatusParams.put("project", projectParam);
         toolsArray.add(createTool("index_status",
-            "【索引状态】查看索引统计与新鲜度：last_indexed_at、last_indexed_commit、head_commit、changed_files、detection、state（empty|stale|fresh|unknown）、indexing、notice，以及后台索引任务 job 的 status/phase/current/total。审计前先调用本工具确认索引就绪：空索引或索引落后时，空结果不代表没有调用/引用。",
+            "【索引状态】查看索引统计与新鲜度：last_indexed_at、last_indexed_commit、head_commit、changed_files、detection、state（empty|stale|fresh|unknown）、indexing、notice，AST 用法证据完整性（ast_usage_version、ast_usage_complete、ast_usage_pending_files、ast_usage_pending_sample；detection 可为 ast_usage_missing / ast_usage_incomplete），以及后台索引任务 job 的 status/phase/current/total/errors/warnings/ast_usage_pending_files。审计前先调用本工具确认索引就绪：空索引、索引落后或 AST 用法证据不完整时，空结果不代表没有调用/引用。",
             indexStatusParams));
 
         // 25. search_symbols（增强符号搜索）
@@ -2407,7 +2407,14 @@ public class McpServer {
             && args.get("include_uncertain").getAsBoolean();
 
         var detector = new com.sodlinken.jindexer.analysis.DeadCodeDetector(storage, ctx.config().getProjectRoot());
-        var report = detector.analyze(includeFields);
+        boolean indexing = isProjectIndexing(projectName, ctx);
+        var report = detector.analyze(includeFields, indexing);
+        if (!report.usageEvidenceComplete()) {
+            // 检测到用法证据不完整（如版本元数据缺失/待重试文件）时，立即让健康度缓存失效，
+            // 避免随后的 index_status 仍返回 3 秒内缓存的 fresh 结果而与本次 warning 自相矛盾。
+            IndexHealthAssessor assessor = healthAssessors.get(projectName);
+            if (assessor != null) assessor.invalidate();
+        }
 
         java.util.List<com.sodlinken.jindexer.analysis.DeadCodeDetector.DeadCodeInfo> candidates = report.candidates();
         int highCount = (int) candidates.stream().filter(d -> DeadCodeDetector.CONFIDENCE_HIGH.equals(d.confidence())).count();
@@ -2430,6 +2437,11 @@ public class McpServer {
         summary.put("usages_indexed", report.usagesIndexed());
         summary.put("unresolved_usages", report.unresolvedUsages());
         summary.put("external_usages", report.externalUsages());
+        summary.put("usage_status", report.usageStatus());
+        summary.put("usage_evidence_complete", report.usageEvidenceComplete());
+        summary.put("ast_usage_version", report.astUsageVersion());
+        summary.put("ast_usage_expected_version", com.sodlinken.jindexer.indexer.Indexer.AST_USAGE_VERSION);
+        summary.put("ast_usage_pending_files", report.astUsagePendingFiles());
 
         Map<String, Object> textScan = new LinkedHashMap<>();
         textScan.put("performed", report.textScan().performed());
@@ -2446,6 +2458,21 @@ public class McpServer {
         out.put("excluded_by", report.excludedBy());
         out.put("text_scan", textScan);
         out.put("coverage", report.coverage());
+        if (!report.usageEvidenceComplete()) {
+            String why;
+            switch (report.usageStatus()) {
+                case "indexing" -> why = "项目索引正在后台更新，AST 用法数据可能处于中间状态";
+                case "ast_usage_missing" -> why = "索引缺少 ast_usage_version 元数据，AST 用法证据未回填";
+                case "ast_usage_version_mismatch" -> why = "ast_usage_version=" + report.astUsageVersion()
+                    + " 与当前期望 " + com.sodlinken.jindexer.indexer.Indexer.AST_USAGE_VERSION + " 不一致";
+                case "ast_usage_pending_files" -> why = "上次索引有 " + report.astUsagePendingFiles()
+                    + " 个 Java 文件的 AST 用法提取失败，增量索引会定向重试";
+                default -> why = "usage_status=" + report.usageStatus();
+            }
+            out.put("warning", "AST 用法证据不完整（usage_status=" + report.usageStatus() + "）：" + why
+                + "。没有用法证据不等于没有使用：dead_code 候选已全部降级为 uncertain（reason=usage_index_incomplete, confidence=low），"
+                + "请先查看 index_status 并完成 reindex/修复解析错误后再重新评估。");
+        }
         out.put("notice", "detect_dead_code 返回的是启发式候选，不是确定性结论：high/medium 仅表示在已索引源码中没有找到足以证明仍在使用的证据；"
             + "证据不足的符号单列在 uncertain（默认折叠，include_uncertain=true 展开）；注解字符串（SpEL/EL/类名等）中的同名标识符只作为低置信线索 annotation_string_mention，不计入 text_occurrences。反射求值、动态代理、模板、跨模块未索引调用方无法覆盖，删除前必须人工复核。");
         return out;
@@ -2650,6 +2677,9 @@ public class McpServer {
         notice.put("last_indexed_commit", health.get("last_indexed_commit"));
         notice.put("head_commit", health.get("head_commit"));
         notice.put("changed_files", health.get("changed_files"));
+        notice.put("ast_usage_version", health.get("ast_usage_version"));
+        notice.put("ast_usage_complete", health.get("ast_usage_complete"));
+        notice.put("ast_usage_pending_files", health.get("ast_usage_pending_files"));
         notice.put("message", noticeMessage(health, indexing));
         return notice;
     }
@@ -2684,6 +2714,9 @@ public class McpServer {
         target.put("changed_files", health.get("changed_files"));
         target.put("detection", health.get("detection"));
         target.put("index_format_version", health.get("index_format_version"));
+        target.put("ast_usage_version", health.get("ast_usage_version"));
+        target.put("ast_usage_complete", health.get("ast_usage_complete"));
+        target.put("ast_usage_pending_files", health.get("ast_usage_pending_files"));
         target.put("notice", noticeMessage(health, indexing));
         if (assessor.needsNotice(health)) {
             target.put("index_notice", buildIndexNotice(health, indexing));
@@ -2744,6 +2777,11 @@ public class McpServer {
         out.put("changed_paths_sample", health.get("changed_paths_sample"));
         out.put("detection", health.get("detection"));
         out.put("index_format_version", health.get("index_format_version"));
+        out.put("ast_usage_version", health.get("ast_usage_version"));
+        out.put("ast_usage_expected_version", health.get("ast_usage_expected_version"));
+        out.put("ast_usage_complete", health.get("ast_usage_complete"));
+        out.put("ast_usage_pending_files", health.get("ast_usage_pending_files"));
+        out.put("ast_usage_pending_sample", health.get("ast_usage_pending_sample"));
         out.put("notice", health.get("message"));
         out.put("health", health);
 

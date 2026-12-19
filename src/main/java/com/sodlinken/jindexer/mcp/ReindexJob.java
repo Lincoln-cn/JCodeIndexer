@@ -3,6 +3,7 @@ package com.sodlinken.jindexer.mcp;
 import com.sodlinken.jindexer.model.IndexResult;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -27,6 +28,9 @@ public class ReindexJob {
     private volatile Integer symbolsCount;
     private volatile Long durationMs;
     private volatile Map<String, Object> maintenance;
+    private volatile List<String> errors = List.of();
+    private volatile List<String> warnings = List.of();
+    private volatile List<String> astUsagePendingFiles = List.of();
 
     ReindexJob(String jobId, String project, String trigger) {
         this.jobId = jobId;
@@ -41,6 +45,9 @@ public class ReindexJob {
     public String status() { return status; }
     public long startedAt() { return startedAt; }
     public String error() { return error; }
+    public List<String> errors() { return errors; }
+    public List<String> warnings() { return warnings; }
+    public List<String> astUsagePendingFiles() { return astUsagePendingFiles; }
 
     /** queued 或 running 视为进行中 */
     public boolean isActive() {
@@ -66,6 +73,10 @@ public class ReindexJob {
         this.filesUpdated = result.updatedFiles();
         this.symbolsCount = result.symbolCount();
         this.maintenance = result.maintenance();
+        this.errors = result.errors() == null ? List.of() : List.copyOf(result.errors());
+        this.warnings = result.warnings() == null ? List.of() : List.copyOf(result.warnings());
+        this.astUsagePendingFiles = result.astUsagePendingFiles() == null
+            ? List.of() : List.copyOf(result.astUsagePendingFiles());
         this.durationMs = System.currentTimeMillis() - startedAt;
         this.phase = "done";
         this.finishedAt = System.currentTimeMillis();
@@ -97,6 +108,9 @@ public class ReindexJob {
         out.put("files_updated", filesUpdated);
         out.put("symbols_count", symbolsCount);
         out.put("maintenance", maintenance);
+        out.put("errors", errors);
+        out.put("warnings", warnings);
+        out.put("ast_usage_pending_files", astUsagePendingFiles);
         out.put("error", error);
         return out;
     }

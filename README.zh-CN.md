@@ -159,8 +159,8 @@ Options:
 | `get_bean_dependencies` | 查找 Bean 的依赖（它依赖哪些 Bean） |
 | `get_bean_dependents` | 查找依赖该 Bean 的其他 Bean |
 | `find_related_tests` | 查找与源代码相关的测试类 |
-| `reindex` | 在后台触发完整重建索引，立即返回 `status=accepted` 与 `job_id`（不会因全量索引耗时触发 MCP 超时） |
-| `index_status` | 获取当前索引状态与统计信息；支持 `job_id`，返回新鲜度（`last_indexed_commit` / `head_commit` / `changed_files` / `state`）与后台任务进度 |
+| `reindex` | 在后台触发完整重建索引，立即返回 `status=accepted` 与 `job_id`（不会因全量索引耗时触发 MCP 超时）；任务对象的 `errors`/`warnings`/`ast_usage_pending_files` 报告 Java 解析错误、非 Java 告警与 AST 用法待重试文件 |
+| `index_status` | 获取当前索引状态与统计信息；支持 `job_id`，返回新鲜度（`last_indexed_commit` / `head_commit` / `changed_files` / `state`）、AST 用法证据完整性（`ast_usage_version` / `ast_usage_expected_version` / `ast_usage_complete` / `ast_usage_pending_files` / `ast_usage_pending_sample`）与后台任务进度 |
 | `search_symbols` | 高级符号搜索，支持类型/注解过滤 |
 | `get_code_metrics` | 获取类的代码度量（代码行数、方法/字段数量） |
 | `list_modules` | 列出自动发现的所有子模块（auto_discover 模式） |
@@ -244,7 +244,10 @@ Options:
 - 文本扫描使用词法级标识符提取：先剥离注释、字符串、字符/文本块、import/package 语句与符号声明本身，剩余代码标识符只作为 `text_mention_only` 证据进入 `uncertain`，不再把候选直接排除。注解实参内的字符串字面量单独扫描并只作为更低优先级的 `annotation_string_mention` 线索（`text_occurrences` 不计数，`evidence.annotation_string_mentions` 计数）。字段默认折叠；`include_fields: true` 后才列为候选。
 - 输出：`summary`（含 `total_candidates`、`uncertain_total`、`uncertain_by_reason`、`high_confidence`、`medium_confidence`、`include_fields`、`include_uncertain`、`uncertain_expanded`、`usages_indexed`、`unresolved_usages`、`external_usages`、`returned`、`truncated`、`scanned_symbols`、`java_unreferenced_symbols`）、`dead_code[]`、可选 `uncertain[]`、`excluded_by`、`text_scan`、`coverage` 与 `notice`。每项含 `name`、`qualified_name`、`kind`、`file`、`line`、`reason`、`confidence`、`category`、`text_occurrences`、`resolution_bases`、`evidence { exact_usages, ambiguous_usages, test_usages, self_usages, annotation_string_mentions, unresolved_same_name_usages, resolution_bases, sample_locations }` 及字段候选的 `is_field: true`。`usages_indexed` 为参与判定的 AST 用法条数，`unresolved_usages` 为解析器未能解析的用法数，`external_usages` 为 receiver 属于外部/不可解析到项目代码的用法数。
 - 旧索引（无 `symbol_usages`）回退到 `calls` 表与存储引用作为正向证据，`coverage`/`notice` 会说明；重建到格式 4 后才具备按 receiver 类型/参数个数精确化的证据。
-- `coverage.complete` 恒为 `false`：反射、动态代理、SpEL、模板引擎、生成代码、未索引模块/被 gitignore 的调用方均不可见；`summary.truncated` 是本页之外被分页截断的候选数量。删除任何代码前必须结合 `find_references`、调用图 `coverage`、包含 ignored 文件的 `git grep` 与运行态复核。
+- `coverage` 是说明性字符串，始终声明静态覆盖不完整：反射、动态代理、SpEL、模板引擎、生成代码、未索引模块/被 gitignore 的调用方均不可见；`summary.truncated` 是本页之外被分页截断的候选数量。删除任何代码前必须结合 `find_references`、调用图 `coverage`、包含 ignored 文件的 `git grep` 与运行态复核。
+- **证据完整性门槛（2.6.3）**：判定前先检查 `usage_status`（优先级从高到低：`indexing` 后台索引进行中 / `ast_usage_missing` 缺少 `ast_usage_version` / `ast_usage_version_mismatch` 版本不符 / `ast_usage_pending_files` 存在失败的 Java 文件 / `complete`）。仅当 `usage_status: "complete"` 时才会输出 `dead_code[]` 候选；否则 `summary.usage_evidence_complete: false`、`dead_code[]` 为空，原本的候选全部进入默认折叠的 `uncertain[]`（`reason: "usage_index_incomplete"`、`confidence: "low"`），响应顶层附 `warning`，并使健康度缓存立即失效以便随后的 `index_status` 反映 stale。`summary` 新增 `usage_status`、`usage_evidence_complete`、`ast_usage_version`、`ast_usage_expected_version`、`ast_usage_pending_files`。仅 `symbol_usages` 为空不算证据缺失（健康项目可能确实没有任何用法）。
+
+**AST 用法版本与失败重试清单（2.6.3）**：每轮索引结束总是写入 `ast_usage_version`（期望值 `"1"`，表示已对当前全部 Java 文件**尝试**提取 AST 用法）；本轮仍解析/读取失败的 Java 文件（JSON 语法损坏、非法编码等）记入 `ast_usage_failed_files`（换行分隔相对路径）。后续增量/完整索引除哈希变化的文件外只重试该清单中的文件，不再整仓全量重解析；清单清空后恢复纯哈希增量。`IndexResult` 新增 `warnings` 与 `astUsagePendingFiles`，后台 `job` 新增 `warnings`、`ast_usage_pending_files`（`errors` 原本已有，现在包含 Java 解析器错误；非 Java 解析器错误进 `warnings`）。`index_status`/`health.project_stats[]`/`list_projects` 条目新增 `ast_usage_version`、`ast_usage_expected_version`、`ast_usage_complete`、`ast_usage_pending_files`、`ast_usage_pending_sample`；版本缺失报告 `state:"stale"`、`detection:"ast_usage_missing"`，版本不符或有待重试文件报告 `state:"stale"`、`detection:"ast_usage_incomplete"`。完整契约与插件适配指引见英文 [README.md](README.md) 与 `doc/plugin-integration-2.6.3.md`。
 
 ### 索引范围与 `.gitignore`
 

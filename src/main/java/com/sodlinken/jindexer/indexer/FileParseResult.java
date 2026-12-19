@@ -24,6 +24,8 @@ record FileParseResult(
     List<AnnotationRef> annotationRefs,
     List<BeanSource> beanSources,
     List<ConfigBinding> configBindings,
-    List<SymbolUsage> symbolUsages
+    List<SymbolUsage> symbolUsages,
+    /** 解析器自身报告的解析错误（不会作为异常抛出，需由 Indexer 汇总分类）。 */
+    List<String> parseErrors
 ) {
 }

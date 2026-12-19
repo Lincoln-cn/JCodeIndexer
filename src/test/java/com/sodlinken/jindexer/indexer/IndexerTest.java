@@ -286,6 +286,108 @@ class IndexerTest {
         assertEquals(1, result.totalFiles());
     }
 
+    // ==================== 2.6.3 ConfigEntry NULL 值 + AST 用法回填 ====================
+
+    @Test
+    void configEntryWithNullValueDoesNotFailIndexAndChangedKeysAreUpsertedWithoutDuplicates() throws Exception {
+        Path yml = createFile("application.yml", """
+            spring:
+              datasource:
+                password:
+                url: jdbc:mysql://localhost:3306/app
+            """);
+
+        // 1) 首次索引：password 为 NULL（YAML 空值）
+        IndexResult first = assertDoesNotThrow(() -> indexer.index());
+        assertTrue(first.errors().isEmpty(), first.errors().toString());
+        List<ConfigEntry> entries = storage.findConfigEntriesByFile("application.yml");
+        List<ConfigEntry> passwordRows = entries.stream()
+            .filter(e -> "spring.datasource.password".equals(e.key())).toList();
+        assertEquals(1, passwordRows.size(), "首次索引应有且仅有一条 password 行: " + entries);
+        assertNull(passwordRows.get(0).value(), "YAML 空值解析为 NULL，应可正常写入");
+
+        // 2) 旧 NULL → 新非 NULL：不得 NPE，且变更的 key 先删后插不留重复行
+        Files.writeString(yml, """
+            spring:
+              datasource:
+                password: s3cret
+                url: jdbc:mysql://localhost:3306/app
+            """, java.nio.charset.StandardCharsets.UTF_8);
+        IndexResult second = assertDoesNotThrow(() -> indexer.index());
+        assertTrue(second.errors().isEmpty(), second.errors().toString());
+        entries = storage.findConfigEntriesByFile("application.yml");
+        passwordRows = entries.stream()
+            .filter(e -> "spring.datasource.password".equals(e.key())).toList();
+        assertEquals(1, passwordRows.size(), "值变化后旧行必须删除，不能留下陈旧/重复配置项: " + passwordRows);
+        assertEquals("s3cret", passwordRows.get(0).value());
+        assertEquals(1, entries.stream().filter(e -> "spring.datasource.url".equals(e.key())).count(),
+            "未变化的 key 不应被重复插入: " + entries);
+
+        // 3) 旧非 NULL → 新 NULL：同样不得 NPE，并保持单行
+        Files.writeString(yml, """
+            spring:
+              datasource:
+                password:
+                url: jdbc:mysql://localhost:3306/app
+            """, java.nio.charset.StandardCharsets.UTF_8);
+        IndexResult third = assertDoesNotThrow(() -> indexer.index());
+        assertTrue(third.errors().isEmpty(), third.errors().toString());
+        entries = storage.findConfigEntriesByFile("application.yml");
+        passwordRows = entries.stream()
+            .filter(e -> "spring.datasource.password".equals(e.key())).toList();
+        assertEquals(1, passwordRows.size(), "非 NULL → NULL 后也应只保留一行: " + passwordRows);
+        assertNull(passwordRows.get(0).value());
+        assertEquals(2, entries.size(), "url 行应保留且不重复: " + entries);
+    }
+
+    @Test
+    void javaAstUsageFailureStillWritesVersionAndIsRetriedIncrementallyOnlyForFailedFiles() throws Exception {
+        createJavaFile("Good.java", """
+            package com.example;
+            public class Good {
+                public void used() {}
+                public void caller() { used(); }
+            }
+            """);
+        Path broken = createJavaFile("Broken.java", """
+            package com.example;
+            public class Broken { void broken( { } }
+            """);
+        // 用非法 UTF-8 字节让 JavaParserAdapter 读取失败并记录到 ParseResult.errors
+        // （JavaParser 对很多语法错误会有容错恢复，不一定会产生解析错误）
+        Files.write(broken, new byte[]{(byte) 0xFF, (byte) 0xFE, (byte) 0xFD, (byte) 0x80});
+
+        IndexResult first = indexer.index();
+        assertEquals(Indexer.AST_USAGE_VERSION,
+            storage.getIndexMetadata(Indexer.META_AST_USAGE_VERSION).orElse(null),
+            "个别 Java 文件解析失败不应让 ast_usage_version 永不落账（否则每次索引都会全量重解析）");
+        assertFalse(first.errors().isEmpty(), "Java 解析失败必须计入 errors: " + first.errors());
+        assertTrue(first.errors().stream().anyMatch(e -> e.contains("Broken.java")), first.errors().toString());
+        assertTrue(first.warnings().isEmpty(), "Java 错误不应进 warnings: " + first.warnings());
+        assertEquals(List.of("Broken.java"), first.astUsagePendingFiles());
+        assertEquals("Broken.java",
+            storage.getIndexMetadata(Indexer.META_AST_USAGE_FAILED_FILES).orElse(null));
+        assertFalse(storage.findAllSymbolUsages().isEmpty(), "健康文件（Good）的 AST 用法仍应写入");
+
+        // 再次索引：无文件变更时，只应定向重试上次失败的 Broken.java，而不是因为版本未写而全量重解析
+        IndexResult second = indexer.index();
+        assertEquals(1, second.updatedFiles(), "只应重试失败的 Java 文件: " + second.updatedFiles());
+        assertEquals(List.of("Broken.java"), second.astUsagePendingFiles());
+
+        // 修复 Broken.java 后：重试成功，pending 清单清空，错误与 pending 元数据都不再保留
+        Files.writeString(broken, """
+            package com.example;
+            public class Broken { void fixed() { } }
+            """, java.nio.charset.StandardCharsets.UTF_8);
+        IndexResult third = indexer.index();
+        assertTrue(third.errors().isEmpty(), third.errors().toString());
+        assertTrue(third.astUsagePendingFiles().isEmpty(), third.astUsagePendingFiles().toString());
+        assertTrue(storage.getIndexMetadata(Indexer.META_AST_USAGE_FAILED_FILES).isEmpty(),
+            "修复后应清除 ast_usage_failed_files");
+        assertEquals(Indexer.AST_USAGE_VERSION,
+            storage.getIndexMetadata(Indexer.META_AST_USAGE_VERSION).orElse(null));
+    }
+
     // ==================== POM Indexing Tests ====================
 
     @Test

@@ -10,6 +10,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - **release 流水线 Docker 离线镜像资产**: 修复 `docker-image-*.tar.gz` 始终为空(20 字节)的问题 —— 构建输出改用 buildx `type=docker` 直接导出离线 tar(原 `docker save` 在 `docker-container` driver 下无法访问 buildkit 内的镜像)
 
+## [2.6.3] - 2026-12-20
+
+### Fixed
+- **YAML 空值配置项导致完整索引在差分阶段崩溃**: `ConfigEntry.value()` 对空 YAML 键（如 `key:` 或 `key: null`）为 `null`，`Indexer.writeConfigEntries` 旧实现对已存在键调用 `old.value().equals(newValue)` 会抛 `NullPointerException`，完整 `reindex` 在写入符号等数据之后中止。现统一用 `Objects.equals` 做 null-safe 比较；对已存在但值变化（含变为 `null` 或从 `null` 变为非空）的键先删除旧行再插入新行——`config_entries` 没有 `(file_path, key)` 唯一约束，避免重复行累积；只在旧索引中存在、新解析结果中已不存在的键仍会被删除。由 `1f61a1f` 先行合入，本版发布一并带上。
+- **AST 用法回填后增量索引永久退化为全量重解析**: 2.6.1 的 `ast_usage_version` 只在“无任何解析错误”时落账；一旦仓库有个别 Java 文件解析失败（JSON 语法损坏、非法编码、解析器读取异常等），该标记永远缺失，之后每次 `index`/`reindex` 都通过 `requiresFullParse` 重解析所有文件。新增 `ast_usage_failed_files` 元数据（换行分隔的相对路径）：每轮索引结束时**总是**写入 `ast_usage_version`（表示已对当前全部 Java 文件尝试提取 AST 用法），同时把本轮仍提取失败的 Java 文件记入失败清单；后续索引只对哈希变化及失败清单中的文件重新解析，不再整仓重解析。失败清单为空时删除该键；上次失败但本轮已删除的文件自然从清单消失。非 Java 解析器的错误汇总为告警，不阻塞 AST 用法标记。
+- **解析错误被静默吞掉，`reindex` 只报告 `errors: []`**: `JavaParserAdapter.parse` 捕获的读取/解析异常原先只在内部列表记录、`Indexer.parseFile` 未汇总；现在 `FileParseResult` 携带解析器的 `parseErrors`，`Indexer` 将 Java 解析器错误并入 `IndexResult.errors`，并把 Kotlin/Scala/Shell/配置类解析器的错误并入新增的 `IndexResult.warnings`。后台任务 `reindex` 的 `job` 对象新增 `warnings` 与 `ast_usage_pending_files`（`errors` 原本已有）；CLI 汇总会在错误之外打印告警与 `ast_usage_pending_files`。
+- **AST 用法证据不完整时 `detect_dead_code` 不再给出确定候选**: `DeadCodeDetector.analyze(includeFields, indexing)` 在判定前评估证据完整性：索引正在后台更新、`ast_usage_version` 缺失或与期望值不一致、或失败重试清单非空时，`summary.usage_evidence_complete=false`；原本应进入 `dead_code[]` 的候选全部降级到默认折叠的 `uncertain[]`（`reason:"usage_index_incomplete"`、`confidence:"low"`），响应附带 `warning` 说明原因，不再输出确定性未使用结论。报告与响应新增 `usage_evidence_complete`、`usage_status`（`complete`/`indexing`/`ast_usage_missing`/`ast_usage_version_mismatch`/`ast_usage_pending_files`）、`ast_usage_version`、`ast_usage_pending_files`（数量）；`usageStatus` 的判定只依赖上述元数据，不把“健康项目的 `symbol_usages` 恰好为空”误判为不完整。
+- **索引状态与死代码门槛自相矛盾**: `index_status` / `health`（含 `health.project_stats[]`、`list_projects` 的条目）新增 `ast_usage_version`、`ast_usage_expected_version`、`ast_usage_complete`、`ast_usage_pending_files`、`ast_usage_pending_sample`；AST 用法未完成时索引 `state` 为 `stale`，`detection` 为 `ast_usage_missing` 或 `ast_usage_incomplete`，并给出提示。`detect_dead_code` 发现证据不完整时会使该项目健康度缓存立即失效，随后调用 `index_status` 不会因 3 秒缓存仍返回 `fresh`。
+
+### Changed
+- 版本升至 `2.6.3`；测试数增至 629（83 个测试类，新增 `DeadCodeCompletenessTest` 7 个、`McpDeadCodeCompletenessTest` 1 个，并为 `IndexerTest`、`IndexHealthAssessorTest` 增加回归用例，另含随 `1f61a1f` 合入的配置空值回归用例）。全量 `mvn -o test`：629 通过、0 失败/错误/跳过。
+- 文档同步：`README.md`、`README.zh-CN.md` 更新证据完整性门槛、AST 用法版本/失败重试清单、新增状态字段；新增 `doc/plugin-integration-2.6.3.md` 供插件侧适配。
+
 ## [2.6.2] - 2026-12-19
 
 ### Fixed
