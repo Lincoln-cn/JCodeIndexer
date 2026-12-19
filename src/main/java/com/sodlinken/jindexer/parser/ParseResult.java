@@ -20,10 +20,11 @@ public record ParseResult(
     List<AnnotationRef> annotationRefs,
     List<BeanSource> beanSources,
     CompilationUnit cu,
-    String[] lines
+    String[] lines,
+    List<SymbolUsage> symbolUsages
 ) {
     public static ParseResult empty() {
         return new ParseResult(List.of(), List.of(), List.of(), List.of(), List.of(),
-            List.of(), List.of(), List.of(), List.of(), List.of(), null, null);
+            List.of(), List.of(), List.of(), List.of(), List.of(), null, null, List.of());
     }
 }

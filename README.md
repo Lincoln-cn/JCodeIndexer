@@ -64,6 +64,8 @@ Supports 30+ annotations across major frameworks:
 | Type Hierarchy | Query complete class inheritance chains (parent/child relationships) |
 | Bean Dependencies | Extract `@Autowired`/`@Inject` injection relationships |
 | Test Coverage Mapping | Auto-associate test classes with source classes (e.g., `UserServiceTest` → `UserService`) |
+| Conditional Bean Evaluation | `find_conditional_beans` lists conditional Bean candidates and evaluates `@ConditionalOnProperty` under an assumed config (`config_overrides`) |
+| Config Key Tracing | `trace_config_key` links config definitions ↔ `@ConfigurationProperties` fields ↔ `@Value` / `Environment` reads |
 
 ---
 
@@ -139,22 +141,22 @@ No flags → start MCP server over stdio.
 
 ---
 
-## MCP Tools (26 tools)
+## MCP Tools (33 tools)
 
 When running as an MCP server, Java Code Indexer exposes these tools:
 
 | Tool | Description |
 |------|-------------|
 | `find_symbol` | Find symbols (class/method/field) by name, `*` wildcard supported |
-| `find_references` | Find all reference locations for a symbol |
-| `get_call_graph` | Method call graph — callers, callees, or both. Supports `filter` (all/project/jdk) and `limit` parameters |
-| `search_code` | Search symbol names and code content (FTS5 full-text) |
+| `find_references` | Find references with evidence: index format 4 resolves AST usages (`symbol_usages`) at query time, so each reference carries `ref_kind`, `receiver_type`, `arg_count`, `caller_symbol`, `resolution` (`exact`/`ambiguous`), `basis` and `scope` (`production`/`test`); overloads are narrowed by receiver type and argument count. Old indexes fall back to name-level `code_references` (`evidence_mode: "code_references"` + `notice`) |
+| `get_call_graph` | Method call graph — callers, callees, or both. Name-level edges for `this::method` references and calls inside lambdas, with `match_mode` / `coverage` / `notice`. Supports `filter` (all/project/jdk) and `limit` parameters |
+| `search_code` | Search indexed symbols/chunks **and workspace text files** (default `source:"all"`): plain substring, `*`/`?` wildcard, or Java regex; path `include`/`exclude`, offset/limit paging, `file:line` + column for text matches, `production`/`test` labels, `by_scope`, `sources` and `workspace_scan` scan statistics |
 | `get_file_info` | File details: symbols (with qualified_name), code chunks, call relationships |
 | `search_config` | Search config files (YAML / Properties / .env) |
 | `find_dependencies` | Search project dependencies (Maven / Gradle) |
-| `health` | Server health check with status and statistics |
-| `list_projects` | List indexed projects (multi-project mode only) |
-| `search_all_projects` | Search across all projects (multi-project mode) |
+| `health` | Server health check with status, per-project statistics + index readiness (`state`, `indexing`, `notice`, `index_notice`) and top-level `ready_projects` / `empty_projects` / `stale_projects` / `indexing_projects` |
+| `list_projects` | List projects with index readiness fields (`state`, `indexing`, `notice`, …) plus `ready` / `not_ready` counts (multi-project mode only) |
+| `search_all_projects` | Same engine and result structure as `search_code`, across projects (multi-project mode; same parameters, per-project `limit` default 10); unready projects carry `index_notice`, per-project failures appear in `errors` |
 | `find_implementations` | Find all classes implementing an interface |
 | `find_overrides` | Find all method overrides in subclasses |
 | `find_usages` | Find all usages of a field/variable |
@@ -166,16 +168,65 @@ When running as an MCP server, Java Code Indexer exposes these tools:
 | `get_bean_dependencies` | Find Bean's dependencies (what it depends on) |
 | `get_bean_dependents` | Find Beans that depend on this Bean |
 | `find_related_tests` | Find test classes related to source code |
-| `reindex` | Trigger re-indexing of the project |
-| `index_status` | Get current indexing status and statistics |
+| `reindex` | Trigger full re-indexing in the background; returns `status=accepted` + `job_id` immediately (no MCP timeout) |
+| `index_status` | Index statistics, freshness (`last_indexed_commit` vs `head_commit`, `changed_files`, `state`) and background job progress (`job.status/phase/current/total`) |
 | `search_symbols` | Advanced symbol search with kind/annotation filters |
 | `get_code_metrics` | Get code metrics (LOC, method/field count) for a class |
 | `list_modules` | List auto-discovered sub-modules (auto_discover mode) |
 | `find_bean_sources` | Find Bean definition sources (@Bean methods) |
-| `find_config_bindings` | Find @ConfigurationProperties bindings |
+| `find_config_bindings` | Find config bindings by key prefix (`config_prefix`): `@ConfigurationProperties` fields plus `@Value` and `Environment` reads |
+| `find_conditional_beans` | List conditional Bean candidates (`@ConditionalOnProperty`, `@ConditionalOnMissingBean`, `@Profile`, …) and evaluate them under `config_overrides` → `present` / `absent` / `unknown`. By default `unknown` is folded to a count; pass `include_unknown: true` to expand its details |
+| `trace_config_key` | Trace one config key end-to-end: YAML/Properties/.env definitions → `@ConfigurationProperties` / `@Value` / `Environment` reads, with `file:line` |
 | `complexity_report` | Get cyclomatic/cognitive complexity report |
-| `detect_dead_code` | Detect potentially dead code |
+| `detect_dead_code` | Evidence-based unused-symbol candidates: only symbols with **no** positive evidence are listed — confirmed-used ones (structured production references or exact AST/production-call usages) are dropped; ambiguous ones are folded into `uncertain` (separate from `dead_code`). Every item carries `confidence`, `reason`, `text_occurrences` and `evidence { exact_usages, ambiguous_usages, test_usages, self_usages, unresolved_same_name_usages, resolution_bases, sample_locations }`. Parameters: `include_uncertain` (default `false`), `include_fields` (default `false`) and the common output parameters below |
 | `find_circular_deps` | Detect circular dependencies between classes |
+
+### Unified result protocol (pagination, detail, field projection)
+
+The 25 list-returning MCP tools go through the same output shaper (`OutputShaper`), so callers do not need per-tool
+paging code. `search_code` keeps its own `offset`/`limit` slicing and only receives an additional top-level
+`pagination` block. `health`, `index_status`, `list_projects`, `list_modules`, `reindex`, `search_all_projects` and
+`find_route` (a single object) are returned unchanged.
+
+Common optional parameters (injected into the tool schemas of the shaped tools):
+
+| Parameter | Meaning |
+|-----------|---------|
+| `offset` | Zero-based start of the page, default `0`; invalid or negative values return a readable `参数无效: offset …` error |
+| `limit` | Page size, default per tool (most 20–50, `get_file_info` 200, `find_conditional_beans` 100) and clamped to `max`; when clamped the response carries `limit_clamped: true`. `detect_dead_code` allows up to 500. Non-positive or non-integer values return `参数无效: limit …` |
+| `detail` | `compact` (default) truncates string fields named `context` or `content` inside shaped list items to 160 chars and marks the item `context_truncated: true`; it also adds `hint_codes` derived from `notice`/`coverage` text (`index_empty`, `legacy_index`, `indexing`, `coverage_limited`, `name_based_match`, `see_notice`). `full` returns original values and no `hint_codes`. Not applied to `search_code` |
+| `fields` | Projection whitelist as a string array or comma-separated string, e.g. `fields: "name,file,line,confidence"`. Identity keys (`id`, `name`, `qualified_name`, `file`, `line`, `from_file`, `from_line`, `method`, `config_key`, `field_name`, `http_method`, `path`) are always kept. Unknown names fail fast with `invalid_fields: …` listing the available fields. Not applied to `search_code` |
+| `max_result_bytes` | Soft byte budget for the serialized list items (after projection), default from `config.yaml`'s root `max_result_bytes` (default `32768`; the loader clamps it to `1024..524288`). A per-call value must be an integer in `1024..524288`, otherwise a readable error is returned. At least one item per list page is always returned, so a page never stalls. Not applied to `search_code` |
+
+Response contract for shaped tools:
+
+- **Single-list tools** expose `total`, `offset`, `limit`, `returned`, `has_more`, `next_offset`, `stop_reason`
+  (and `limit_clamped: true` when clamped) at the top level. Pass `next_offset` as the next `offset` while
+  `has_more` is `true`. When the page is the last one, `has_more` is `false`, `next_offset` is `null` and
+  `stop_reason` is `null`. Otherwise `stop_reason` is `limit` (more pages by count) or `byte_budget` (stopped by
+  `max_result_bytes`).
+- **Multi-list tools** — `get_call_graph` (`callers`/`callees`), `detect_dead_code` (`dead_code` + `uncertain`
+  when expanded), `trace_config_key` (`config_entries`/`bindings`), `get_file_info`, `get_type_hierarchy` — keep the
+  same fields at the top level (top-level `next_offset` = `offset` + the smallest advance among lists that still
+  have more, so a byte-limited list is never skipped) and additionally return
+  `pagination: { <list>: { offset, limit, total, returned, has_more, next_offset, stop_reason } }` per active list.
+  Top-level `has_more` is true when any list has more; top-level `stop_reason` is `byte_budget` if any list stopped
+  on budget, otherwise `limit`.
+- `search_code` returns `pagination { symbols, chunks, matches }` with the same per-list keys, plus top-level
+  `has_more`, `stop_reason`, `limit_clamped` and `hint_codes`.
+- `total` keeps the tool's count semantics: for single-list tools the length of the full result before paging; for
+  `get_call_graph` callers + callees; for `detect_dead_code` the candidate count (excluding folded uncertain
+  entries, whose count stays in `summary.uncertain_total`); for other multi-list tools the sum of active list
+  totals. Inner `pagination.<list>.total` is always that list's own total.
+- `summary.returned` / `summary.truncated` describe the current page of the first list (`dead_code` for
+  `detect_dead_code`): `truncated = max(0, total_candidates - offset - returned)`, i.e. the `dead_code[]`
+  candidates beyond this page. `trace_config_key`'s `config_entries_returned` / `bindings_returned` are
+  recomputed per page. For `detect_dead_code`, `total`, `summary.total_candidates`, `summary.returned` and
+  `summary.truncated` all refer to `dead_code[]` only; uncertain entries have their own `summary.uncertain_total` /
+  `summary.uncertain_by_reason` counters and a separate `pagination.uncertain` entry when expanded.
+- `detail` and `fields` are applied after pagination; they never change `total`/`returned`/`has_more`.
+- For `find_conditional_beans` the `present` / `absent` / `unknown` name arrays are regenerated from the current
+  page's `beans[]`; `summary.unknown_total` / `unknown_folded` keep reporting the full count.
 
 ### get_call_graph Parameters
 
@@ -202,6 +253,463 @@ For method calls that cannot be resolved, the system automatically infers the ty
 | `RECORD_ACCESSOR` | Record accessors |
 | `UNKNOWN` | Cannot be inferred |
 
+### get_call_graph Coverage and Match Modes
+
+- **Lambdas**: calls written inside a lambda body are attributed to the enclosing method that defines the lambda
+  (e.g. `run()` containing `repo.stream().forEach(v -> this.handle(v))` yields the edge `run → handle`).
+  This is a static ownership edge, not a runtime call-stack claim.
+- **Method references**: `this::handle` is stored as a name-level edge with `kind: "method_reference"`.
+- **Same-file resolution**: bare `method()` and `this.method()` calls inside a method body are resolved to the unique
+  method symbol of the same name in the same file; chain/variable calls (`repo.save(...)`) stay name-level and are never
+  guessed into a declaration.
+- **`match_mode`**:
+  - `exact` — callers/callees were found by exact qualified name;
+  - `loose_name_only` — no exact record, fell back to simple-name matching (e.g. method-reference edges). Every loose item
+    carries `match: "unresolved_name_match"` and the response carries a `notice`;
+  - `none` — nothing recorded. An empty result comes with a `notice` stating that it does **not** prove there is no caller
+    (the index may be stale, or the edge may be dynamic/reflection-driven).
+- **`coverage.complete` is always `false`**: resolution is name-based and partial. `coverage.includes` lists what is
+  covered, `coverage.limitations` lists what is not (polymorphism not expanded to implementations, overloads share one
+  qualified name, reflection/string-concatenated/dynamic calls produce no edges, lambda bodies are not attributed to the
+  callback executor). Use grep / runtime verification for conclusions that depend on those cases.
+- `callees[]` items carry `kind` (`method_call` | `method_reference`) and `resolved_file` (whether the callee file could be
+  linked by the same-file resolution or a stored qualified name).
+
+### search_code
+
+```json
+{
+  "query": "createOrder",
+  "regex": false,
+  "include": "src/main/**,**/*Service.java",
+  "exclude": "**/generated/**",
+  "source": "all",              // "all" (default) | "index" | "files"
+  "offset": 0,
+  "limit": 20
+}
+```
+
+- **Scope is no longer limited to the index.** The default `source: "all"` searches the index (symbols + code chunks)
+  **and** walks the workspace, scanning the text of files by path filters. It works even when the project is unindexed
+  (empty index) or when the queried text lives in a file type the indexer does not parse (`.md`, `.sql`, `.json`,
+  `.txt`, `.xml`, shell scripts, …). `source: "index"` searches only the index; `source: "files"` searches only
+  workspace text files. Any other value is an error (`source 只能是 all、index 或 files`).
+- **What workspace text scanning covers**: all regular files under the project root accepted by `include`/`exclude`.
+  By default the walk honors the repository's `.gitignore` files (root and nested `.gitignore`, negation `!`, anchored
+  and directory-only rules, plus `.git/info/exclude`), always skips `.git/`, `.jindexer/` and the always-excluded
+  directories below, and applies the configured `exclude_patterns`. `include_patterns` limits what the **indexer**
+  stores, not what text search can read — so YAML/XML/docs/scripts still match. Set `respect_gitignore: false` in
+  `config.yaml` to search ignored paths (for example `innerdoc/` or generated modules); `include`/`exclude` narrow the
+  scope further. The effective rules are echoed in `search_scope`. Files larger than **2 MB**, binary files (NUL byte in the first 8 KiB)
+  and unreadable files are skipped and counted in `workspace_scan`. To keep a single call bounded, scanning stops after
+  **50,000 files** or **512 MB** of file content; when a limit is hit `workspace_scan.truncated` is `true` and
+  `stop_reason` is `max_files` or `max_total_bytes` (an unreadable directory makes it `walk_error`; normal completion is
+  `none`). These are hard limits, not an indication that no further matches exist — narrow `include`, or page through
+  with `offset`.
+- **Modes** (`mode` in the response): `substring` (default; case-insensitive literal text for workspace files),
+  `wildcard` (`*` = any character sequence, `?` = exactly one character; every other character is literal) and `regex`
+  (`regex: true`; Java regular expression, case-sensitive partial match — use `(?i)` for case-insensitivity; an invalid
+  pattern is reported as an error). Index entries: chunks are matched on `content`, `name`, `className`, `packageName`
+  and `signature`; symbols on `name`, `qualifiedName` and `signature`. Workspace files are matched against their raw
+  UTF-8 text (a cross-line regex match is attributed to the line where the match starts).
+- **Path filters** (`include` / `exclude`): comma, Chinese comma, semicolon or newline separated patterns, OR within
+  each list; `exclude` wins over `include`. A pattern without `*`/`?` is a case-insensitive relative-path substring.
+  A wildcard pattern without `/` matches the file name only (`*.java`, `OrderService*.java`). A pattern containing `/`
+  is matched against the full relative path from the project root: `*` stays inside one path segment, `**` crosses
+  directories and `**/` also matches zero directories (`src/main/**`, `**/OrderService.java`). These directories are
+  always excluded, even when an `include` pattern would match them: `target`, `build`, `.git`, `node_modules`,
+  `.jindexer`, `.idea`. Path filters are relative to the project root; the implicit exclusion patterns only apply to
+  those directories under the root (and at any nested depth).
+- **Paging**: `offset` (default 0, negative is an error) and `limit` (default 20; values above 200 are clipped to 200;
+  `<= 0` is an error). The same `offset`/`limit` window applies **independently to each of the three lists**
+  (`symbols`, `chunks`, `matches`), so one `source: "all"` page returns at most `3 * limit` items (`2 * limit` for
+  `source: "index"`, `limit` for `source: "files"`). Use `next_offset` as the next `offset`; it is omitted when there
+  are no more pages.
+- **Output**:
+  - `symbols[]` (`name`, `qualified_name`, `kind`, `file`, `line`, `file_line`, `scope`, `highlights`) and
+    `chunks[]` (`file`, `name`, `type`, `line`, `file_line`, `scope`, `highlights`) — from the index only.
+  - `matches[]` — workspace text hits: `file` (relative path), `line` (1-based), `column` (1-based), `file_line`
+    (`"path:line"`), `scope` (`production` | `test`), `text` (trimmed source line, leading indentation kept, trailing
+    whitespace removed, truncated to 300 chars with `…`; at most one match per line).
+  - Note: `total_matches` counts **matching lines** (at most one per line), not every occurrence inside a line.
+  - `total` (sum of `total_symbols` + `total_chunks` + `total_matches`, everything matched before paging),
+    `total_symbols`, `total_chunks`, `total_matches`, `offset`, `limit`, `returned` (sum), `returned_symbols`,
+    `returned_chunks`, `returned_matches`, `has_more`, `next_offset`, `by_scope { production, test }` (counts over
+    **all** hits of all three kinds, not only the returned page), `mode`, `scan: "local_scan"`, `query_time_ms`,
+    `sources` (which corpora contributed: `["index","files"]` for `all`, one of them otherwise), `source`.
+  - `workspace_scan { files_scanned, files_skipped_large, files_skipped_binary, files_skipped_unreadable,
+    bytes_scanned, truncated, stop_reason }`.
+  - `search_scope { gitignore_applied, config_exclude_patterns, include_patterns_applied_to_text_scan, note }` —
+    the effective scope used for the workspace walk (`.gitignore` on by default; `include_patterns` do not restrict
+    text search).
+  - `highlights` are exact character offsets only for literal substring queries and only for index entries; they are
+    absent/empty for wildcard/regex queries and never present on `matches`. For text matches rely on `line`/`column`.
+  - `index_notice` — attached when the index is empty/stale/legacy or a reindex job is running; it describes the
+    **index**, not the workspace scan (text matches are still valid in that case). Index-derived totals may be 0 or
+    incomplete while `matches` is non-empty.
+- `scope` / `by_scope` are classified heuristically from the path and file name (test directories such as `test`,
+  `tests`, `__tests__`, `testFixtures`, `src/it`, `androidTest`, plus names like `*Test`, `*Tests`, `*IT`, `*Spec`,
+  `test_*`), not from build metadata. Text matches that belong to build metadata, generated output, or third-party
+  directories outside the defaults are not classified further.
+- `search_code` scans the index locally with the in-memory engine (not FTS5) so `total` and paging are exact but a
+  large repository is scanned on each call. `search_all_projects` uses **the same engine and result structure** per
+  project. The CLI `search` command still uses the FTS-based path.
+- Workspace text scanning is a plain text search, not a semantic or binary search: it does not decode other encodings
+  than UTF-8 (invalid bytes are replaced), ignores symbolic-linked directories, does not search inside archives, jars,
+  compressed or binary files, and may miss matches in very large or truncated repositories. It follows `.gitignore`
+  by default (`respect_gitignore: true`); gitignored or `exclude_patterns`-excluded paths are reported nowhere except
+  as absent from `workspace_scan.files_scanned`, so verify with `git grep`/IDE search when the scope itself matters.
+- Results describe the current state: if the response carries `index_notice` (empty/stale/legacy index or a job in
+  progress), check `index_status` and reindex before trusting an empty result; if `workspace_scan.truncated` is true,
+  the text result is partial.
+
+### Async reindex and Index Freshness
+
+`reindex` now returns immediately:
+
+```json
+{ "status": "accepted", "job_id": "3f0c…", "project": "backend", "message": "…请调用 index_status 轮询进度…", "poll_with": "index_status" }
+```
+
+Poll `index_status` (optionally with `job_id`) until `job.status` is `succeeded` or `failed`. Calling `reindex` again
+while a job is active reuses the running job. Progress notifications (`notifications/progress`) are also sent when a
+progress token is provided. Startup auto-index: when the MCP server starts with `auto_index_on_start: true` (default) and
+the index is empty, a background index job is triggered automatically.
+
+`index_status` reports freshness:
+
+| Field | Meaning |
+|-------|---------|
+| `last_indexed_at` / `last_indexed_at_iso` | When the index was last written: raw epoch millis (`unknown` if never) and its ISO-8601 form |
+| `last_indexed_commit` / `head_commit` | Indexed commit vs. current `HEAD` (read from `.git` without the git binary) |
+| `changed_files` / `changed_paths_sample` | Count (and up to 10 example paths) of index-relevant files changed: `git diff --name-only` between the recorded commit and `HEAD` when they differ, plus files whose mtime is newer than `last_indexed_at`. `null` when meaningless/unavailable (e.g. `git` executable missing while commits differ, or empty index) |
+| `detection` | How freshness was determined: `none` (empty index) · `legacy` (index created by an older index format) · `scope_changed` (effective scan scope differs from the indexed fingerprint) · `mtime` (no recorded commit; working-tree mtime only) · `git_commit_and_mtime` · `unknown` (index lacks `last_indexed_at`) · `config_error` (scan-scope config is invalid; last valid scope kept) · `error` |
+| `state` | `empty` (0 symbols and 0 files) · `stale` (legacy format, missing timestamp, scan scope changed, commit behind HEAD with changed files, or files modified after indexing) · `fresh` · `unknown` (assessment failed or scan-scope config invalid) |
+| `indexing` | Whether a reindex job is currently active |
+| `notice` | Human-readable warning when the index is empty/stale; empty results returned in that state are not evidence of “no references / no calls” |
+| `job` | Latest (or requested) background job: `status`, `phase`, `current`, `total`, `error`, … |
+| `scope_fingerprint` / `current_scope_fingerprint` | SHA-256 (`scope-v1:…`) of the scope the index was built with vs. the effective scope now (include_patterns, exclude_patterns, respect_gitignore, effective `.gitignore` / `.git/info/exclude` content) — `null` when never recorded |
+| `storage` | Live SQLite metrics: `dbBytes`, `walBytes`, `shmBytes`, `totalBytes` (sum of the three), `pageSize`, `pageCount`, `freelistPages`, `freeBytesEstimate` |
+| `maintenance` | `{state, last}` — `state` is `idle` or `checkpointing`; `last` is the most recent maintenance receipt or `null` |
+
+Notes:
+
+- When `HEAD` differs but the commit diff cannot be computed, `changed_files` is `null` and `state` is `stale`
+  (freshness cannot be confirmed). A non-git project is judged by mtime only (`detection: "mtime"`).
+- Auto-index on startup only triggers for projects whose index is **empty** (0 symbols and 0 files). Stale non-empty
+  indexes are reported by `index_status` / tool notices and refreshed by calling `reindex`.
+- The per-project `health` object contains the same freshness fields plus `last_indexed_commit_short`,
+  `head_commit_short` and `message`.
+- **Legacy indexes** written by an older format (`index_format_version` missing or lower than `4`) are reported as
+  `state: "stale"`, `detection: "legacy"`. An index built by 2.4.0 or earlier lacks the scan-scope fingerprint, so it
+  reports `scope_fingerprint: null`; indexes from 2.2.0 and earlier also lack conditional-assembly, config-binding and
+  method-reference call data. Indexes from 2.5.0 or earlier (format < 4) have no `symbol_usages` table content:
+  `find_references` falls back to name-level `code_references` (`evidence_mode: "code_references"`, with a `notice`)
+  and `detect_dead_code` falls back to the `calls` table + stored references (reported in its `coverage`/`notice`).
+  Run a full `reindex` once: incremental indexing does not backfill them, and format 4 AST usage evidence
+  (receiver-type/arity-resolved `exact`/`ambiguous` references) only becomes available after a full rebuild.
+  (`INDEX_FORMAT_VERSION` is `4` in `Indexer`; `symbol_usages` is created on existing databases by a
+  `CREATE TABLE IF NOT EXISTS` migration.)
+- **Scan-scope changes**: changing `include_patterns`, `exclude_patterns`, `respect_gitignore`, or the effective
+  `.gitignore` / `.git/info/exclude` makes `assess` report `state: "stale"`, `detection: "scope_changed"` and a
+  `notice` even in a long-lived process (the scope config is re-read from the config file). A full `reindex` re-reads
+  the scope and records a new fingerprint. Incremental indexing skips files outside the new scope and cleans removed
+  ones, but it does not record a new fingerprint or index files newly entering the scope — run a full `reindex`. An
+  invalid scan-scope config (for example a non-list `include_patterns`) gives
+  `state: "unknown"`, `detection: "config_error"`, `message` explaining that the last valid config is still in use.
+- Index state is cached for about 3 seconds (`IndexHealthAssessor.DEFAULT_TTL_MS`); it is invalidated when a background
+  job finishes. Empty/stale/legacy notices are attached as `index_notice` to query tool results that carry `project`
+  (`health`, `index_status`, `reindex`, `list_*` and `search_all_projects` are excluded; `search_all_projects` attaches
+  an `index_notice` to each **unready project's own entry** instead).
+- **Readiness aggregation for panels**: `health.project_stats[]` entries and each `list_projects.projects[]` entry carry
+  `state`, `indexing`, `last_indexed_commit`, `head_commit`, `changed_files`, `detection`, `index_format_version`,
+  `notice` and (when a notice is needed) `index_notice`. `health` additionally exposes top-level `ready_projects`
+  (`state == "fresh"` and not indexing), `empty_projects`, `stale_projects` and `indexing_projects`; `list_projects`
+  exposes `ready` / `not_ready`. A project in `empty`/`unknown`/`stale` or with an indexing job is **not** ready —
+  empty structural results from it must not be read as “nothing found in the code”.
+
+### Local Index Control Plane (HTTP, for editor/plugin panels)
+
+When the MCP server starts it also opens a loopback-only HTTP control plane and writes a discovery file
+`<data-dir>/control.json` (the top-level `--data-dir` / `data_dir`, default `<project-root>/.jindexer`). In
+multi-project / `auto_discover` mode each project's own database lives in `<module-root>/<data-dir-name>`, but
+`control.json` is in the top-level data directory. The control plane is only started in MCP mode (not in CLI
+`--index` / `--status` runs), on `127.0.0.1` with an ephemeral port.
+
+```json
+{
+  "service": "jcodeindex-control",
+  "protocol_version": 1,
+  "version": "2.5.0",
+  "host": "127.0.0.1",
+  "port": 51234,
+  "pid": 12345,
+  "token": "64-hex-chars",
+  "started_at": "2026-12-19T09:30:00Z",
+  "started_at_ms": 1797672600000
+}
+```
+
+- `control.json` is written atomically (temp file + move) at startup and removed on a normal shutdown only if it still
+  contains this process's token. `token` is a fresh 32-byte random value (64 lowercase hex) per process start and
+  `port` is chosen by the OS each start: **re-read the file after every restart**, do not cache the token or port.
+  If the file is missing, the MCP process is not running or was started without a data directory.
+- **Every** request, including health, must send `Authorization: Bearer <token>` (constant-time comparison; no token in
+  query strings or cookies). Missing/invalid token → `401 {"error":"unauthorized",...}`.
+- `GET /v1/health` → `{ok:true, service:"jcodeindex-control", version, protocol_version:1, pid, started_at_ms}`.
+- `GET /v1/overview` → `{service, version, pid, default_project, total, projects:[…]}`; each entry contains the same
+  fields as `index_status` for that project (state, indexing, freshness, job, …) plus `name` and `root`, or `error` if
+  assessing that project failed.
+- `GET /v1/status?project=<name>&job_id=<id>` → the same fields as the MCP tool `index_status`. `project` may be
+  omitted (default project: the project name in single-project mode, or the first configured project in multi-project
+  mode); `job_id` may be omitted to get the project's latest job. An unknown `job_id` returns `job:null` plus
+  `job_error`; an unknown `project` returns `400 bad_request`.
+- `POST /v1/reindex` with an optional JSON body `{"project":"<name>"}` (empty body = default project) → `200`:
+  the new job fields at top level with `status:"accepted"`, plus nested `job:{job_id, project, trigger:"control",
+  status:"queued|running", phase, current, total, started_at, finished_at, duration_ms, files_processed,
+  files_updated, symbols_count, error}`, `message`, `poll_with:"index_status"`. Top-level `status:"accepted"` only
+  means the request was accepted — **poll `job.status` (or `GET /v1/status` / MCP `index_status`) until it becomes
+  `succeeded` or `failed`**. It is asynchronous and never blocks for the indexing duration.
+- `POST /v1/maintenance` with a JSON body `{"action":"checkpoint_truncate"}` (optional `"project":"<name>"`, default
+  project when omitted/empty) → `200`: the receipt fields at top level plus `"project"`: `action`, `trigger:"manual"`,
+  `status` (`done` | `partial` | `failed`), `busy`, `logFrames`, `checkpointedFrames`, `durationMs`,
+  `before`/`after` (`{dbBytes, walBytes, totalBytes}`), `reclaimedBytes` (`before.totalBytes - after.totalBytes`),
+  `finishedAt`, `message`. `checkpoint_truncate` is the only supported action; an empty body, missing/non-string
+  `action`, or unsupported action gives `400 bad_request`. While the project is indexing or another maintenance action
+  holds the same lock, the endpoint returns `409 {"error":"project_busy","status":"busy","message":"…"}` immediately.
+  `status:"partial"` means `PRAGMA wal_checkpoint(TRUNCATE)` could not checkpoint every frame (e.g. a reader holds a
+  snapshot) — the database is still valid; retry when the project is idle.
+- Body limit is 256 KiB (`413 payload_too_large`); malformed JSON, a non-object body or a non-string `project` gives
+  `400 bad_request`; wrong method `405 method_not_allowed` with `Allow`; unknown path `404 not_found`; unexpected
+  failure `500 internal_error`. All responses are JSON (`application/json; charset=utf-8`) with
+  `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. Errors have `{"error":"<code>","message":"…"}`.
+- The control plane shares the **same in-process job table and Indexer lock** as MCP `reindex` / `index_status`: a
+  `POST /v1/reindex` for a project that already has an active job returns that same job instead of starting a second
+  one, and `index_status`/`/v1/status`/`/v1/overview` all report it. CLI processes (`--index`) are separate processes
+  and their locks do not coordinate with either the job table or MCP indexing.
+- `POST /v1/maintenance` uses the same `Indexer` maintenance lock: full `index()` (CLI or background) and explicit
+  maintenance exclude each other; a full index that cannot get the lock fails fast with `ProjectBusyException`
+  instead of waiting, while incremental indexing (`watch` events) is skipped with a warning. An unexpected failure
+  during checkpointing is reported as `status:"failed"` in the receipt and never fails an index job.
+- Starting the control plane is best-effort: if it fails (e.g. no data directory), the MCP server logs a warning and
+  continues; tools are unaffected.
+
+### Maintenance and storage metrics
+
+- **After a full index/reindex** the `Indexer` runs `PRAGMA wal_checkpoint(TRUNCATE)` (best effort) through
+  `MaintenanceCoordinator` and returns the receipt as `IndexResult.maintenance`. The MCP `reindex` job keeps it in
+  `index_status.maintenance.last` (the job object's `maintenance` field also carries the receipt after success).
+- **Incremental indexing never runs a blocking TRUNCATE checkpoint**; it relies on SQLite's
+  `PRAGMA wal_autocheckpoint=1000`. This keeps file-watch updates non-blocking when other connections are reading.
+- Panel/plugin callers can trigger the explicit compaction via `POST /v1/maintenance` when the project is idle.
+  `index_status` exposes `storage` (bytes on disk) and `maintenance` (last receipt); `health.project_stats[]` entries
+  carry the same two objects. Use `maintenance.last.after.walBytes` / `reclaimedBytes` to show the result of a cleanup.
+- `config.yaml` scan-scope keys are strictly typed: `include_patterns`/`exclude_patterns` must be string lists (or a
+  comma/newline separated string) and `respect_gitignore` must be boolean-like (`true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`).
+  Invalid values raise `ConfigException`; `index_status` reports `state:"unknown"`, `detection:"config_error"` and keeps
+  the last valid scope until the config is fixed.
+
+### find_conditional_beans (Conditional Assembly Evaluation)
+
+```json
+{
+  "config_overrides": "jairouter.security.jwt.enabled=false",
+  "filter": "jwt",
+  "limit": 100
+}
+```
+
+Output: `assumptions`, `summary {total, present, absent, unknown, returned, truncated, unknown_expanded}`, name lists
+`present` / `absent`, and `beans[]` details with each condition's annotation, raw attributes, scope and evaluation reason.
+`unknown` details are **folded by default** to keep responses small: `unknown: []`, `unknown_total`, `unknown_folded: true`
+and a `hint`. Pass `include_unknown: true` to expand the `unknown` names and details, or provide `config_overrides`
+so more `@ConditionalOnProperty` conditions resolve to `present` / `absent`.
+
+- Only `@ConditionalOnProperty` is evaluated deterministically. It supports `prefix`, `name`/`value` (multiple names are
+  ANDed), `havingValue` (case-insensitive; empty means “present and not `false`”), and `matchIfMissing`.
+- `absent` = the assumed config contradicts the condition; `present` = every condition is provably satisfied under the
+  assumptions; everything else is `unknown`.
+- **A missing assumption value is `unknown`, even when `matchIfMissing = true`** — the static index cannot tell whether
+  Spring would see the property as absent.
+- `@ConditionalOnMissingBean`, `@ConditionalOnBean`, `@ConditionalOnClass`, `@ConditionalOnExpression`, `@Profile` etc.
+  always yield `unknown` with a reason: they depend on runtime Bean definitions, classpath or active profiles.
+- Methods inherit class-level conditions; `@Bean` methods inside a conditional class are listed too.
+- Third-party jar auto-configurations and beans registered outside the indexed sources are out of scope. `unknown` never
+  means “will be absent” or “will exist”; verify with Spring's conditions report or startup logs when it matters.
+
+### trace_config_key (Config Key Tracing)
+
+```json
+{ "config_key": "jairouter.security.jwt.enabled", "limit": 50 }
+```
+
+Output:
+
+- `config_entries[]` — definitions in YAML / Properties / `.env` with `key`, `value`, `config_type`, `file`, `line`.
+- `bindings[]` — Java bindings/read sites: `@ConfigurationProperties` fields (camelCase → kebab-case), field-level
+  `@Value("${key:default}")`, and `Environment`-style receivers named `*env*` calling
+  `getProperty` / `getRequiredProperty` / `containsProperty` with a literal key. Items include `config_key`, `field_name`,
+  `binding_type` (`ConfigurationProperties` | `Value` | `Environment`), `file`, `line`, and the owner symbol when resolved.
+- Keys are compared after Spring relaxed-binding normalization (dots + kebab-case), so `tokenHeaderName` and
+  `token-header-name` match. Parent/child keys match by dot prefix (`jairouter.security.jwt` lists its children).
+- `.env` keys are approximated by lower-casing and replacing `_` with `.`.
+- **Coverage is literal-only**: constant references in `@ConfigurationProperties(prefix = CONST)`, concatenated `@Value`
+  expressions, nested placeholders, `@Value` on constructor/method parameters, `java.util.Properties` or custom wrappers,
+  and third-party jars are not extracted. The response's `coverage` text says so; verify empty results with grep /
+  runtime when the key is critical.
+
+### Audit Cheat Sheet
+
+Always start with `index_status` (or `health`) and confirm `state` is not `empty`/`stale` and `indexing` is false.
+If it is empty or stale, call `reindex` and poll. Then use the structural tools below, and cross-check the listed fallbacks.
+
+| Audit question | Primary tool(s) | Must cross-check (grep / runtime) when… |
+|----------------|-----------------|------------------------------------------|
+| Where is this text/constant/config key used anywhere in the workspace (including unindexed file types)? | `search_code` (`source: "all"`; narrow with `include`/`exclude`) | `workspace_scan.truncated` is true or the match relies on encodings/archives; cross-check with `git grep` |
+| Which endpoint maps to which controller? | `find_api_routes`, `find_route` | routes are composed dynamically / constants in paths |
+| Which scheduled tasks exist? | `find_by_annotation` with `Scheduled` | tasks registered programmatically or via third-party jars |
+| What calls this method / what does it call? | `get_call_graph` (`callers` / `callees` / `both`) | `match_mode=loose_name_only`, `notice` present, or the edge relies on polymorphism, reflection, or callback timing; `coverage.complete` is always `false` |
+| Is this method/field/type used, and by which overload? | `find_references` (index format 4: `resolution` + `basis` + `scope`; use `symbol_id` for overloads) | `resolution: "ambiguous"` (it is not proof of usage), `evidence_mode: "code_references"` (legacy index), or the usage is reflection/dynamic |
+| Is this class/method unused? | `detect_dead_code`, `find_references`, `get_call_graph` | always for dynamic entry points (@Scheduled, @EventListener, reflection, config-driven wiring, Spring Data repositories); treat `uncertain` as undecided, not dead |
+| Which Beans would be absent under config X? | `find_conditional_beans` with `config_overrides` | any Bean in `unknown` (especially `@ConditionalOnMissingBean`, `@Profile`, class-path checks) or outside the index (third-party auto-config) |
+| Where is this config key defined, bound and read? | `trace_config_key`, `find_config_bindings`, `search_config` | `config_entries`/`bindings` are empty or `coverage` lists a non-literal/indirect read pattern |
+| Which Bean depends on which? | `get_bean_dependencies`, `get_bean_dependents`, `find_bean_sources` | constructor injection through interfaces / `@Lookup` / programmatic `getBean` calls |
+| Which tests cover this class? | `find_related_tests` | non-standard naming conventions |
+
+Golden rule: **an empty structural result is a statement about the index, not about the code**, unless
+`index_status` is fresh and the response's coverage says the construct is fully covered. When in doubt, re-run
+`reindex`, then confirm with grep or a runtime check.
+
+### Index Scope and `.gitignore`
+
+Full indexing, incremental indexing, stale-file cleanup and `search_code` workspace text scans share one scope:
+built-in excluded directories (`target`, `build`, `.git`, `node_modules`, `.jindexer`, `.idea`), then `.gitignore`
+rules (root and nested `.gitignore`, `!` negations, anchored and directory-only rules, `.git/info/exclude`), then
+configured `exclude_patterns`. `include_patterns` only limits which files enter the index; it does not restrict the
+`search_code` text scan. Set `respect_gitignore: false` in `config.yaml` when gitignored directories (for example
+`innerdoc/` or generated modules) contain files you want indexed or searched. `search_code` echoes the effective
+scope in `search_scope`.
+
+- After changing `.gitignore`, run `reindex`: files that became ignored are removed from the index, and incremental
+  indexing skips newly added out-of-scope files.
+- `find_references`, `get_call_graph`, `detect_dead_code` and other structural tools only see files that are
+  indexed. Usages inside a gitignored file are invisible to them until that path is brought into scope and the index
+  is rebuilt.
+
+### find_references (AST usage evidence)
+
+`find_references` answers "where is this method, field or type used?". In index format 4 the evidence comes from
+`symbol_usages`, a per-file AST index written by `SymbolUsageExtractor` while parsing Java sources; the query
+resolves "does this usage point at this symbol?" at query time via `UsageResolver`. It is not a stored call-edge.
+
+- **Target selection.** Pass `symbol_id` for an exact symbol (recommended for overloads — take it from `find_symbol`),
+  or `symbol_name` for a substring / `*` wildcard match over simple or qualified names. `symbols_matched[]` lists every
+  matched symbol; each `references[]` item carries `symbol_id` and `target` (qualified name). When one name matches
+  several overloads, references to each matched symbol are listed and ambiguous uses are reported per overload.
+- **Reference fields.** `id`, `symbol_id`, `target`, `from_file`, `from_line`, `ref_kind` (`CALL`, `METHOD_REF`,
+  `FIELD_ACCESS`, `NAME_USE`, `TYPE_USE`, `CTOR`, `ANNOTATION`), `ref_name`, `qualifier`, `receiver_type` (statically
+  inferred receiver/owner type when possible), `arg_count`, `caller_symbol` (a usage inside a lambda belongs to the
+  enclosing method), `context`, `resolution` (`exact` or `ambiguous`), `ambiguous`, `basis`, and `scope`
+  (`production` or `test`).
+- **Resolution.** A receiver of `this`/`super`/a bare name resolves from the enclosing type and its supertypes; a typed
+  local variable, field, method-return or class-name receiver narrows candidates to that type's hierarchy; the argument
+  count then narrows overloads. When the receiver type is unknown or external (not in the index), the resolver falls
+  back to name + arity: one candidate is `exact` (`basis: "exact_by_unique_name"`), several candidates are `ambiguous`
+  (`basis: "same_name_multiple_candidates"`). A receiver that is a known project type whose hierarchy has no such
+  member is treated as `external` (`no_member_in_receiver_type_closure`), not as an ambiguous match.
+- **Interface/supertype dispatch (P2).** When a receiver resolves to a project type and the member matches an
+  overridable method, the resolver expands the targets over all indexed subtypes (transitively across
+  `extends`/`implements`, generic parent names normalized) that declare a same-name, same-arity override. The
+  expanded usage is reported as `exact` for the declared method and every override, with `subtype_dispatch` appended
+  to `basis` (e.g. `receiver_type+subtype_dispatch`). This is what lets a call through an interface-typed DI field or
+  parameter (e.g. `Greeter greeter; greeter.greet("x")`) count as evidence for `GreeterImpl.greet`. Expansion is a
+  static heuristic: a same-name, same-arity method declared in a subtype is treated as an override, and subtypes are
+  only those in the index. A `super`-qualified call (`super.ping()` / `super::ping`) is handled before receiver
+  resolution and resolves only to supertype methods (`basis: "super_type"`); it is never expanded to child overrides.
+  Unknown or external ancestors are ignored rather than reported as errors.
+- **Top level.** `symbols_matched[]`, `references[]`, `total`, `exact_count`, `ambiguous_count`,
+  `unresolved_same_name_usages`, `usages_indexed`, `evidence_mode`, and a `notice`. `evidence_mode` is
+  `"symbol_usages"` for format-4 indexes. **An `ambiguous` reference is not proof of usage**: it means one of several
+  same-name candidates could receive the call; only `exact` references are positive evidence.
+- **Legacy indexes** without `symbol_usages` fall back to stored name-level `code_references` and return
+  `evidence_mode: "code_references"` with a `notice`; in that mode matches are name-level and not overload-aware.
+- **Coverage limits.** Only statically visible Java constructs in indexed files are seen. Reflection, `MethodHandle`,
+  dynamic proxies/SpEL, bytecode generation, calls into external jars, usages inside gitignored/unindexed paths, and
+  receiver types that cannot be inferred are invisible or fall back to name-level matching as described above.
+- Pagination uses the common `offset`/`limit`/`detail`/`fields`/`max_result_bytes` parameters below.
+
+### detect_dead_code (Noise-reduced candidates)
+
+`detect_dead_code` answers a narrower question than "is this dead?": **which symbols have no positive evidence of use
+in the indexed workspace?** It never claims that a symbol is confidently unused. Parameters: `limit` (default 50,
+clamped to 1–500), `offset`, `include_fields` (default `false`), `include_uncertain` (default `false`), `detail`,
+`fields`, `max_result_bytes`, and `project` in multi-project mode.
+
+The detector runs in two phases so a flat "no structural references" query can no longer produce thousands of
+candidates:
+
+1. **Candidate generation from the index.** Java class/method/field symbols with zero structured references and zero
+   exact AST usages are collected (fields are collected for analysis but hidden unless `include_fields: true`). Before evidence scoring,
+   symbols that cannot be judged from static references are excluded and counted in `excluded_by`: non-Java and test
+   sources, interfaces, records, enums, Lombok classes/synthetic accessors, `@Override`/interface implementations
+   (including supertype implementation chains), framework entry points (`@Bean`, `@Scheduled`, `@EventListener`,
+   request mappings, message listeners including `@KafkaListener`/`@RabbitListener`/`@JmsListener`/`@StreamListener`,
+   `@Test` and JUnit lifecycle hooks, AOP/`@Transactional`/cache annotations, JAX-RS/WebSocket/Kafka/`@MessageMapping`
+   handlers, JPA lifecycle callbacks, …), `main`, injected or persistence/configuration-bound fields, interface/enum
+   constants, record components/accessors and Lombok fields. The annotation vocabulary is data-driven in
+   `analysis/FrameworkRules` (`Target` TYPE/METHOD/FIELD × `Category` FRAMEWORK/INJECTION/CONFIG_BOUND/PERSISTENCE/
+   LOMBOK); adding framework coverage means adding a rule, not editing the detector. Type-level framework annotations
+   (`@Service`, `@Component`, `@Configuration`, `@SpringBootApplication`, `@Mapper`, `@Entity`, test slices, …) are
+   counted under the same `framework_entrypoint` exclusion key.
+2. **Evidence evaluation.** Each remaining candidate is checked against four evidence sources, and the first three are
+   independent of each other: structured references (`code_references`), AST usages (`symbol_usages`, resolved at query
+   time by `UsageResolver`: exact = production `exact` usage; ambiguous = production `ambiguous` usage), the legacy
+   call-edge table (`calls` — consulted only when the index has no `symbol_usages`), and a lexical scan of **all
+   indexed `.java` source files**. For the text scan, comments, string literals, imports and the symbol's own
+   declaration are stripped first; any remaining code identifier occurrence counts as a mention. Evidence is
+   classified as:
+   - **Positive** — any structured reference from production code, or an exact usage/exact production call edge
+     resolved to this symbol: the symbol is considered used and is **dropped silently** (not listed, not counted in
+     `excluded_by`).
+    - **Ambiguous** — a production ambiguous usage (`ambiguous_usage`: several same-name candidates could receive the
+      usage, or receiver type is unknown and the name is not unique), only test-source references/usage
+      (`used_only_by_tests`), only an identifier inside an annotation string literal (`annotation_string_mention`,
+      e.g. `@Value("#{vault.refresh()}")`, `@PreAuthorize("@auth.check()")`; expression evaluation is not performed
+      and the claim is name-level only), only a lexical text mention (`text_mention_only`), or only self-usage
+      (`self_reference_only`): listed in `uncertain[]` with `confidence: "low"`, never in `dead_code[]`.
+      `summary.uncertain_total` / `uncertain_by_reason` always report the full counts; `uncertain[]` is folded to absent
+      unless `include_uncertain: true`.
+   - **No positive evidence** — no production reference, no exact production call, no test reference, no ambiguous
+     call and no text mention: the only kind of item that appears in `dead_code[]`. `confidence` is `high` only for
+     non-public-API symbols (private/package-local) whose text scan is complete; public/protected API symbols are
+     `medium` with `reason: "public_api_no_internal_usage"` (they may be used by other modules or consumers), and a
+     missing or incomplete text scan also caps confidence at `medium`. There is no "confident absent" class.
+
+- Output: `summary { total_candidates, uncertain_total, uncertain_by_reason, high_confidence, medium_confidence,
+  scanned_symbols, java_unreferenced_symbols, include_fields, include_uncertain, uncertain_expanded, usages_indexed,
+  unresolved_usages, external_usages, returned, truncated }`, `dead_code[]`, optional `uncertain[]`, `excluded_by`,
+  `text_scan { performed, files_scanned, files_unreadable, complete }`, `coverage` and a `notice`. Each item carries
+  `name`, `qualified_name`, `kind`, `file`, `line`, `reason`, `confidence`, `category`, `text_occurrences`,
+  `resolution_bases`, `evidence { exact_usages, ambiguous_usages, test_usages, self_usages, annotation_string_mentions,
+  unresolved_same_name_usages, resolution_bases, sample_locations }`, plus `is_field: true` for field candidates.
+  `usages_indexed` is the number of AST usages considered, `unresolved_usages` the count of usages the resolver left
+  unresolved, and `external_usages` the count treated as external/unresolvable-to-project code. On an index without
+  `symbol_usages` the legacy `calls` table + stored references decide the positive evidence instead, and the
+  `notice`/`coverage` say so — rebuild the index to get receiver-type/arity-resolved evidence.
+- `coverage` states `complete: false` and why: reflection, dynamic proxies, SpEL, XML/annotation wiring, generated
+  code, template engines, callers in modules that are not indexed, and anything inside gitignored/excluded paths are
+  invisible. Annotation strings are only matched by identifier name (no SpEL/EL evaluation) and count as a
+  low-confidence clue, never as proof of use. When the index has `symbol_usages` but unresolved usages exist, coverage also reports that name-level
+  evidence may be incomplete. The tool can only rule out usage that is visible to the index; it cannot prove a symbol
+  is unused.
+- Pagination and folding: `dead_code` is paged first; `uncertain` is paged from the same `offset`/`limit` but only
+  expanded with `include_uncertain: true`. `summary.returned` is the number of `dead_code[]` candidates on this page,
+  `summary.truncated` counts `dead_code[]` candidates beyond this page, top-level `next_offset` is the next offset
+  (per-list offsets in `pagination.dead_code.next_offset` / `pagination.uncertain.next_offset`), and `total` stays
+  the full `dead_code[]` candidate count. Always confirm
+  a proposed deletion with `find_references`, the call graph's `coverage`, a repo-wide `git grep` (including ignored
+  files) and the runtime before removing code.
+
 ---
 
 ## Configuration
@@ -220,6 +728,9 @@ data_dir: .jindexer
 # Number of indexing threads
 indexing_threads: 4
 
+# Trigger a background index automatically on MCP startup when the index is empty
+auto_index_on_start: true
+
 # Max file size to index (KB)
 max_file_size_kb: 512
 
@@ -229,9 +740,21 @@ extract_javadoc: false
 # Follow symbolic links
 follow_symlinks: false
 
+# Follow .gitignore (root/nested .gitignore + .git/info/exclude) when indexing and scanning workspace text
+respect_gitignore: true
+
 # Include patterns (files to index)
 include_patterns:
   - "**/*.java"
+  - "**/*.kt"
+  - "**/*.kts"
+  - "**/*.scala"
+  - "**/*.sc"
+  - "**/*.sh"
+  - "**/*.bash"
+  - "**/*.zsh"
+  - "**/*.ksh"
+  - "**/*.fish"
   - "**/*.yml"
   - "**/*.yaml"
   - "**/*.properties"
@@ -293,7 +816,12 @@ auto_discover: true
 
 ### Configuration Priority
 
-CLI flags → environment variables → config file → defaults.
+Environment variables → CLI flags → config file → defaults.
+
+For `auto_index_on_start`, the environment variable `INDEXER_AUTO_INDEX_ON_START` (`true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`)
+overrides the CLI flags `--auto-index-on-start true|false` and `--no-auto-index-on-start`, which override the config
+file key. Unparseable values are ignored with a warning; the default is `true`. Setting it to `false` disables only
+the startup index for empty projects — explicit `reindex` calls and the HTTP control plane still work.
 
 ### All Configuration Options
 
@@ -302,11 +830,14 @@ CLI flags → environment variables → config file → defaults.
 | `project_root` | string | - | Project root directory |
 | `data_dir` | string | `.jindexer` | Data directory for index database |
 | `indexing_threads` | int | `4` | Number of indexing threads |
+| `auto_index_on_start` | bool | `true` | Start a background index job on MCP startup only when the index is empty. Overridable by `--auto-index-on-start` / `--no-auto-index-on-start` and `INDEXER_AUTO_INDEX_ON_START` |
+| `max_result_bytes` | int | `32768` | Default UTF-8 byte budget for list items in shaped MCP tool responses (clamped on load to `1024..524288`; must be an integer, otherwise config validation fails). A single call may override it via the `max_result_bytes` argument within the same range |
 | `max_file_size_kb` | int | `512` | Max file size to index (KB) |
 | `extract_javadoc` | bool | `false` | Extract Javadoc comments |
 | `follow_symlinks` | bool | `false` | Follow symbolic links |
-| `include_patterns` | list | `["**/*.java", ...]` | File patterns to index |
-| `exclude_patterns` | list | `["**/target/**", ...]` | File patterns to skip |
+| `respect_gitignore` | bool | `true` | Honor `.gitignore` (root + nested, `!` negations, `.git/info/exclude`) for indexing, incremental indexing, cleanup and `search_code` workspace text scan. Set to `false` to include gitignored paths |
+| `include_patterns` | list | `["**/*.java", "**/*.kt", "**/*.kts", "**/*.scala", "**/*.sc", "**/*.sh", "**/*.bash", "**/*.zsh", "**/*.ksh", "**/*.fish", "**/*.yml", "**/*.yaml", "**/*.properties", "**/*.env", "**/pom.xml", "**/build.gradle", "**/build.gradle.kts"]` | File patterns to index (limits indexing only; `search_code` text scan is not limited by them) |
+| `exclude_patterns` | list | `["**/target/**", "**/build/**", "**/.git/**", "**/node_modules/**"]` | File patterns skipped by indexing and by `search_code` workspace text scan (applied after `.gitignore`) |
 | `db_name` | string | `index.db` | Database filename |
 | `log_level` | string | `INFO` | Log level (DEBUG/INFO/WARN/ERROR) |
 | `verbose` | bool | `false` | Enable verbose logging |
@@ -389,6 +920,11 @@ Add to your MCP configuration:
 6. Config parsers extract YAML/Properties/.env entries
 7. All data upserted into embedded SQLite (WAL mode)
 8. FTS5 full-text search indexes auto-synced via triggers
+9. At the end of a full reindex, `PRAGMA wal_checkpoint(TRUNCATE)` folds WAL frames back into `index.db` and shrinks
+   the `-wal` file (best effort, via `MaintenanceCoordinator`; if another connection is reading, the checkpoint may be
+   partial and the receipt says `status:"partial"`). Incremental updates rely on `wal_autocheckpoint` instead. The
+   maintenance receipt is in `IndexResult.maintenance` and `index_status.maintenance.last`; explicit compaction is
+   available via `POST /v1/maintenance` or `Indexer.runMaintenance("checkpoint_truncate")`
 
 ### Database Schema
 
@@ -496,7 +1032,7 @@ git push origin vVERSION
 ## Testing
 
 ```bash
-# Run all tests (384+ tests)
+# Run all tests (585 tests)
 mvn test
 
 # Run specific test class

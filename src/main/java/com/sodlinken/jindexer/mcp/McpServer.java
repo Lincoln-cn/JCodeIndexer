@@ -1,13 +1,19 @@
 package com.sodlinken.jindexer.mcp;
 
 import com.google.gson.*;
+import com.sodlinken.jindexer.analysis.ConditionalBeanEvaluator;
+import com.sodlinken.jindexer.analysis.DeadCodeDetector;
+import com.sodlinken.jindexer.analysis.UsageResolver;
 import com.sodlinken.jindexer.config.Config;
 import com.sodlinken.jindexer.indexer.EventFileWatcher;
+import com.sodlinken.jindexer.indexer.IndexHealthAssessor;
 import com.sodlinken.jindexer.indexer.Indexer;
 import com.sodlinken.jindexer.indexer.ModuleDiscovery;
 import com.sodlinken.jindexer.indexer.PollingFileWatcher;
 import com.sodlinken.jindexer.indexer.ProgressListener;
 import com.sodlinken.jindexer.model.*;
+import com.sodlinken.jindexer.parser.ConfigBindingExtractor;
+import com.sodlinken.jindexer.search.CodeSearchEngine;
 import com.sodlinken.jindexer.search.SearchProvider;
 import com.sodlinken.jindexer.storage.StorageService;
 import org.slf4j.Logger;
@@ -19,6 +25,7 @@ import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -34,8 +41,16 @@ public class McpServer {
     private final Config config;
     private final Map<String, ProjectContext> projects = new LinkedHashMap<>();
     private final Map<String, Object> fileWatchers = new LinkedHashMap<>(); // EventFileWatcher 或 PollingFileWatcher
+    private final Map<String, IndexHealthAssessor> healthAssessors = new LinkedHashMap<>();
+    private final Map<String, ReindexJob> reindexJobs = new ConcurrentHashMap<>();
+    private final Map<String, ReindexJob> activeJobsByProject = new ConcurrentHashMap<>();
+    /** 索引状态类工具不附加 index_notice（它们本身就是状态/索引控制入口，不返回查询结果） */
+    private static final Set<String> NO_NOTICE_TOOLS = Set.of(
+        "health", "index_status", "list_projects", "list_modules", "reindex", "search_all_projects");
     private String defaultProjectName;
     private final long startTime = System.currentTimeMillis();
+    /** 本地索引控制面（仅回环地址，供 IDE 插件/控制台与 MCP 工具共享同一任务表） */
+    private volatile IndexControlServer controlServer;
 
     private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
     private final DataInputStream dataIn;
@@ -77,6 +92,11 @@ public class McpServer {
             projects.put(name, ProjectContext.create(config));
             defaultProjectName = name;
             log.info("单项目模式: projectName={}, projectRoot={}", name, config.getProjectRoot());
+        }
+
+        // 每个项目一个索引健康度评估器（空索引 / HEAD 落后 / 工作区变更提示）
+        for (var entry : projects.entrySet()) {
+            healthAssessors.put(entry.getKey(), new IndexHealthAssessor(entry.getValue().config(), entry.getValue().storage()));
         }
 
         // 初始化文件监听器
@@ -124,6 +144,10 @@ public class McpServer {
         projConfig.setWatchIntervalSeconds(config.getWatchIntervalSeconds());
         projConfig.setWatchDebounceMs(config.getWatchDebounceMs());
         projConfig.setWatchExclude(config.getWatchExclude());
+        projConfig.setIncludePatterns(config.getIncludePatterns());
+        projConfig.setExcludePatterns(config.getExcludePatterns());
+        projConfig.setRespectGitignore(config.isRespectGitignore());
+        projConfig.setAutoIndexOnStart(config.isAutoIndexOnStart());
         return projConfig;
     }
 
@@ -175,8 +199,14 @@ public class McpServer {
         try {
             log.info("MCP Server 已启动, {} 个项目已加载", projects.size());
 
+            // 本地索引控制面：供 IDE 插件/控制台查询状态、触发重建索引（与 MCP 工具同源）
+            startControlServer();
+
             // 启动文件监听器
             startFileWatchers();
+
+            // 空索引的项目在后台自动建立索引（不阻塞 MCP 主消息循环）
+            autoIndexEmptyProjects();
 
             // 主消息循环：按 MCP 规范读取 Content-Length 帧
             while (running) {
@@ -434,7 +464,7 @@ public class McpServer {
             Map<String, Object> listProjectsParams = new LinkedHashMap<>();
             toolsArray.add(createTool(
                 "list_projects",
-                "列出所有已索引的项目及其状态",
+                "列出所有已索引的项目及其状态。每项包含 name/root/data_dir，以及索引就绪度字段：state（fresh/stale/empty/unknown）、indexing、last_indexed_commit、head_commit、changed_files、detection 与 notice（非空时需先处理索引问题再下结论）；state 不是 fresh 时还会附带 index_notice。",
                 listProjectsParams
             ));
         }
@@ -463,7 +493,11 @@ public class McpServer {
         findRefParams.put("limit", Map.of("type", "integer", "description", "最大返回数", "default", 50));
         if (multiProject) findRefParams.put("project", projectParam);
         toolsArray.add(createTool("find_references",
-            "【影响分析】查找某个类/方法/字段被哪些地方引用。使用场景：修改代码前评估影响范围，了解哪些地方依赖这个符号。",
+            "【影响分析】查找某个类/方法/字段被哪些地方引用。使用场景：修改代码前评估影响范围，了解哪些地方依赖这个符号。"
+                + "结果来自 symbol_usages 的 AST 用法在查询时解析：每条含 ref_kind（CALL/METHOD_REF/FIELD_ACCESS/NAME_USE/TYPE_USE/CTOR 等）、qualifier、receiver_type、arg_count、caller_symbol、"
+                + "resolution=exact|ambiguous、basis 与 scope（production/test）；exact 表示按 receiver 类型/同类成员/唯一同名候选+参数个数确定到该符号；"
+                + "ambiguous 表示仍有多个同名候选，每个候选各出现一条记录，不构成使用证明；unresolved_same_name_usages>0 表示存在同名但无法解析的候选，不能据此断言未被使用。"
+                + "旧索引没有 symbol_usages 时回退到 code_references 并在 evidence_mode 标明。支持 offset/limit/detail/fields/max_result_bytes。",
             findRefParams));
 
         // 4. get_call_graph
@@ -479,11 +513,16 @@ public class McpServer {
 
         // 5. search_code
         Map<String, Object> searchCodeParams = new LinkedHashMap<>();
-        searchCodeParams.put("query", Map.of("type", "string", "description", "搜索关键词（支持 * 通配符，如 *Service, spring*）"));
-        searchCodeParams.put("limit", Map.of("type", "integer", "description", "最大返回数", "default", 20));
+        searchCodeParams.put("query", Map.of("type", "string", "description", "搜索内容：默认（regex=false）为不区分大小写的子串，支持 *（任意字符序列）与 ?（单个字符）通配，其他字符按字面量处理（如 *Service、spring*）；regex=true 时为 Java 正则（区分大小写，可用 (?i) 忽略大小写）"));
+        searchCodeParams.put("source", Map.of("type", "string", "description", "扫描范围：all（默认）=已索引的 symbols/chunks + 工作区文本文件的逐行命中 matches；index=只扫索引（最快，反映索引内容）；files=只扫工作区文本文件（不依赖索引是否建立或最新，空索引项目也能搜到代码）。工作区扫描不跟随符号链接，默认排除 target/build/.git/node_modules/.jindexer/.idea，并服从项目 .gitignore 与 exclude_patterns（respect_gitignore=false 可关闭 .gitignore；include/exclude 只能进一步收窄；实际范围见结果 search_scope）；跳过 >2 MiB 的文件与二进制文件；达到上限时在 workspace_scan.truncated/stop_reason 中明示。", "default", "all"));
+        searchCodeParams.put("limit", Map.of("type", "integer", "description", "分页大小：symbols、chunks、matches 三个列表各自最多返回 limit 条（默认 20，上限 200）", "default", 20));
+        searchCodeParams.put("offset", Map.of("type", "integer", "description", "分页偏移：跳过每个列表的前 offset 条；用返回的 next_offset 取下一页（默认 0）", "default", 0));
+        searchCodeParams.put("regex", Map.of("type", "boolean", "description", "true 时按 Java 正则匹配（在字段中部分匹配）；默认 false（子串/通配符）", "default", false));
+        searchCodeParams.put("include", Map.of("type", "string", "description", "只搜索匹配这些路径模式的文件，逗号分隔（任一命中即可），作用于索引符号/代码块与工作区文件。不含通配符=相对路径子串；含通配符但不含 / =只匹配文件名，如 OrderService*.java、*.kt；含 / =从项目根匹配完整相对路径：* 不跨目录、? 匹配单层单字符、** 跨任意层（**/ 可匹配零层），如 src/main/**、**/OrderService.java"));
+        searchCodeParams.put("exclude", Map.of("type", "string", "description", "排除匹配这些路径模式的文件，逗号分隔，语法同 include。target、build、.git、node_modules、.jindexer、.idea 目录下的内容始终被默认排除（默认排除优先于 include）；.gitignore 忽略与 config exclude_patterns 排除的路径也不会被扫描"));
         if (multiProject) searchCodeParams.put("project", projectParam);
         toolsArray.add(createTool("search_code",
-            "【全文搜索】同时搜索符号名和代码内容，基于 SQLite FTS5 全文索引。使用场景：查找包含特定关键词的代码，比 grep 更快且支持中文分词。",
+            "【代码检索】按子串/通配符（regex=false）或 Java 正则（regex=true）检索代码：默认 source=all 同时扫描已索引的 symbols/chunks 与工作区文本文件，返回精确命中总数、分页和 file:line。工作区命中在 matches[]（每条：file、line、column、file_line、scope、text），因此索引为空或落后时也能搜到代码；index 只扫索引，files 只扫工作区文件。支持 include/exclude 路径过滤；每条结果附 scope（production/test，按路径启发式判定）与 file_line。工作区文本扫描默认服从项目 .gitignore 与 exclude_patterns（include_patterns 只限制索引，不限制文本检索），实际规则见 search_scope；被忽略/排除的路径不会被扫描，如需检索请先调整 config.yaml 并 reindex。说明：本工具做本地扫描（不经 FTS）；total = total_symbols + total_chunks + total_matches，同一位置可能在多个列表各计一次，offset/limit 分别作用于三个列表；matches 每行只记第一个匹配、只记起始行，text 为整行（去行尾空白、最多 300 字符）；workspace_scan 报告扫描覆盖（files_scanned、files_skipped_large/binary/unreadable、bytes_scanned、truncated、stop_reason），sources 列出实际扫描的语料。只有子串查询才返回 highlights（通配符/正则为空数组）。",
             searchCodeParams));
 
         // 6. get_file_info
@@ -517,15 +556,20 @@ public class McpServer {
         // 10. health（健康检查）
         Map<String, Object> healthParams = new LinkedHashMap<>();
         toolsArray.add(createTool("health",
-            "【状态检查】查看索引服务器状态和统计信息：已索引的文件数、符号数、代码行数等。使用场景：确认索引是否最新，了解项目规模。",
+            "【状态检查】查看索引服务器状态、统计信息与每个项目的索引就绪度。project_stats[] 每项含原有统计（symbols、files、chunks、references、calls 等）以及 state（fresh/stale/empty/unknown）、indexing、last_indexed_commit、head_commit、changed_files、detection、index_format_version、notice（空表示无需处理；非空为可读提示），并在需要提示时附带 index_notice。顶层含 projects、ready_projects、empty_projects、stale_projects、indexing_projects。使用场景：查询前确认索引是否就绪——state=empty/unknown 时 symbols/chunks 等索引结果不可信，应改用 search_code(source=files/all) 或先 reindex；health 本身永远可调用。",
             healthParams));
 
         // 11. search_all_projects（多项目搜索，仅多项目模式下可用）
         if (multiProject) {
             Map<String, Object> searchAllParams = new LinkedHashMap<>();
-            searchAllParams.put("query", Map.of("type", "string", "description", "搜索关键词"));
-            searchAllParams.put("limit", Map.of("type", "integer", "description", "每个项目的最大返回数", "default", 10));
-            toolsArray.add(createTool("search_all_projects", "跨所有项目搜索，返回每个项目的结果", searchAllParams));
+            searchAllParams.put("query", Map.of("type", "string", "description", "搜索内容：同 search_code（子串/通配符，regex=true 时为 Java 正则）"));
+            searchAllParams.put("regex", Map.of("type", "boolean", "description", "true 时按 Java 正则匹配；默认 false（子串/通配符）", "default", false));
+            searchAllParams.put("include", Map.of("type", "string", "description", "路径包含模式，语法同 search_code.include（作用于每个项目）"));
+            searchAllParams.put("exclude", Map.of("type", "string", "description", "路径排除模式，语法同 search_code.exclude（作用于每个项目）"));
+            searchAllParams.put("source", Map.of("type", "string", "description", "扫描范围：all（默认，索引 + 工作区文本文件）/ index / files，语义同 search_code.source", "default", "all"));
+            searchAllParams.put("offset", Map.of("type", "integer", "description", "每个项目的分页偏移（默认 0）", "default", 0));
+            searchAllParams.put("limit", Map.of("type", "integer", "description", "每个项目每个列表（symbols/chunks/matches）的最大返回数（默认 10，上限 200）", "default", 10));
+            toolsArray.add(createTool("search_all_projects", "跨所有项目的代码检索（与 search_code 共用同一检索引擎与结果结构）。对每个项目返回与 search_code 相同的字段（project、symbols、chunks、matches、total、by_scope、sources、workspace_scan 等），bad state 的项目附带 index_notice；单个项目失败只在该项目的 error 字段中体现，不影响其它项目。顶层 results、total（各项目 total 之和）、returned、projects_total、projects_searched、errors 列出失败项目。", searchAllParams));
         }
 
         // 12. find_implementations（查找接口实现）
@@ -635,8 +679,28 @@ public class McpServer {
         configBindingsParams.put("limit", Map.of("type", "integer", "description", "最大返回数", "default", 20));
         if (multiProject) configBindingsParams.put("project", projectParam);
         toolsArray.add(createTool("find_config_bindings",
-            "【配置绑定追踪】查找配置项绑定的类（@ConfigurationProperties）。使用场景：查看某个配置前缀绑定到哪些类。",
+            "【配置绑定追踪】按配置前缀查找配置项绑定与读取点：@ConfigurationProperties 字段、@Value 占位符、Environment.getProperty 读取，输出 file:line。使用场景：查看某个配置前缀绑定到哪些类、被哪些代码读取。",
             configBindingsParams));
+
+        // 21d. find_conditional_beans（条件装配评估）
+        Map<String, Object> conditionalParams = new LinkedHashMap<>();
+        conditionalParams.put("config_overrides", Map.of("type", "string", "description", "假设配置，格式 key=value，多个用逗号分隔（如 app.jwt.enabled=false）。仅 @ConditionalOnProperty 据此评估；未列出的属性返回 unknown"));
+        conditionalParams.put("filter", Map.of("type", "string", "description", "按类名/限定名/注解名过滤（可选，大小写不敏感）"));
+        conditionalParams.put("limit", Map.of("type", "integer", "description", "beans 明细最大返回条数（summary 始终统计全部）", "default", 100));
+        conditionalParams.put("include_unknown", Map.of("type", "boolean", "description", "是否在 beans/unknown 中展开 unknown 明细；默认 false 只返回 present/absent，unknown 仅折叠计数（summary.unknown / unknown_total）", "default", false));
+        if (multiProject) conditionalParams.put("project", projectParam);
+        toolsArray.add(createTool("find_conditional_beans",
+            "【条件装配评估】列出带 @ConditionalOnProperty/@ConditionalOnMissingBean/@ConditionalOnBean/@Profile 等条件注解的 Bean 候选，并按假设配置评估其是否存在：absent=条件不满足会缺席，present=条件满足，unknown=依赖运行时或未提供假设无法判断。只对 @ConditionalOnProperty 做确定性评估（支持 prefix/name/value/havingValue/matchIfMissing、多属性 AND），其余条件注解返回 unknown 并说明原因。默认只返回 present/absent 明细，unknown 折叠为计数（summary.unknown/unknown_total）以免输出过大；需要查看 unknown 明细或名单时传 include_unknown=true。务必配合 config_overrides 给出假设配置（如 app.jwt.enabled=false），否则 @ConditionalOnProperty 的条件多为 unknown。方法级条件继承所在类的类级条件，带条件的类中的 @Bean 方法也会列出。注意：第三方 jar 中的自动配置类、@ComponentScan 引用的外部注册不在索引范围。",
+            conditionalParams));
+
+        // 21e. trace_config_key（配置键追踪）
+        Map<String, Object> traceConfigParams = new LinkedHashMap<>();
+        traceConfigParams.put("config_key", Map.of("type", "string", "description", "配置键（如 app.jwt.enabled），也支持只传父前缀列出其下子键"));
+        traceConfigParams.put("limit", Map.of("type", "integer", "description", "各部分最大返回条数", "default", 50));
+        if (multiProject) traceConfigParams.put("project", projectParam);
+        toolsArray.add(createTool("trace_config_key",
+            "【配置键追踪】给定配置键，串联 YAML/Properties/.env 中的定义（config_entries）、@ConfigurationProperties 字段绑定与 @Value / Environment 读取点（bindings），输出 file:line。键名按 Spring relaxed binding 规范化后比较（camelCase 与 kebab-case 视为同一键），支持父键/子键前缀关联。覆盖范围：只含静态可解析的字面量；常量拼接、嵌套占位符、通过 java.util.Properties 或自定义封装读取的配置不在覆盖范围，空结果需结合 grep/运行态复核。",
+            traceConfigParams));
 
         // 27. complexity_report（复杂度分析）
         Map<String, Object> complexityParams = new LinkedHashMap<>();
@@ -649,10 +713,13 @@ public class McpServer {
 
         // 28. detect_dead_code（死代码检测）
         Map<String, Object> deadCodeParams = new LinkedHashMap<>();
-        deadCodeParams.put("limit", Map.of("type", "integer", "description", "最大返回数", "default", 50));
+        deadCodeParams.put("limit", Map.of("type", "integer", "description", "最大返回条数（1-500）", "default", 50));
+        deadCodeParams.put("include_fields", Map.of("type", "boolean", "description", "是否把字段也列为候选（默认 false：字段受序列化/依赖注入/反射影响最大，默认折叠）", "default", false));
         if (multiProject) deadCodeParams.put("project", projectParam);
         toolsArray.add(createTool("detect_dead_code",
-            "【死代码检测】检测潜在死代码（未被引用的 public 方法/类）。使用场景：代码维护，识别可删除的代码。",
+            "【死代码候选检测】只返回未被否证的候选，绝不是“死代码清单”。索引格式 4 起证据来自 symbol_usages：AST 提取的方法/字段/类型用法在查询时按 receiver 声明类型、同类/父类成员、参数个数解析为 exact 或 ambiguous；"
+                + "exact 生产使用直接排除（含接口/父类方法经子类型分派展开到覆盖方法，resolution_bases 标注 +subtype_dispatch）；ambiguous/仅测试/仅注解字符串提及/仅文本提及/仅自引用进入 uncertain 并附 resolution_bases（如 receiver_type、unique_name_overload、this_or_owner_type）。summary 给出 usages_indexed/unresolved_usages/external_usages；旧索引回退 calls 表。"
+                + "排除顺序：非 Java 源码/测试源码 → 接口与重写方法（@Override/实现/族谱）→ record/enum → Lombok 类与合成访问器 → 框架入口（规则数据化：@Bean/@Scheduled/@EventListener/@*Mapping/@ConfigurationProperties/@SpringBootApplication/@WebServlet/@ServerEndpoint/@KafkaListener/@JmsListener 等）→ 注入/持久化/配置绑定字段 → 默认折叠字段（include_fields=true 展开）。判定依据是结构化引用、AST symbol_usages、以及索引内 Java 源码的全仓词法扫描（先剥离注释、字符串与符号声明本身；注解实参字符串如 SpEL/EL 另行抽取为低置信线索）。已确认被引用/调用 → 已使用不列出；仅有模糊证据（仅测试引用、仅注解字符串提及 annotation_string_mention、仅文本提及、仅名称级调用、仅自身引用）→ 默认折叠的 uncertain（低置信，计 uncertain_total/uncertain_by_reason，include_uncertain=true 展开）；证据干净但为 public/protected API 面的符号 → medium（public_api_no_internal_usage），非 API 面（private/包级）→ high（no_usage_evidence，文本扫描不完整时降为 medium）。返回 confidence/evidence（含 annotation_string_mentions）/excluded_by/text_scan/coverage；不存在任何 confident-absent 类别；反射求值、动态代理、模板、跨模块/未索引源码不在覆盖范围内，删除前必须结合调用图 coverage、grep 与运行态复核。",
             deadCodeParams));
 
         // 29. find_circular_deps（循环依赖检测）
@@ -673,18 +740,19 @@ public class McpServer {
             "【测试关联】查找与源代码相关的测试类。使用场景：修改代码后知道需要运行哪些测试，了解测试覆盖情况。",
             relatedTestsParams));
 
-        // 23. reindex（手动触发增量重新索引）
+        // 23. reindex（手动触发全量重新索引，异步执行）
         Map<String, Object> reindexParams = new LinkedHashMap<>();
         if (multiProject) reindexParams.put("project", projectParam);
         toolsArray.add(createTool("reindex",
-            "【重新索引】手动触发项目重新索引。使用场景：文件变更后索引未自动更新，或需要强制刷新索引数据。返回处理的文件数和耗时。",
+            "【重新索引（异步）】触发项目全量重新索引。立即返回 job_id 与 status=accepted，索引在后台执行，不会超时；用 index_status（可带 job_id）轮询 phase/current/total 与最终 status=succeeded|failed。重复调用会复用正在进行中的任务。使用场景：索引为空、索引落后或结果可疑时。",
             reindexParams));
 
         // 24. index_status（查看索引状态）
         Map<String, Object> indexStatusParams = new LinkedHashMap<>();
+        indexStatusParams.put("job_id", Map.of("type", "string", "description", "reindex 返回的 job_id（可选；不传则返回该项目最近一次任务的状态）"));
         if (multiProject) indexStatusParams.put("project", projectParam);
         toolsArray.add(createTool("index_status",
-            "【索引状态】查看当前索引的统计信息：最后索引时间、符号数、文件数、代码块数等。使用场景：确认索引是否最新，了解项目规模。",
+            "【索引状态】查看索引统计与新鲜度：last_indexed_at、last_indexed_commit、head_commit、changed_files、detection、state（empty|stale|fresh|unknown）、indexing、notice，以及后台索引任务 job 的 status/phase/current/total。审计前先调用本工具确认索引就绪：空索引或索引落后时，空结果不代表没有调用/引用。",
             indexStatusParams));
 
         // 25. search_symbols（增强符号搜索）
@@ -707,6 +775,51 @@ public class McpServer {
             "【代码度量】获取类或文件的代码度量信息：代码行数、方法数、字段数、复杂度估算。使用场景：评估代码复杂度，识别大型类，代码审查前了解规模。",
             codeMetricsParams));
 
+        // 统一输出协议：为所有列表型工具补充公共分页/投影参数（已有的不覆盖）
+        for (JsonElement te : toolsArray) {
+            JsonObject tool = te.getAsJsonObject();
+            String tn = tool.get("name").getAsString();
+            // search_code 自带 offset/limit 与引擎级分页，不套用通用投影/字节预算参数
+            if (!OutputShaper.handles(tn) || "search_code".equals(tn)) continue;
+            JsonObject props = tool.getAsJsonObject("inputSchema").getAsJsonObject("properties");
+            if (!props.has("offset")) {
+                JsonObject p = new JsonObject();
+                p.addProperty("type", "integer");
+                p.addProperty("description", "分页偏移（默认 0）；用 next_offset 取下一页");
+                p.addProperty("default", 0);
+                props.add("offset", p);
+            }
+            if (!props.has("limit")) {
+                JsonObject p = new JsonObject();
+                p.addProperty("type", "integer");
+                p.addProperty("description", "每页条数（超上限会截断并在结果中标注 limit_clamped）");
+                props.add("limit", p);
+            }
+            JsonObject detail = new JsonObject();
+            detail.addProperty("type", "string");
+            detail.addProperty("description", "输出详细度：compact（默认，精简长文本与低价值字段，降低上下文占用）或 full（完整字段；显式传入时兼容旧输出）");
+            detail.addProperty("default", "compact");
+            props.add("detail", detail);
+            JsonObject fields = new JsonObject();
+            fields.addProperty("type", "array");
+            JsonObject items = new JsonObject();
+            items.addProperty("type", "string");
+            fields.add("items", items);
+            fields.addProperty("description", "字段投影白名单（字符串数组，或逗号分隔字符串）；身份字段 name/qualified_name/file/line 等始终保留，未知字段名报 invalid_fields 错误");
+            props.add("fields", fields);
+            JsonObject mrb = new JsonObject();
+            mrb.addProperty("type", "integer");
+            mrb.addProperty("description", "单次响应列表的 UTF-8 字节预算（" + OutputShaper.MIN_BYTES + ".." + OutputShaper.MAX_BYTES + "，默认取服务端配置 config.yaml 的 max_result_bytes，未配置时 32768）；不足时 stop_reason=byte_budget、has_more=true，可用 next_offset 续取");
+            props.add("max_result_bytes", mrb);
+            if ("detect_dead_code".equals(tn)) {
+                JsonObject iu = new JsonObject();
+                iu.addProperty("type", "boolean");
+                iu.addProperty("description", "是否展开证据不足的 uncertain 符号（默认 false，只返回 uncertain_total/uncertain_by_reason 计数）");
+                iu.addProperty("default", false);
+                props.add("include_uncertain", iu);
+            }
+        }
+
         JsonObject result = new JsonObject();
         result.add("tools", toolsArray);
         sendResult(id, result);
@@ -717,64 +830,89 @@ public class McpServer {
         JsonObject arguments = params.has("arguments") ? params.getAsJsonObject("arguments") : new JsonObject();
 
         try {
-            var result = switch (toolName) {
-                case "list_projects" -> callListProjects(arguments);
-                case "list_modules" -> callListModules(arguments);
-                case "find_symbol" -> callFindSymbol(arguments);
-                case "find_references" -> callFindReferences(arguments);
-                case "get_call_graph" -> callGetCallGraph(arguments);
-                case "search_code" -> callSearchCode(arguments);
-                case "get_file_info" -> callGetFileInfo(arguments);
-                case "search_config" -> callSearchConfig(arguments);
-                case "find_dependencies" -> callFindDependencies(arguments);
-                case "health" -> callHealth(arguments);
-                case "search_all_projects" -> callSearchAllProjects(arguments);
-                case "find_implementations" -> callFindImplementations(arguments);
-                case "find_overrides" -> callFindOverrides(arguments);
-                case "find_usages" -> callFindUsages(arguments);
-                case "find_annotations" -> callFindAnnotations(arguments);
-                case "find_by_annotation" -> callFindByAnnotation(arguments);
-                case "find_api_routes" -> callFindApiRoutes(arguments);
-                case "find_route" -> callFindRoute(arguments);
-                case "get_type_hierarchy" -> callGetTypeHierarchy(arguments);
-                case "get_bean_dependencies" -> callGetBeanDependencies(arguments);
-                case "get_bean_dependents" -> callGetBeanDependents(arguments);
-                case "find_bean_sources" -> callFindBeanSources(arguments);
-                case "find_config_bindings" -> callFindConfigBindings(arguments);
-                case "complexity_report" -> callComplexityReport(arguments);
-                case "detect_dead_code" -> callDetectDeadCode(arguments);
-                case "find_circular_deps" -> callFindCircularDeps(arguments);
-                case "find_related_tests" -> callFindRelatedTests(arguments);
-                case "reindex" -> callReindex(arguments);
-                case "index_status" -> callIndexStatus(arguments);
-                case "search_symbols" -> callSearchSymbols(arguments);
-                case "get_code_metrics" -> callGetCodeMetrics(arguments);
+            String progressToken = extractProgressToken(params);
+            // 列表型工具：处理函数读取完整列表（limit 提升），原始 limit/offset 交给 OutputShaper 统一分页
+            JsonObject callArgs = OutputShaper.inflatedArgs(toolName, arguments);
+            Map<String, Object> result = switch (toolName) {
+                case "list_projects" -> callListProjects(callArgs);
+                case "list_modules" -> callListModules(callArgs);
+                case "find_symbol" -> callFindSymbol(callArgs);
+                case "find_references" -> callFindReferences(callArgs);
+                case "get_call_graph" -> callGetCallGraph(callArgs);
+                case "search_code" -> callSearchCode(callArgs);
+                case "get_file_info" -> callGetFileInfo(callArgs);
+                case "search_config" -> callSearchConfig(callArgs);
+                case "find_dependencies" -> callFindDependencies(callArgs);
+                case "health" -> callHealth(callArgs);
+                case "search_all_projects" -> callSearchAllProjects(callArgs);
+                case "find_implementations" -> callFindImplementations(callArgs);
+                case "find_overrides" -> callFindOverrides(callArgs);
+                case "find_usages" -> callFindUsages(callArgs);
+                case "find_annotations" -> callFindAnnotations(callArgs);
+                case "find_by_annotation" -> callFindByAnnotation(callArgs);
+                case "find_api_routes" -> callFindApiRoutes(callArgs);
+                case "find_route" -> callFindRoute(callArgs);
+                case "get_type_hierarchy" -> callGetTypeHierarchy(callArgs);
+                case "get_bean_dependencies" -> callGetBeanDependencies(callArgs);
+                case "get_bean_dependents" -> callGetBeanDependents(callArgs);
+                case "find_bean_sources" -> callFindBeanSources(callArgs);
+                case "find_config_bindings" -> callFindConfigBindings(callArgs);
+                case "find_conditional_beans" -> callFindConditionalBeans(callArgs);
+                case "trace_config_key" -> callTraceConfigKey(callArgs);
+                case "complexity_report" -> callComplexityReport(callArgs);
+                case "detect_dead_code" -> callDetectDeadCode(callArgs);
+                case "find_circular_deps" -> callFindCircularDeps(callArgs);
+                case "find_related_tests" -> callFindRelatedTests(callArgs);
+                case "reindex" -> callReindex(callArgs, progressToken);
+                case "index_status" -> callIndexStatus(callArgs);
+                case "search_symbols" -> callSearchSymbols(callArgs);
+                case "get_code_metrics" -> callGetCodeMetrics(callArgs);
                 default -> Map.of("error", "Unknown tool: " + toolName);
             };
-            sendToolResult(id, result);
+            var shaped = OutputShaper.shape(toolName, result, arguments, config.getMaxResultBytes());
+            sendToolResult(id, decorateIndexNotice(toolName, shaped));
         } catch (Exception e) {
             log.error("工具执行失败: {}", toolName, e);
             sendError(id, -32603, "Tool execution failed: " + e.getMessage());
         }
     }
 
+    /**
+     * 从 tools/call 的 params._meta.progressToken 取客户端提供的进度令牌（可为字符串或数字）。
+     * 未提供时返回 null：此时不发送 notifications/progress。
+     */
+    private String extractProgressToken(JsonObject params) {
+        if (params == null || !params.has("_meta")) return null;
+        JsonElement meta = params.get("_meta");
+        if (meta == null || !meta.isJsonObject()) return null;
+        JsonElement token = meta.getAsJsonObject().get("progressToken");
+        if (token == null || token.isJsonNull()) return null;
+        String value = token.getAsString();
+        return value.isEmpty() ? null : value;
+    }
+
     // ==================== Tool Implementations ====================
 
     private Map<String, Object> callListProjects(JsonObject args) {
         List<Map<String, Object>> projectList = new ArrayList<>();
+        int ready = 0;
         for (var entry : projects.entrySet()) {
             ProjectContext ctx = entry.getValue();
             Map<String, Object> info = new LinkedHashMap<>();
             info.put("name", entry.getKey());
             info.put("root", ctx.config().getProjectRoot().toString());
             info.put("data_dir", ctx.config().getDataDir().toString());
+            attachIndexReadiness(entry.getKey(), ctx, info);
+            if ("fresh".equals(info.get("state")) && !Boolean.TRUE.equals(info.get("indexing"))) ready++;
             projectList.add(info);
         }
-        return Map.of(
-            "projects", projectList,
-            "total", projectList.size(),
-            "default_project", defaultProjectName
-        );
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("projects", projectList);
+        out.put("total", projectList.size());
+        out.put("ready", ready);
+        out.put("not_ready", projectList.size() - ready);
+        out.put("default_project", defaultProjectName);
+        return out;
     }
 
     private Map<String, Object> callListModules(JsonObject args) {
@@ -816,38 +954,151 @@ public class McpServer {
     private Map<String, Object> callFindReferences(JsonObject args) throws Exception {
         ProjectContext ctx = resolveProject(args);
         StorageService storage = ctx.storage();
-        int limit = args.has("limit") ? args.get("limit").getAsInt() : 50;
+        if (!args.has("symbol_id") && !args.has("symbol_name")) {
+            return Map.of("error", "必须提供 symbol_id 或 symbol_name 参数");
+        }
+        List<SymbolUsage> allUsages = storage.findAllSymbolUsages();
+        if (allUsages.isEmpty()) {
+            // 旧索引（索引格式 < 4 或没有 Java 用法）：回退到 code_references，保持向后兼容
+            return legacyFindReferences(args, ctx, storage);
+        }
 
+        String projectName = resolveProjectName(args);
+        List<Symbol> allSymbols = storage.listAllSymbols(Integer.MAX_VALUE);
+        List<Symbol> targets;
+        String queryDesc;
+        if (args.has("symbol_id")) {
+            long symbolId = args.get("symbol_id").getAsLong();
+            targets = allSymbols.stream().filter(s -> s.id() == symbolId).toList();
+            queryDesc = "symbol_id=" + symbolId;
+        } else {
+            String pattern = args.get("symbol_name").getAsString();
+            targets = allSymbols.stream().filter(s -> namePatternMatches(s, pattern)).toList();
+            queryDesc = "symbol_name=" + pattern;
+        }
+
+        UsageResolver.Result resolved = new UsageResolver(allSymbols, allUsages).resolveAll();
+        List<Map<String, Object>> refs = new ArrayList<>();
+        for (Symbol target : targets) {
+            for (UsageResolver.Resolved r : resolved.forSymbol(target.id())) {
+                refs.add(usageReferenceItem(r, target));
+            }
+        }
+        refs.sort(Comparator.comparing((Map<String, Object> m) -> String.valueOf(m.get("from_file")))
+                .thenComparingInt(m -> ((Number) m.get("from_line")).intValue())
+                .thenComparingLong(m -> ((Number) m.get("symbol_id")).longValue()));
+
+        int exactCount = 0;
+        int ambiguousCount = 0;
+        for (Map<String, Object> m : refs) {
+            if ("exact".equals(m.get("resolution"))) exactCount++;
+            else if ("ambiguous".equals(m.get("resolution"))) ambiguousCount++;
+        }
+        Set<String> targetNames = new HashSet<>();
+        for (Symbol t : targets) targetNames.add(t.name());
+        int unresolvedSameName = 0;
+        for (UsageResolver.Resolved r : resolved.resolutions()) {
+            if (r.kind() == UsageResolver.ResolutionKind.UNRESOLVED && targetNames.contains(r.usage().refName())) {
+                unresolvedSameName++;
+            }
+        }
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("project", projectName);
+        out.put("query", queryDesc);
+        out.put("symbols_matched", targets.stream().map(s -> {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("id", s.id());
+            m.put("name", s.name());
+            m.put("qualified_name", s.qualifiedName());
+            m.put("kind", s.kind().name());
+            m.put("file", s.filePath());
+            m.put("line", s.startLine());
+            return m;
+        }).toList());
+        out.put("references", refs);
+        out.put("total", refs.size());
+        out.put("exact_count", exactCount);
+        out.put("ambiguous_count", ambiguousCount);
+        out.put("unresolved_same_name_usages", unresolvedSameName);
+        out.put("usages_indexed", allUsages.size());
+        out.put("evidence_mode", "symbol_usages");
+        out.put("notice", "引用来自 AST 用法在查询时的目标解析：EXACT 表示按 receiver 类型/同类成员/唯一同名候选且参数个数匹配后确定到该符号；"
+                + "AMBIGUOUS 表示名称与参数个数仍有多个同名候选，references 中每个候选各出现一次，不构成对任一候选已使用的证明；"
+                + "仅字符串/注解文本提及不在此列表；unresolved_same_name_usages 为同名但无法解析的候选数，>0 时不能据此断言该符号未被使用。");
+        return out;
+    }
+
+    private Map<String, Object> legacyFindReferences(JsonObject args, ProjectContext ctx, StorageService storage) throws Exception {
+        int limit = args.has("limit") ? args.get("limit").getAsInt() : 50;
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("project", resolveProjectName(args));
+        out.put("evidence_mode", "code_references");
         if (args.has("symbol_id")) {
             long symbolId = args.get("symbol_id").getAsLong();
             var references = storage.findReferencesBySymbol(symbolId);
-            return Map.of(
-                "project", resolveProjectName(args),
-                "references", references.stream().map(r -> Map.of(
-                    "id", r.id(),
-                    "from_file", r.fromFile(),
-                    "from_line", r.fromLine(),
-                    "context", r.context() != null ? r.context() : ""
-                )).toList(),
-                "total", references.size()
-            );
-        } else if (args.has("symbol_name")) {
+            out.put("references", references.stream().map(r -> {
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("id", r.id());
+                m.put("from_file", r.fromFile());
+                m.put("from_line", r.fromLine());
+                m.put("context", r.context() != null ? r.context() : "");
+                return m;
+            }).toList());
+            out.put("total", references.size());
+        } else {
             String namePattern = args.get("symbol_name").getAsString();
             var references = storage.findReferencesBySymbolName(namePattern, limit);
-            return Map.of(
-                "project", resolveProjectName(args),
-                "references", references.stream().map(r -> Map.of(
-                    "id", r.id(),
-                    "symbol_id", r.symbolId(),
-                    "from_file", r.fromFile(),
-                    "from_line", r.fromLine(),
-                    "context", r.context() != null ? r.context() : ""
-                )).toList(),
-                "total", references.size()
-            );
-        } else {
-            return Map.of("error", "必须提供 symbol_id 或 symbol_name 参数");
+            out.put("references", references.stream().map(r -> {
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("id", r.id());
+                m.put("symbol_id", r.symbolId());
+                m.put("from_file", r.fromFile());
+                m.put("from_line", r.fromLine());
+                m.put("context", r.context() != null ? r.context() : "");
+                return m;
+            }).toList());
+            out.put("total", references.size());
         }
+        out.put("notice", "当前索引没有 symbol_usages（旧索引格式），引用来自 code_references（名称级匹配，无法区分重载与同名符号，也不区分生产/测试）。"
+                + "建议完整 reindex 升级到索引格式 4 以获得 exact/ambiguous 解析。");
+        return out;
+    }
+
+    private Map<String, Object> usageReferenceItem(UsageResolver.Resolved r, Symbol target) {
+        SymbolUsage u = r.usage();
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("id", u.id());
+        m.put("symbol_id", target.id());
+        m.put("target", target.qualifiedName());
+        m.put("from_file", u.fromFile());
+        m.put("from_line", u.fromLine());
+        m.put("ref_kind", u.refKind());
+        m.put("ref_name", u.refName());
+        m.put("qualifier", u.qualifier());
+        m.put("receiver_type", u.receiverType());
+        m.put("arg_count", u.argCount());
+        m.put("caller_symbol", u.callerSymbol());
+        m.put("context", u.context() != null ? u.context() : "");
+        m.put("resolution", r.kind() == UsageResolver.ResolutionKind.EXACT ? "exact" : "ambiguous");
+        m.put("ambiguous", r.kind() == UsageResolver.ResolutionKind.AMBIGUOUS);
+        m.put("basis", r.basis());
+        String from = u.fromFile() == null ? "" : u.fromFile().replace('\\', '/');
+        m.put("scope", isTestPath(from) ? "test" : "production");
+        return m;
+    }
+
+    private static boolean isTestPath(String path) {
+        String p = "/" + path.replace('\\', '/');
+        return p.contains("/src/test/") || p.contains("/test/java/") || p.contains("/tests/") || p.endsWith("Test.java") || p.endsWith("Tests.java");
+    }
+
+    private static boolean namePatternMatches(Symbol s, String pattern) {
+        if (pattern.contains("*")) {
+            String regex = ".*" + pattern.replace(".", "\\.").replace("$", "\\$").replace("*", ".*") + ".*";
+            return (s.name() != null && s.name().matches(regex)) || (s.qualifiedName() != null && s.qualifiedName().matches(regex));
+        }
+        return (s.name() != null && s.name().contains(pattern)) || (s.qualifiedName() != null && s.qualifiedName().contains(pattern));
     }
 
     private Map<String, Object> callGetCallGraph(JsonObject args) throws Exception {
@@ -858,26 +1109,60 @@ public class McpServer {
         String filter = args.has("filter") ? args.get("filter").getAsString() : "all";
         int limit = args.has("limit") ? args.get("limit").getAsInt() : 50;
 
+        boolean includeCallers = "callers".equals(direction) || "both".equals(direction);
+        boolean includeCallees = "callees".equals(direction) || "both".equals(direction);
+
         var calls = storage.findCallsByMethod(methodName);
-        var callers = "callers".equals(direction) || "both".equals(direction)
-            ? calls.stream().filter(c -> c.calleeMethod().equals(methodName)).toList()
-            : List.<Call>of();
-        var callees = "callees".equals(direction) || "both".equals(direction)
-            ? calls.stream().filter(c -> c.callerMethod().equals(methodName)).toList()
-            : List.<Call>of();
+        String simpleName = simpleMethodName(methodName);
+        boolean looseUsed = false;
+
+        // 调用方：先精确匹配 callee_method = methodName；为空时按简单方法名宽松匹配名称级调用边
+        List<Call> callers = new ArrayList<>();
+        if (includeCallers) {
+            for (Call c : calls) {
+                if (c.calleeMethod().equals(methodName)) callers.add(c);
+            }
+            if (callers.isEmpty()) {
+                Set<Long> seenIds = new HashSet<>();
+                for (Call c : storage.findCallsByCalleeSimpleName(simpleName)) {
+                    if (seenIds.add(c.id())) {
+                        callers.add(c);
+                        looseUsed = true;
+                    }
+                }
+            }
+        }
+        // 被调用方：先精确匹配 caller_method = methodName；仅当传入短方法名时按调用方简单名宽松匹配
+        List<Call> callees = new ArrayList<>();
+        if (includeCallees) {
+            for (Call c : calls) {
+                if (c.callerMethod().equals(methodName)) callees.add(c);
+            }
+            if (callees.isEmpty() && !methodName.contains(".")) {
+                Set<Long> seenIds = new HashSet<>();
+                for (Call c : storage.findCallsByCallerSimpleName(simpleName)) {
+                    if (c.callerMethod().equals(methodName)) continue;
+                    if (seenIds.add(c.id())) {
+                        callees.add(c);
+                        looseUsed = true;
+                    }
+                }
+            }
+        }
 
         // 应用过滤
         if ("project".equals(filter)) {
-            callers = callers.stream().filter(c -> !isJdkMethod(c.callerMethod())).toList();
-            callees = callees.stream().filter(c -> !isJdkMethod(c.calleeMethod())).toList();
+            callers.removeIf(c -> isJdkMethod(c.callerMethod()));
+            callees.removeIf(c -> isJdkMethod(c.calleeMethod()));
         } else if ("jdk".equals(filter)) {
-            callers = callers.stream().filter(c -> isJdkMethod(c.callerMethod())).toList();
-            callees = callees.stream().filter(c -> isJdkMethod(c.calleeMethod())).toList();
+            callers.removeIf(c -> !isJdkMethod(c.callerMethod()));
+            callees.removeIf(c -> !isJdkMethod(c.calleeMethod()));
         }
 
         // 应用限制
-        callers = callers.stream().limit(limit).toList();
-        callees = callees.stream().limit(limit).toList();
+        List<Call> callersLimited = callers.size() > limit ? new ArrayList<>(callers.subList(0, limit)) : callers;
+        List<Call> calleesLimited = callees.size() > limit ? new ArrayList<>(callees.subList(0, limit)) : callees;
+        String matchMode = looseUsed ? "loose_name_only" : (callers.isEmpty() && callees.isEmpty() ? "none" : "exact");
 
         // 查找当前方法所在的文件
         String callerFilePath = null;
@@ -887,12 +1172,7 @@ public class McpServer {
         }
         final String finalCallerFile = callerFilePath;
 
-        return Map.of(
-            "project", resolveProjectName(args),
-            "method", methodName,
-            "filter", filter,
-            "limit", limit,
-            "callers", callers.stream().map(c -> {
+        List<Map<String, Object>> callerList = callersLimited.stream().map(c -> {
                 String file = c.callerFile();
                 if (file == null || file.isEmpty() || "unknown".equals(file)) {
                     try {
@@ -900,13 +1180,16 @@ public class McpServer {
                         if (sym.isPresent()) file = sym.get().filePath();
                     } catch (Exception e) {}
                 }
-                return Map.of(
-                    "method", c.callerMethod(),
-                    "file", file != null ? file : "unknown",
-                    "line", c.callerLine()
-                );
-            }).toList(),
-            "callees", callees.stream().map(c -> {
+                boolean exact = c.calleeMethod().equals(methodName);
+                Map<String, Object> item = new LinkedHashMap<>();
+                item.put("method", c.callerMethod());
+                item.put("file", file != null ? file : "unknown");
+                item.put("line", c.callerLine());
+                item.put("match", exact ? "exact" : "unresolved_name_match");
+                if (!exact) item.put("stored_callee", c.calleeMethod());
+                return item;
+            }).toList();
+        List<Map<String, Object>> calleeList = calleesLimited.stream().map(c -> {
                 String calleeFile = c.calleeFile();
                 String calleeType = null;
 
@@ -918,7 +1201,7 @@ public class McpServer {
                             calleeFile = calleeSymbol.get().filePath();
                         } else {
                             // 尝试在当前文件的同级符号中查找
-                            String calleeName = extractSimpleName(c.calleeMethod());
+                            String calleeName = simpleMethodName(c.calleeMethod());
                             if (finalCallerFile != null) {
                                 var sameFileSymbols = storage.findSymbolsByFile(finalCallerFile);
                                 for (var s : sameFileSymbols) {
@@ -947,17 +1230,56 @@ public class McpServer {
                     }
                 }
 
+                boolean resolved = calleeFile != null && !calleeFile.isEmpty() && !"unknown".equals(calleeFile);
                 Map<String, Object> result = new LinkedHashMap<>();
                 result.put("method", c.calleeMethod());
-                result.put("file", calleeFile != null ? calleeFile : "unknown");
+                result.put("file", resolved ? calleeFile : "unknown");
                 result.put("line", c.callerLine());
+                result.put("kind", c.calleeMethod().contains("::") ? "method_reference" : "method_call");
+                result.put("resolved_file", resolved);
                 if (calleeType != null) {
                     result.put("type", calleeType);
                 }
                 return result;
-            }).toList(),
-            "total", callers.size() + callees.size()
-        );
+            }).toList();
+
+        Map<String, Object> coverage = new LinkedHashMap<>();
+        coverage.put("complete", false);
+        coverage.put("method_resolution", "name_based_partial");
+        coverage.put("includes", List.of(
+            "方法体内的方法调用表达式（含 lambda 体内的调用，归属于定义 lambda 的外层方法）",
+            "方法引用 Scope::method（记录为名称级调用边，kind=method_reference）",
+            "裸方法名与 this.method 调用在同一文件内解析到同名方法符号"
+        ));
+        coverage.put("limitations", List.of(
+            "未做完整类型解析：变量/链式调用（如 service.foo()）当精确限定名查不到时，callee 只以名称级保存，可能未指向真实声明或只指向同名方法",
+            "接口/抽象类的多态调用只指向声明处，不展开到实现类；重载方法共用同一限定名",
+            "反射、字符串拼装、配置驱动（如 @Scheduled 入口）等动态调用不产生调用边",
+            "响应式回调中的 lambda：其体内调用归属于定义它的外层方法，而不是回调最终执行者；回调发生时机无法从静态调用图判断"
+        ));
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("project", resolveProjectName(args));
+        out.put("method", methodName);
+        out.put("filter", filter);
+        out.put("limit", limit);
+        out.put("match_mode", matchMode);
+        out.put("callers", callerList);
+        out.put("callees", calleeList);
+        out.put("total", callersLimited.size() + calleesLimited.size());
+        out.put("coverage", coverage);
+        List<String> notices = new ArrayList<>();
+        if ("loose_name_only".equals(matchMode)) {
+            notices.add("精确限定名没有命中，结果按简单方法名宽松匹配（match_mode=loose_name_only），可能包含不同类的同名方法，请核对 file/line。");
+        }
+        if (includeCallers && callerList.isEmpty()) {
+            notices.add("未找到调用方记录；这不代表没有调用方：可能调用以未解析名称保存、位于未索引文件，或经由反射/动态代理触发，请结合 grep 或运行态验证。");
+        }
+        if (includeCallees && calleeList.isEmpty()) {
+            notices.add("未找到从该方法出发的调用记录；可能调用以未解析名称保存、位于未索引文件，或经由反射/动态代理/回调触发，请先确认 index_status 并就绪后再复核。");
+        }
+        if (!notices.isEmpty()) out.put("notice", String.join(" ", notices));
+        return out;
     }
 
     /**
@@ -967,6 +1289,18 @@ public class McpServer {
         if (name == null) return "";
         int lastDot = name.lastIndexOf('.');
         return lastDot >= 0 ? name.substring(lastDot + 1) : name;
+    }
+
+    /**
+     * 提取简单方法名：兼容方法引用 Scope::method 与 a.b.method 限定名。
+     */
+    private String simpleMethodName(String name) {
+        if (name == null) return "";
+        String s = name;
+        int idx = s.lastIndexOf("::");
+        if (idx >= 0) s = s.substring(idx + 2);
+        int lastDot = s.lastIndexOf('.');
+        return lastDot >= 0 ? s.substring(lastDot + 1) : s;
     }
 
     /**
@@ -1082,40 +1416,134 @@ public class McpServer {
                methodName.startsWith("ch.qos.logback.");
     }
 
+    /**
+     * search_code：基于 {@link CodeSearchEngine} 对索引中的符号与代码块做本地扫描。
+     * 支持子串/通配符/正则、include/exclude 路径过滤、offset/limit 分页与生产/测试标注；
+     * 返回的 total 是精确命中总数（不受分页影响）。
+     */
     private Map<String, Object> callSearchCode(JsonObject args) throws Exception {
         ProjectContext ctx = resolveProject(args);
-        String query = args.get("query").getAsString();
-        int limit = args.has("limit") ? args.get("limit").getAsInt() : 20;
+        return buildSearchResult(resolveProjectName(args), ctx, args);
+    }
 
-        SearchResult result = ctx.searchProvider().search(query, limit);
-        return Map.of(
-            "project", resolveProjectName(args),
-            "symbols", result.symbols().stream().map(s -> {
-                Map<String, Object> symbolMap = new LinkedHashMap<>();
-                symbolMap.put("name", s.name());
-                symbolMap.put("qualified_name", s.qualifiedName());
-                symbolMap.put("kind", s.kind().name());
-                symbolMap.put("file", s.filePath());
-                symbolMap.put("line", s.startLine());
-                // 添加高亮信息
-                symbolMap.put("highlights", computeHighlights(s.name(), query));
-                return symbolMap;
-            }).toList(),
-            "chunks", result.chunks().stream().map(c -> {
-                Map<String, Object> chunkMap = new LinkedHashMap<>();
-                chunkMap.put("file", c.filePath());
-                chunkMap.put("name", c.name() != null ? c.name() : "");
-                chunkMap.put("type", c.type().name());
-                chunkMap.put("line", c.startLine());
-                // 为代码块内容添加高亮
-                if (c.content() != null) {
-                    chunkMap.put("highlights", computeHighlights(c.content(), query));
-                }
-                return chunkMap;
-            }).toList(),
-            "total", result.totalHits(),
-            "query_time_ms", result.queryTimeMs()
-        );
+    /**
+     * search_code 与 search_all_projects 共用的检索实现：解析参数、调用 CodeSearchEngine.search
+     * 并构造对外结果（symbols / chunks / matches / 统计 / 覆盖信息）。不附加 index_notice。
+     */
+    private Map<String, Object> buildSearchResult(String projectName, ProjectContext ctx, JsonObject args) throws Exception {
+        String query = args.get("query").getAsString();
+        boolean regex = args.has("regex") && !args.get("regex").isJsonNull() && args.get("regex").getAsBoolean();
+        String include = args.has("include") && !args.get("include").isJsonNull() ? args.get("include").getAsString() : null;
+        String exclude = args.has("exclude") && !args.get("exclude").isJsonNull() ? args.get("exclude").getAsString() : null;
+        int offset = args.has("offset") && !args.get("offset").isJsonNull() ? args.get("offset").getAsInt() : 0;
+        int limit = args.has("limit") && !args.get("limit").isJsonNull()
+                ? args.get("limit").getAsInt() : CodeSearchEngine.DEFAULT_LIMIT;
+        String sourceArg = args.has("source") && !args.get("source").isJsonNull() ? args.get("source").getAsString() : null;
+        String source = CodeSearchEngine.normalizeSource(sourceArg);
+
+        long startedAt = System.nanoTime();
+        CodeSearchEngine.Page page = CodeSearchEngine.search(ctx.config().getProjectRoot(), ctx.storage(),
+                new CodeSearchEngine.Request(query, regex, include, exclude, offset, limit, source), ctx.config());
+        long elapsedMs = (System.nanoTime() - startedAt) / 1_000_000;
+
+        boolean wildcard = !regex && (query.indexOf('*') >= 0 || query.indexOf('?') >= 0);
+        // 只有字面子串查询的高亮位置是精确的：通配符和正则无法把匹配区间映射回原文，统一返回空数组
+        boolean highlightLiteral = !regex && !wildcard;
+        String mode = regex ? "regex" : (wildcard ? "wildcard" : "substring");
+
+        List<Map<String, Object>> symbolMaps = new ArrayList<>();
+        for (Symbol s : page.symbols()) {
+            Map<String, Object> symbolMap = new LinkedHashMap<>();
+            symbolMap.put("name", s.name());
+            symbolMap.put("qualified_name", s.qualifiedName());
+            symbolMap.put("kind", s.kind().name());
+            symbolMap.put("file", s.filePath());
+            symbolMap.put("line", s.startLine());
+            symbolMap.put("file_line", s.filePath() + ":" + s.startLine());
+            symbolMap.put("scope", CodeSearchEngine.isTestPath(s.filePath()) ? "test" : "production");
+            symbolMap.put("highlights", highlightLiteral ? computeHighlights(s.name(), query) : List.of());
+            symbolMaps.add(symbolMap);
+        }
+        List<Map<String, Object>> chunkMaps = new ArrayList<>();
+        for (Chunk c : page.chunks()) {
+            Map<String, Object> chunkMap = new LinkedHashMap<>();
+            chunkMap.put("file", c.filePath());
+            chunkMap.put("name", c.name() != null ? c.name() : "");
+            chunkMap.put("type", c.type().name());
+            chunkMap.put("line", c.startLine());
+            chunkMap.put("file_line", c.filePath() + ":" + c.startLine());
+            chunkMap.put("scope", CodeSearchEngine.isTestPath(c.filePath()) ? "test" : "production");
+            // 为代码块内容添加高亮（字面子串查询）
+            if (c.content() != null) {
+                chunkMap.put("highlights", highlightLiteral ? computeHighlights(c.content(), query) : List.of());
+            }
+            chunkMaps.add(chunkMap);
+        }
+        List<Map<String, Object>> matchMaps = new ArrayList<>();
+        for (CodeSearchEngine.LineMatch m : page.matches()) {
+            Map<String, Object> matchMap = new LinkedHashMap<>();
+            matchMap.put("file", m.filePath());
+            matchMap.put("line", m.line());
+            matchMap.put("column", m.column());
+            matchMap.put("file_line", m.filePath() + ":" + m.line());
+            matchMap.put("scope", CodeSearchEngine.isTestPath(m.filePath()) ? "test" : "production");
+            matchMap.put("text", m.text());
+            matchMaps.add(matchMap);
+        }
+
+        Map<String, Object> byScope = new LinkedHashMap<>();
+        byScope.put("production", page.productionHits());
+        byScope.put("test", page.testHits());
+
+        CodeSearchEngine.ScanStats stats = page.scanStats();
+        Map<String, Object> workspaceScan = new LinkedHashMap<>();
+        workspaceScan.put("files_scanned", stats.filesScanned());
+        workspaceScan.put("files_skipped_large", stats.filesSkippedLarge());
+        workspaceScan.put("files_skipped_binary", stats.filesSkippedBinary());
+        workspaceScan.put("files_skipped_unreadable", stats.filesSkippedUnreadable());
+        workspaceScan.put("bytes_scanned", stats.bytesScanned());
+        workspaceScan.put("truncated", stats.truncated());
+        workspaceScan.put("stop_reason", stats.stopReason());
+
+        List<String> sources = new ArrayList<>();
+        if (!CodeSearchEngine.SOURCE_FILES.equals(source)) sources.add("index");
+        if (!CodeSearchEngine.SOURCE_INDEX.equals(source) && ctx.config().getProjectRoot() != null) sources.add("files");
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("project", projectName);
+        out.put("source", source);
+        out.put("symbols", symbolMaps);
+        out.put("chunks", chunkMaps);
+        out.put("matches", matchMaps);
+        out.put("total", page.total());
+        out.put("total_symbols", page.totalSymbols());
+        out.put("total_chunks", page.totalChunks());
+        out.put("total_matches", page.totalMatches());
+        out.put("offset", page.offset());
+        out.put("limit", page.limit());
+        out.put("returned", symbolMaps.size() + chunkMaps.size() + matchMaps.size());
+        out.put("returned_symbols", symbolMaps.size());
+        out.put("returned_chunks", chunkMaps.size());
+        out.put("returned_matches", matchMaps.size());
+        out.put("has_more", page.hasMore());
+        out.put("next_offset", page.nextOffset());
+        out.put("by_scope", byScope);
+        out.put("sources", sources);
+        out.put("workspace_scan", workspaceScan);
+        Map<String, Object> searchScope = new LinkedHashMap<>();
+        boolean respectGitignore = ctx.config().isRespectGitignore();
+        String[] configuredExcludes = ctx.config().getExcludePatterns();
+        searchScope.put("gitignore_applied", respectGitignore);
+        searchScope.put("config_exclude_patterns", configuredExcludes == null ? List.of() : Arrays.asList(configuredExcludes));
+        searchScope.put("include_patterns_applied_to_text_scan", false);
+        searchScope.put("note", "工作区文本检索（source=all/files）服从 .gitignore、内置排除目录与 exclude_patterns；"
+                + "include_patterns 只在索引构建时限制进入索引的文件，不限制文本检索覆盖的未索引文本类型。"
+                + "命中范围以 workspace_scan.truncated 为准，仍建议用 git grep 做最终核对。");
+        out.put("search_scope", searchScope);
+        out.put("mode", mode);
+        out.put("scan", "local_scan");
+        out.put("query_time_ms", elapsedMs);
+        return out;
     }
 
     private Map<String, Object> callGetFileInfo(JsonObject args) throws Exception {
@@ -1558,18 +1986,323 @@ public class McpServer {
 
         var bindings = storage.findConfigBindingsByPrefix(prefix);
 
-        return Map.of(
-            "project", resolveProjectName(args),
-            "config_prefix", prefix,
-            "bindings", bindings.stream().map(b -> Map.of(
-                "config_key", b.configKey(),
-                "field_name", b.fieldName(),
-                "binding_type", b.bindingType(),
-                "file", b.filePath(),
-                "line", b.startLine()
-            )).toList(),
-            "total", bindings.size()
-        );
+        List<Map<String, Object>> items = new ArrayList<>();
+        for (var b : bindings) {
+            if (items.size() >= limit) break;
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("config_key", b.configKey());
+            item.put("field_name", b.fieldName());
+            item.put("binding_type", b.bindingType());
+            item.put("file", b.filePath());
+            item.put("line", b.startLine());
+            if (b.symbolId() > 0) {
+                Optional<Symbol> owner = storage.findSymbolById(b.symbolId());
+                if (owner.isPresent()) {
+                    item.put("owner", owner.get().qualifiedName());
+                    item.put("owner_kind", owner.get().kind().name());
+                    if (owner.get().returnType() != null) item.put("field_type", owner.get().returnType());
+                }
+            }
+            items.add(item);
+        }
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("project", resolveProjectName(args));
+        out.put("config_prefix", prefix);
+        out.put("bindings", items);
+        out.put("total", bindings.size());
+        return out;
+    }
+
+    // ==================== 条件装配评估 ====================
+
+    private Map<String, Object> callFindConditionalBeans(JsonObject args) throws Exception {
+        ProjectContext ctx = resolveProject(args);
+        StorageService storage = ctx.storage();
+        String projectName = resolveProjectName(args);
+        String overrides = args.has("config_overrides") && !args.get("config_overrides").isJsonNull()
+            ? args.get("config_overrides").getAsString() : null;
+        String filter = args.has("filter") && !args.get("filter").isJsonNull()
+            ? args.get("filter").getAsString() : null;
+        int limit = args.has("limit") ? Math.max(1, args.get("limit").getAsInt()) : 100;
+        boolean includeUnknown = args.has("include_unknown") && !args.get("include_unknown").isJsonNull()
+            && args.get("include_unknown").getAsBoolean();
+        Map<String, String> assumptions = ConditionalBeanEvaluator.parseConfigOverrides(overrides);
+
+        // 条件注解 + @Bean 注解（让带条件注解的类中的 @Bean 方法继承类级条件）
+        List<String> lookupNames = new ArrayList<>(ConditionalBeanEvaluator.CONDITIONAL_ANNOTATIONS);
+        lookupNames.add("Bean");
+        List<Annotation> all = storage.findAnnotationsByNames(lookupNames);
+        Map<Long, List<Annotation>> annotationsBySymbol = new LinkedHashMap<>();
+        for (Annotation ann : all) {
+            annotationsBySymbol.computeIfAbsent(ann.symbolId(), k -> new ArrayList<>()).add(ann);
+        }
+
+        Map<Long, Symbol> symbolCache = new HashMap<>();
+        for (Long id : annotationsBySymbol.keySet()) {
+            Optional<Symbol> sym = storage.findSymbolById(id);
+            sym.ifPresent(s -> symbolCache.put(id, s));
+        }
+
+        // 候选：自身带条件注解的类/方法 + 可能继承类级条件的 @Bean 方法
+        LinkedHashSet<Long> candidateIds = new LinkedHashSet<>();
+        for (var e : annotationsBySymbol.entrySet()) {
+            Symbol sym = symbolCache.get(e.getKey());
+            if (sym == null) continue;
+            boolean hasCondition = false;
+            boolean isBeanMethod = false;
+            for (Annotation ann : e.getValue()) {
+                if (ConditionalBeanEvaluator.isConditionalAnnotation(ann.name())) hasCondition = true;
+                if ("Bean".equals(ann.name())) isBeanMethod = true;
+            }
+            if (hasCondition || (isBeanMethod && sym.kind() == Symbol.SymbolKind.METHOD)) {
+                candidateIds.add(e.getKey());
+            }
+        }
+
+        Map<String, List<Symbol>> fileSymbolsCache = new HashMap<>();
+        String filterLower = filter != null && !filter.isBlank() ? filter.toLowerCase(Locale.ROOT) : null;
+        List<Map<String, Object>> details = new ArrayList<>();
+        List<String> presentNames = new ArrayList<>();
+        List<String> absentNames = new ArrayList<>();
+        List<String> unknownNames = new ArrayList<>();
+        int truncatedCount = 0;
+
+        for (Long id : candidateIds) {
+            Symbol sym = symbolCache.get(id);
+            if (sym == null) continue;
+            List<Map<String, Object>> conditionDetails = new ArrayList<>();
+            List<ConditionalBeanEvaluator.ConditionEvaluation> evals = new ArrayList<>();
+            // 自身条件注解
+            for (Annotation ann : annotationsBySymbol.getOrDefault(id, List.of())) {
+                if (!ConditionalBeanEvaluator.isConditionalAnnotation(ann.name())) continue;
+                addConditionDetail(conditionDetails, evals, ann,
+                    sym.kind() == Symbol.SymbolKind.CLASS ? "class" : "method", sym.qualifiedName(), assumptions);
+            }
+            // 继承所在类的类级条件
+            if (sym.kind() == Symbol.SymbolKind.METHOD && sym.parentClass() != null && !sym.parentClass().isEmpty()) {
+                List<Symbol> fileSymbols = fileSymbolsCache.computeIfAbsent(sym.filePath(), fp -> {
+                    try {
+                        return storage.findSymbolsByFile(fp);
+                    } catch (Exception ex) {
+                        return List.of();
+                    }
+                });
+                for (Symbol cls : fileSymbols) {
+                    if (cls.kind() == Symbol.SymbolKind.CLASS && cls.name().equals(sym.parentClass())) {
+                        for (Annotation ann : annotationsBySymbol.getOrDefault(cls.id(), List.of())) {
+                            if (!ConditionalBeanEvaluator.isConditionalAnnotation(ann.name())) continue;
+                            addConditionDetail(conditionDetails, evals, ann, "class_inherited", cls.qualifiedName(), assumptions);
+                        }
+                        break;
+                    }
+                }
+            }
+            if (evals.isEmpty()) continue;
+            String evaluation = ConditionalBeanEvaluator.aggregate(evals);
+
+            if (filterLower != null) {
+                boolean hit = sym.name().toLowerCase(Locale.ROOT).contains(filterLower)
+                    || sym.qualifiedName().toLowerCase(Locale.ROOT).contains(filterLower);
+                if (!hit) {
+                    for (Map<String, Object> cd : conditionDetails) {
+                        String annName = String.valueOf(cd.get("annotation")).toLowerCase(Locale.ROOT);
+                        if (annName.contains(filterLower)) { hit = true; break; }
+                    }
+                }
+                if (!hit) continue;
+            }
+
+            if (ConditionalBeanEvaluator.MATCH.equals(evaluation)) presentNames.add(sym.qualifiedName());
+            else if (ConditionalBeanEvaluator.MISMATCH.equals(evaluation)) absentNames.add(sym.qualifiedName());
+            else unknownNames.add(sym.qualifiedName());
+
+            if (ConditionalBeanEvaluator.UNKNOWN.equals(evaluation) && !includeUnknown) {
+                // unknown 明细默认折叠，只保留计数，避免几十 KB 的“全是 unknown”输出
+                continue;
+            }
+            Map<String, Object> bean = new LinkedHashMap<>();
+            bean.put("name", sym.name());
+            bean.put("qualified_name", sym.qualifiedName());
+            bean.put("kind", sym.kind().name());
+            bean.put("file", sym.filePath());
+            bean.put("line", sym.startLine());
+            bean.put("evaluation", evaluation);
+            bean.put("conditions", conditionDetails);
+            details.add(bean);
+        }
+
+        // 排序：absent 优先（最需要关注），其次 unknown，最后 present
+        details.sort((x, y) -> {
+            int px = evaluationRank((String) x.get("evaluation"));
+            int py = evaluationRank((String) y.get("evaluation"));
+            if (px != py) return Integer.compare(px, py);
+            return String.valueOf(x.get("qualified_name")).compareTo(String.valueOf(y.get("qualified_name")));
+        });
+        if (details.size() > limit) {
+            truncatedCount = details.size() - limit;
+            details = new ArrayList<>(details.subList(0, limit));
+        }
+
+        Map<String, Object> summary = new LinkedHashMap<>();
+        summary.put("total", presentNames.size() + absentNames.size() + unknownNames.size());
+        summary.put("present", presentNames.size());
+        summary.put("absent", absentNames.size());
+        summary.put("unknown", unknownNames.size());
+        summary.put("returned", details.size());
+        summary.put("truncated", truncatedCount);
+        summary.put("unknown_expanded", includeUnknown);
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("project", projectName);
+        out.put("assumptions", assumptions);
+        out.put("summary", summary);
+        out.put("present", presentNames.size() > limit ? presentNames.subList(0, limit) : presentNames);
+        out.put("absent", absentNames.size() > limit ? absentNames.subList(0, limit) : absentNames);
+        if (includeUnknown) {
+            out.put("unknown", unknownNames.size() > limit ? unknownNames.subList(0, limit) : unknownNames);
+        } else {
+            // 默认折叠 unknown：不在 beans/unknown 中展开明细，只给计数（仍可在 summary.unknown 查看）
+            out.put("unknown", List.of());
+            out.put("unknown_total", unknownNames.size());
+            out.put("unknown_folded", true);
+            out.put("hint", unknownNames.isEmpty() ? "没有 unknown 条件；如需展开可传 include_unknown=true（当前无需）"
+                : "unknown 明细已折叠（共 " + unknownNames.size() + " 条）：传 include_unknown=true 可展开查看；"
+                + "先提供 config_overrides 假设配置（如 app.jwt.enabled=false）可让更多 @ConditionalOnProperty 条件变为 present/absent。");
+        }
+        out.put("beans", details);
+        out.put("evaluable_annotations", List.of("ConditionalOnProperty"));
+        out.put("coverage", "静态评估：仅 @ConditionalOnProperty 可按 config_overrides 确定判定（多属性 AND；havingValue 为空表示属性存在且不等于 false；matchIfMissing 在属性缺失时生效）。"
+            + "未提供假设值的属性、@ConditionalOnMissingBean/@ConditionalOnBean/@ConditionalOnClass/@Profile 等依赖运行时的条件一律为 unknown，不代表 Bean 一定注册或一定缺席。"
+            + "第三方 jar 自动配置与 @ComponentScan 引用的外部注册不在索引范围；需要运行时确认请结合 Spring 条件评估报告或启动日志。");
+        return out;
+    }
+
+    private static int evaluationRank(String evaluation) {
+        if (ConditionalBeanEvaluator.MISMATCH.equals(evaluation)) return 0;
+        if (ConditionalBeanEvaluator.UNKNOWN.equals(evaluation)) return 1;
+        return 2;
+    }
+
+    private void addConditionDetail(List<Map<String, Object>> details,
+                                    List<ConditionalBeanEvaluator.ConditionEvaluation> evals,
+                                    Annotation ann, String scope, String owner,
+                                    Map<String, String> assumptions) {
+        ConditionalBeanEvaluator.ConditionEvaluation r = ConditionalBeanEvaluator.evaluate(ann, assumptions);
+        evals.add(r);
+        Map<String, Object> d = new LinkedHashMap<>();
+        d.put("annotation", ann.name());
+        d.put("attributes", ann.attributes() != null ? ann.attributes() : Map.of());
+        d.put("scope", scope);
+        d.put("owner", owner);
+        d.put("evaluation", r.evaluation());
+        d.put("reason", r.reason());
+        details.add(d);
+    }
+
+    // ==================== 配置键追踪 ====================
+
+    private Map<String, Object> callTraceConfigKey(JsonObject args) throws Exception {
+        ProjectContext ctx = resolveProject(args);
+        StorageService storage = ctx.storage();
+        String projectName = resolveProjectName(args);
+        String rawKey = args.get("config_key").getAsString();
+        if (rawKey.trim().isEmpty()) {
+            throw new IllegalArgumentException("config_key 不能为空");
+        }
+        rawKey = rawKey.trim();
+        int limit = args.has("limit") ? Math.max(1, args.get("limit").getAsInt()) : 50;
+        String key = ConfigBindingExtractor.canonicalPropertyName(rawKey);
+
+        List<Map<String, Object>> configEntries = new ArrayList<>();
+        int entryMatchCount = 0;
+        for (ConfigEntry e : storage.findAllConfigEntries()) {
+            if (!entryMatches(e, key)) continue;
+            entryMatchCount++;
+            if (configEntries.size() >= limit) continue;
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("key", e.key());
+            item.put("normalized_key", ConfigBindingExtractor.canonicalPropertyName(e.key()));
+            item.put("value", e.value());
+            item.put("config_type", e.configType().name());
+            item.put("file", e.filePath());
+            item.put("line", e.line());
+            if (e.content() != null && !e.content().isEmpty()) item.put("content", e.content());
+            configEntries.add(item);
+        }
+
+        List<Map<String, Object>> bindings = new ArrayList<>();
+        int bindingMatchCount = 0;
+        int cpCount = 0, valueCount = 0, envCount = 0;
+        for (ConfigBinding b : storage.findAllConfigBindings()) {
+            String bKey = ConfigBindingExtractor.canonicalPropertyName(b.configKey());
+            if (!relatedConfigKey(key, bKey)) continue;
+            bindingMatchCount++;
+            if ("ConfigurationProperties".equals(b.bindingType())) cpCount++;
+            else if ("Value".equals(b.bindingType())) valueCount++;
+            else if ("Environment".equals(b.bindingType())) envCount++;
+            if (bindings.size() >= limit) continue;
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("config_key", b.configKey());
+            item.put("normalized_key", bKey);
+            item.put("field_name", b.fieldName());
+            item.put("binding_type", b.bindingType());
+            item.put("file", b.filePath());
+            item.put("line", b.startLine());
+            if (b.symbolId() > 0) {
+                Optional<Symbol> owner = storage.findSymbolById(b.symbolId());
+                if (owner.isPresent()) {
+                    item.put("owner_qualified_name", owner.get().qualifiedName());
+                    item.put("owner_name", owner.get().name());
+                    item.put("owner_kind", owner.get().kind().name());
+                    if (owner.get().returnType() != null) item.put("type", owner.get().returnType());
+                    if (owner.get().signature() != null) item.put("signature", owner.get().signature());
+                }
+            }
+            bindings.add(item);
+        }
+
+        Map<String, Object> summary = new LinkedHashMap<>();
+        summary.put("config_entries", entryMatchCount);
+        summary.put("bindings", bindingMatchCount);
+        summary.put("configuration_properties_bindings", cpCount);
+        summary.put("value_reads", valueCount);
+        summary.put("environment_reads", envCount);
+        summary.put("config_entries_returned", configEntries.size());
+        summary.put("bindings_returned", bindings.size());
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("project", projectName);
+        out.put("config_key", rawKey);
+        out.put("normalized_key", key);
+        out.put("config_entries", configEntries);
+        out.put("bindings", bindings);
+        out.put("summary", summary);
+        out.put("coverage", "键名按 relaxed binding 规范化（点分段 + kebab-case），支持父键/子键前缀关联；.env 键按下划线转点号近似匹配。"
+            + "覆盖范围仅限静态可解析内容：@ConfigurationProperties 字段（camelCase 自动转 kebab-case）、字段上的 @Value(\"${key:default}\")、"
+            + "接收者名称含 env 的 getProperty/getRequiredProperty/containsProperty(\"key\") 字面量调用。"
+            + "常量拼接、嵌套占位符、构造器参数/方法参数上的 @Value、通过 java.util.Properties 或自定义封装读取的配置、第三方 jar 不在覆盖范围；"
+            + "空结果不能直接当作“未使用/未配置”，请结合 index_status 与 grep/运行态复核。");
+        return out;
+    }
+
+    private static boolean entryMatches(ConfigEntry e, String normalizedKey) {
+        String entryKey = ConfigBindingExtractor.canonicalPropertyName(e.key());
+        if (relatedConfigKey(normalizedKey, entryKey)) return true;
+        if (e.configType() == ConfigEntry.ConfigType.ENV) {
+            // .env 通常写作 APP_JWT_ENABLED：下划线转点号后近似匹配 app.jwt.enabled
+            String envKey = e.key() != null ? e.key().toLowerCase(Locale.ROOT).replace('_', '.') : "";
+            return relatedConfigKey(normalizedKey, ConfigBindingExtractor.canonicalPropertyName(envKey));
+        }
+        return false;
+    }
+
+    /**
+     * 两个规范化配置键是否相关：相等，或一方是另一方的父键（以 "." 衔接）。
+     */
+    private static boolean relatedConfigKey(String a, String b) {
+        if (a == null || b == null || a.isEmpty() || b.isEmpty()) return false;
+        return a.equals(b) || b.startsWith(a + ".") || a.startsWith(b + ".");
     }
 
     private Map<String, Object> callComplexityReport(JsonObject args) throws Exception {
@@ -1667,23 +2400,81 @@ public class McpServer {
     private Map<String, Object> callDetectDeadCode(JsonObject args) throws Exception {
         ProjectContext ctx = resolveProject(args);
         StorageService storage = ctx.storage();
-        int limit = args.has("limit") ? args.get("limit").getAsInt() : 50;
+        String projectName = resolveProjectName(args);
+        boolean includeFields = args.has("include_fields") && !args.get("include_fields").isJsonNull()
+            && args.get("include_fields").getAsBoolean();
+        boolean includeUncertain = args.has("include_uncertain") && !args.get("include_uncertain").isJsonNull()
+            && args.get("include_uncertain").getAsBoolean();
 
-        var detector = new com.sodlinken.jindexer.analysis.DeadCodeDetector(storage);
-        var deadCode = detector.detect();
+        var detector = new com.sodlinken.jindexer.analysis.DeadCodeDetector(storage, ctx.config().getProjectRoot());
+        var report = detector.analyze(includeFields);
 
-        return Map.of(
-            "project", resolveProjectName(args),
-            "dead_code", deadCode.stream().limit(limit).map(d -> Map.of(
-                "name", d.name(),
-                "qualified_name", d.qualifiedName(),
-                "kind", d.kind(),
-                "file", d.filePath(),
-                "line", d.startLine(),
-                "reason", d.reason()
-            )).toList(),
-            "total", deadCode.size()
-        );
+        java.util.List<com.sodlinken.jindexer.analysis.DeadCodeDetector.DeadCodeInfo> candidates = report.candidates();
+        int highCount = (int) candidates.stream().filter(d -> DeadCodeDetector.CONFIDENCE_HIGH.equals(d.confidence())).count();
+        int mediumCount = candidates.size() - highCount;
+        int uncertainTotal = report.uncertain() == null ? 0 : report.uncertain().size();
+
+        Map<String, Object> summary = new LinkedHashMap<>();
+        summary.put("total_candidates", report.candidateCount());
+        summary.put("returned", report.candidateCount());
+        summary.put("truncated", 0);
+        summary.put("include_fields", includeFields);
+        summary.put("include_uncertain", includeUncertain);
+        summary.put("high_confidence", highCount);
+        summary.put("medium_confidence", mediumCount);
+        summary.put("uncertain_total", uncertainTotal);
+        summary.put("uncertain_expanded", includeUncertain);
+        summary.put("uncertain_by_reason", report.uncertainByReason() == null ? Map.of() : report.uncertainByReason());
+        summary.put("scanned_symbols", report.scannedSymbols());
+        summary.put("java_unreferenced_symbols", report.javaUnreferencedSymbols());
+        summary.put("usages_indexed", report.usagesIndexed());
+        summary.put("unresolved_usages", report.unresolvedUsages());
+        summary.put("external_usages", report.externalUsages());
+
+        Map<String, Object> textScan = new LinkedHashMap<>();
+        textScan.put("performed", report.textScan().performed());
+        textScan.put("files_scanned", report.textScan().filesScanned());
+        textScan.put("files_unreadable", report.textScan().filesUnreadable());
+        textScan.put("complete", report.textScan().complete());
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("project", projectName);
+        out.put("summary", summary);
+        out.put("dead_code", candidates.stream().map(this::deadCodeItem).toList());
+        if (includeUncertain) out.put("uncertain", report.uncertain().stream().map(this::deadCodeItem).toList());
+        out.put("total", report.candidateCount());
+        out.put("excluded_by", report.excludedBy());
+        out.put("text_scan", textScan);
+        out.put("coverage", report.coverage());
+        out.put("notice", "detect_dead_code 返回的是启发式候选，不是确定性结论：high/medium 仅表示在已索引源码中没有找到足以证明仍在使用的证据；"
+            + "证据不足的符号单列在 uncertain（默认折叠，include_uncertain=true 展开）；注解字符串（SpEL/EL/类名等）中的同名标识符只作为低置信线索 annotation_string_mention，不计入 text_occurrences。反射求值、动态代理、模板、跨模块未索引调用方无法覆盖，删除前必须人工复核。");
+        return out;
+    }
+
+    private Map<String, Object> deadCodeItem(com.sodlinken.jindexer.analysis.DeadCodeDetector.DeadCodeInfo d) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("name", d.name());
+        m.put("qualified_name", d.qualifiedName());
+        m.put("kind", d.kind());
+        m.put("file", d.filePath());
+        m.put("line", d.startLine());
+        m.put("reason", d.reason());
+        m.put("confidence", d.confidence());
+        m.put("category", d.category());
+        m.put("text_occurrences", d.textOccurrences());
+        if (d.isField()) m.put("is_field", true);
+        Map<String, Object> evidence = new LinkedHashMap<>();
+        evidence.put("exact_usages", d.exactUsages());
+        evidence.put("ambiguous_usages", d.ambiguousUsages());
+        evidence.put("test_usages", d.testUsages());
+        evidence.put("self_usages", d.selfUsages());
+        evidence.put("annotation_string_mentions", d.annotationStringMentions());
+        evidence.put("unresolved_same_name_usages", d.unresolvedSameNameUsages());
+        evidence.put("resolution_bases", d.resolutionBases() == null ? List.of() : d.resolutionBases());
+        evidence.put("sample_locations", d.sampleLocations() == null ? List.of() : d.sampleLocations());
+        m.put("evidence", evidence);
+        m.put("resolution_bases", d.resolutionBases() == null ? List.of() : d.resolutionBases());
+        return m;
     }
 
     private Map<String, Object> callFindCircularDeps(JsonObject args) throws Exception {
@@ -1727,54 +2518,265 @@ public class McpServer {
         );
     }
 
-    private Map<String, Object> callReindex(JsonObject args) throws Exception {
-        ProjectContext ctx = resolveProject(args);
-        Indexer indexer = ctx.indexer();
-
-        long startTime = System.currentTimeMillis();
+    /**
+     * 异步触发全量索引：立即返回 job_id，后台虚拟线程执行。
+     * 同一项目已有排队/运行中的任务时复用该任务（不会并发建索引）。
+     */
+    private Map<String, Object> callReindex(JsonObject args, String progressToken) throws Exception {
         String projectName = resolveProjectName(args);
+        ReindexJob job = beginReindex(projectName, progressToken, "manual");
 
-        var result = indexer.index(new ProgressListener() {
-            @Override
-            public void onPhaseStart(String phase, int total) {
-                sendProgressNotification(projectName, phase, 0, total);
-            }
-            @Override
-            public void onProgress(String phase, int current, int total) {
-                sendProgressNotification(projectName, phase, current, total);
-            }
-            @Override
-            public void onPhaseEnd(String phase) {}
-            @Override
-            public void onError(String message) {}
-        });
+        Map<String, Object> out = new LinkedHashMap<>(job.toMap());
+        out.put("status", "accepted");
+        out.put("job", job.toMap());
+        out.put("message", "索引已在后台启动（异步执行，不阻塞本次响应）。请调用 index_status 轮询进度，直到 job.status 变为 succeeded 或 failed；重复调用 reindex 会复用正在进行中的任务。");
+        out.put("poll_with", "index_status");
+        return out;
+    }
 
-        return Map.of(
-            "project", projectName,
-            "status", "success",
-            "files_processed", result.totalFiles(),
-            "symbols_count", result.symbolCount(),
-            "duration_ms", System.currentTimeMillis() - startTime
-        );
+    /**
+     * 创建并提交一个后台索引任务。调用方保证同一项目的任务互斥。
+     */
+    private synchronized ReindexJob beginReindex(String projectName, String progressToken, String trigger) {
+        ProjectContext ctx = projects.get(projectName);
+        if (ctx == null) {
+            throw new IllegalArgumentException("项目不存在: " + projectName + " 可用项目: " + projects.keySet());
+        }
+        ReindexJob active = activeJobsByProject.get(projectName);
+        if (active != null && active.isActive()) {
+            log.info("项目 '{}' 已有进行中的索引任务 job_id={}，复用该任务", projectName, active.jobId());
+            return active;
+        }
+        ReindexJob job = new ReindexJob(UUID.randomUUID().toString().replace("-", ""), projectName, trigger);
+        reindexJobs.put(job.jobId(), job);
+        activeJobsByProject.put(projectName, job);
+        try {
+            executor.submit(() -> runReindexJob(job, ctx, progressToken));
+        } catch (RuntimeException e) {
+            job.markFailed("无法提交后台索引任务: " + e.getMessage());
+            activeJobsByProject.remove(projectName, job);
+            throw e;
+        }
+        return job;
+    }
+
+    /**
+     * 后台任务主体：运行全量索引，把进度写到 job，并在客户端提供了 progressToken 时发送进度通知。
+     */
+    private void runReindexJob(ReindexJob job, ProjectContext ctx, String progressToken) {
+        String projectName = job.project();
+        job.markRunning("starting");
+        log.info("后台索引任务开始 job_id={} project={} trigger={}", job.jobId(), projectName, job.trigger());
+        try {
+            IndexResult result = ctx.indexer().index(new ProgressListener() {
+                @Override
+                public void onPhaseStart(String phase, int total) {
+                    job.update(phase, 0, total);
+                    sendProgressNotification(progressToken, projectName, phase, 0, total);
+                }
+                @Override
+                public void onProgress(String phase, int current, int total) {
+                    job.update(phase, current, total);
+                    sendProgressNotification(progressToken, projectName, phase, current, total);
+                }
+                @Override
+                public void onPhaseEnd(String phase) {
+                    // 阶段内的进度已由 onProgress 上报，这里不重复发送
+                }
+                @Override
+                public void onError(String message) {
+                    log.warn("后台索引项目 '{}' 报告错误: {}", projectName, message);
+                }
+            });
+            job.succeed(result);
+            log.info("后台索引任务完成 job_id={} project={} files={} symbols={} duration_ms={}",
+                job.jobId(), projectName, result.totalFiles(), result.symbolCount(), System.currentTimeMillis() - job.startedAt());
+        } catch (Throwable e) {
+            String message = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            log.error("后台索引任务失败 job_id={} project={}: {}", job.jobId(), projectName, message, e);
+            job.markFailed(message);
+        } finally {
+            activeJobsByProject.remove(projectName, job);
+            IndexHealthAssessor assessor = healthAssessors.get(projectName);
+            if (assessor != null) assessor.invalidate();
+        }
+    }
+
+    private boolean isProjectIndexing(String projectName, ProjectContext ctx) {
+        if (ctx.indexer().isIndexing()) return true;
+        ReindexJob job = activeJobsByProject.get(projectName);
+        return job != null && job.isActive();
+    }
+
+    /**
+     * 在返回查询结果前附加索引提示：索引为空、落后于 HEAD、有未索引的工作区修改，或后台索引进行中。
+     * 不修改原有字段，只追加 index_notice。
+     */
+    private Object decorateIndexNotice(String toolName, Object result) {
+        if (!(result instanceof Map<?, ?> raw)) return result;
+        if (NO_NOTICE_TOOLS.contains(toolName)) return result;
+        Object projectValue = raw.get("project");
+        if (!(projectValue instanceof String projectName)) return result;
+        ProjectContext ctx = projects.get(projectName);
+        IndexHealthAssessor assessor = healthAssessors.get(projectName);
+        if (ctx == null || assessor == null) return result;
+        try {
+            boolean indexing = isProjectIndexing(projectName, ctx);
+            Map<String, Object> health = assessor.assess(indexing);
+            if (!assessor.needsNotice(health)) return result;
+
+            Map<String, Object> copy = new LinkedHashMap<>();
+            for (var entry : raw.entrySet()) {
+                copy.put(String.valueOf(entry.getKey()), entry.getValue());
+            }
+            copy.put("index_notice", buildIndexNotice(health, indexing));
+            return copy;
+        } catch (Exception e) {
+            // 健康度评估失败不能影响查询结果本身
+            log.debug("附加索引提示失败: {}", e.getMessage());
+            return result;
+        }
+    }
+
+    /**
+     * 由 IndexHealthAssessor 的评估结果构造 index_notice（与 index_status 的 health 结构保持同名字段）。
+     */
+    private Map<String, Object> buildIndexNotice(Map<String, Object> health, boolean indexing) {
+        Map<String, Object> notice = new LinkedHashMap<>();
+        notice.put("state", health.get("state"));
+        notice.put("indexing", indexing);
+        notice.put("detection", health.get("detection"));
+        notice.put("index_format_version", health.get("index_format_version"));
+        notice.put("last_indexed_commit", health.get("last_indexed_commit"));
+        notice.put("head_commit", health.get("head_commit"));
+        notice.put("changed_files", health.get("changed_files"));
+        notice.put("message", noticeMessage(health, indexing));
+        return notice;
+    }
+
+    private String noticeMessage(Map<String, Object> health, boolean indexing) {
+        String message = health.get("message") == null ? "" : String.valueOf(health.get("message"));
+        if (indexing) {
+            String running = "后台索引进行中，当前结果可能不完整（可用 index_status 轮询进度）。";
+            message = message.isEmpty() ? running : running + message;
+        }
+        return message;
+    }
+
+    /**
+     * 把索引就绪度（state/indexing/提交与变更数/detection/notice 等）写入 target；不覆盖已有键以外的内容。
+     * 非 fresh 或正在索引时附带 index_notice。评估永不抛异常，失败时 state=unknown 并给出 notice。
+     */
+    private void attachIndexReadiness(String projectName, ProjectContext ctx, Map<String, Object> target) {
+        boolean indexing = isProjectIndexing(projectName, ctx);
+        target.put("indexing", indexing);
+        IndexHealthAssessor assessor = healthAssessors.get(projectName);
+        if (assessor == null) {
+            target.put("state", "unknown");
+            target.put("notice", "无法评估索引新鲜度（缺少健康度评估器）");
+            return;
+        }
+        Map<String, Object> health = assessor.assess(indexing);
+        String state = health.get("state") == null ? "unknown" : String.valueOf(health.get("state"));
+        target.put("state", state);
+        target.put("last_indexed_commit", health.get("last_indexed_commit"));
+        target.put("head_commit", health.get("head_commit"));
+        target.put("changed_files", health.get("changed_files"));
+        target.put("detection", health.get("detection"));
+        target.put("index_format_version", health.get("index_format_version"));
+        target.put("notice", noticeMessage(health, indexing));
+        if (assessor.needsNotice(health)) {
+            target.put("index_notice", buildIndexNotice(health, indexing));
+        }
+    }
+
+    /**
+     * MCP 服务启动时，对索引为空的项目在后台自动触发一次全量索引。
+     * 可用配置 auto_index_on_start=false 关闭。
+     */
+    private void autoIndexEmptyProjects() {
+        if (!config.isAutoIndexOnStart()) {
+            log.info("auto_index_on_start=false，启动时不对空索引自动建索引");
+            return;
+        }
+        for (var entry : projects.entrySet()) {
+            String projectName = entry.getKey();
+            try {
+                int[] stats = entry.getValue().storage().getProjectStats();
+                if (stats[0] == 0 && stats[4] == 0) {
+                    ReindexJob job = beginReindex(projectName, null, "auto");
+                    log.info("项目 '{}' 索引为空（0 符号 / 0 文件），已自动触发后台索引 job_id={}", projectName, job.jobId());
+                }
+            } catch (Exception e) {
+                log.warn("项目 '{}' 自动索引检查失败: {}", projectName, e.getMessage());
+            }
+        }
     }
 
     private Map<String, Object> callIndexStatus(JsonObject args) throws Exception {
         ProjectContext ctx = resolveProject(args);
+        String projectName = resolveProjectName(args);
         StorageService storage = ctx.storage();
 
         Map<String, Object> stats = storage.getDetailedStats();
         String lastIndexed = storage.getIndexMetadata("last_indexed_at").orElse("unknown");
+        boolean indexing = isProjectIndexing(projectName, ctx);
+        IndexHealthAssessor assessor = healthAssessors.get(projectName);
+        Map<String, Object> health = assessor != null ? assessor.assess(indexing) : new LinkedHashMap<>();
 
-        return Map.of(
-            "project", resolveProjectName(args),
-            "last_indexed_at", lastIndexed,
-            "symbols", stats.getOrDefault("symbols", 0),
-            "chunks", stats.getOrDefault("chunks", 0),
-            "files", stats.getOrDefault("files", 0),
-            "config_entries", stats.getOrDefault("config_entries", 0),
-            "dependencies", stats.getOrDefault("dependencies", 0),
-            "total", stats.getOrDefault("symbols", 0)
-        );
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("project", projectName);
+        out.put("last_indexed_at", lastIndexed);
+        out.put("symbols", stats.getOrDefault("symbols", 0));
+        out.put("chunks", stats.getOrDefault("chunks", 0));
+        out.put("files", stats.getOrDefault("files", 0));
+        out.put("config_entries", stats.getOrDefault("config_entries", 0));
+        out.put("dependencies", stats.getOrDefault("dependencies", 0));
+        out.put("total", stats.getOrDefault("symbols", 0));
+
+        // 索引新鲜度（空 / 落后于 git HEAD / 工作区有更新 / 新鲜）
+        out.put("indexing", indexing);
+        out.put("state", health.get("state"));
+        out.put("last_indexed_at_iso", health.get("last_indexed_at"));
+        out.put("last_indexed_commit", health.get("last_indexed_commit"));
+        out.put("head_commit", health.get("head_commit"));
+        out.put("changed_files", health.get("changed_files"));
+        out.put("changed_paths_sample", health.get("changed_paths_sample"));
+        out.put("detection", health.get("detection"));
+        out.put("index_format_version", health.get("index_format_version"));
+        out.put("notice", health.get("message"));
+        out.put("health", health);
+
+        // 存储占用与维护状态（只读观测）：WAL/SHM 体积、页信息、可回收空间估算与最近一次维护回执
+        try {
+            out.put("storage", ctx.dbManager().storageMetrics().toMap());
+        } catch (Exception e) {
+            log.debug("读取项目 '{}' 存储指标失败: {}", projectName, e.getMessage());
+        }
+        try {
+            out.put("maintenance", ctx.indexer().maintenanceSnapshot());
+        } catch (Exception e) {
+            log.debug("读取项目 '{}' 维护状态失败: {}", projectName, e.getMessage());
+        }
+
+        // 最近一次（或指定 job_id 对应的）后台索引任务
+        ReindexJob job = null;
+        String requestedJobId = args.has("job_id") && !args.get("job_id").isJsonNull() ? args.get("job_id").getAsString() : null;
+        if (requestedJobId != null && !requestedJobId.isBlank()) {
+            job = reindexJobs.get(requestedJobId);
+        } else {
+            for (ReindexJob candidate : reindexJobs.values()) {
+                if (candidate.project().equals(projectName)
+                    && (job == null || candidate.startedAt() > job.startedAt())) {
+                    job = candidate;
+                }
+            }
+        }
+        out.put("job", job == null ? null : job.toMap());
+        if (requestedJobId != null && !requestedJobId.isBlank() && job == null) {
+            out.put("job_error", "未找到 job_id: " + requestedJobId);
+        }
+        return out;
     }
 
     private Map<String, Object> callSearchSymbols(JsonObject args) throws Exception {
@@ -1919,61 +2921,257 @@ public class McpServer {
 
         // 收集每个项目的详细统计信息
         List<Map<String, Object>> projectStats = new ArrayList<>();
+        int readyCount = 0;
+        int emptyCount = 0;
+        int staleCount = 0;
+        int indexingCount = 0;
         for (var entry : projects.entrySet()) {
             ProjectContext ctx = entry.getValue();
             try {
                 Map<String, Object> stat = ctx.storage().getDetailedStats();
                 stat.put("name", entry.getKey());
+                attachIndexReadiness(entry.getKey(), ctx, stat);
+                try {
+                    stat.put("storage", ctx.dbManager().storageMetrics().toMap());
+                } catch (Exception e) {
+                    log.debug("读取项目 '{}' 存储指标失败: {}", entry.getKey(), e.getMessage());
+                }
+                try {
+                    stat.put("maintenance", ctx.indexer().maintenanceSnapshot());
+                } catch (Exception e) {
+                    log.debug("读取项目 '{}' 维护状态失败: {}", entry.getKey(), e.getMessage());
+                }
+                String state = String.valueOf(stat.get("state"));
+                boolean indexing = Boolean.TRUE.equals(stat.get("indexing"));
+                if (indexing) indexingCount++;
+                if ("fresh".equals(state) && !indexing) readyCount++;
+                else if ("empty".equals(state)) emptyCount++;
+                else staleCount++;
                 projectStats.add(stat);
             } catch (Exception e) {
                 Map<String, Object> stat = new LinkedHashMap<>();
                 stat.put("name", entry.getKey());
                 stat.put("error", e.getMessage());
+                stat.put("state", "unknown");
                 projectStats.add(stat);
+                staleCount++;
             }
         }
         health.put("project_stats", projectStats);
+        health.put("ready_projects", readyCount);
+        health.put("empty_projects", emptyCount);
+        health.put("stale_projects", staleCount);
+        health.put("indexing_projects", indexingCount);
         return health;
     }
 
-    private Map<String, Object> callSearchAllProjects(JsonObject args) throws Exception {
-        String query = args.get("query").getAsString();
-        int limit = args.has("limit") ? args.get("limit").getAsInt() : 10;
+    // ==================== 本地索引控制面（供 IDE 插件/控制台调用） ====================
 
-        List<Map<String, Object>> projectResults = new ArrayList<>();
-        int totalHits = 0;
+    /**
+     * 启动本地控制面 HTTP 服务（只监听 127.0.0.1 随机端口），并写出 {@code <dataDir>/control.json}。
+     * 控制面的所有请求都委托给本实例的 callIndexStatus / beginReindex，与 MCP 工具共享项目解析、
+     * 任务表和索引器，不启动第二个索引进程。启动失败仅记录告警，不影响 MCP 功能。
+     */
+    synchronized void startControlServer() {
+        if (!running || controlServer != null) {
+            return;
+        }
+        Path dir = config.getDataDir();
+        if (dir == null) {
+            log.warn("未配置 dataDir，跳过本地索引控制面启动");
+            return;
+        }
+        try {
+            IndexControlServer server = new IndexControlServer(new IndexControlApi() {
+                @Override
+                public String version() {
+                    return com.sodlinken.jindexer.util.Version.getVersion();
+                }
 
+                @Override
+                public Map<String, Object> overview() {
+                    return controlOverview();
+                }
+
+                @Override
+                public Map<String, Object> status(String project, String jobId) throws Exception {
+                    return controlStatus(project, jobId);
+                }
+
+                @Override
+                public Map<String, Object> reindex(String project) {
+                    return controlReindex(project);
+                }
+
+                @Override
+                public Map<String, Object> maintenance(String project, String action) {
+                    return controlMaintenance(project, action);
+                }
+            }, dir);
+            server.start();
+            this.controlServer = server;
+        } catch (Exception e) {
+            log.warn("本地索引控制面启动失败（不影响 MCP 功能）: {}", e.toString());
+        }
+    }
+
+    /** 本地索引控制面监听的端口；未启动时返回 -1。 */
+    int controlPort() {
+        IndexControlServer server = controlServer;
+        return server == null ? -1 : server.port();
+    }
+
+    private static String normalizeProjectArg(String project) {
+        return project == null || project.isBlank() ? null : project.trim();
+    }
+
+    private String requireProjectName(String project) {
+        String name = normalizeProjectArg(project);
+        if (name == null) {
+            name = defaultProjectName;
+        }
+        if (!projects.containsKey(name)) {
+            throw new IllegalArgumentException("项目不存在: " + name + "，可用项目: " + projects.keySet());
+        }
+        return name;
+    }
+
+    /**
+     * 控制面：项目状态。project 省略时用默认项目；job_id 省略时返回该项目最新任务。
+     * 与 MCP 工具 index_status 走同一个 callIndexStatus，保证字段语义一致。
+     */
+    Map<String, Object> controlStatus(String project, String jobId) throws Exception {
+        String name = requireProjectName(project);
+        JsonObject args = new JsonObject();
+        args.addProperty("project", name);
+        if (jobId != null && !jobId.isBlank()) {
+            args.addProperty("job_id", jobId.trim());
+        }
+        return callIndexStatus(args);
+    }
+
+    /**
+     * 控制面：触发重建索引。与 MCP 工具 reindex 走同一个 beginReindex，同一项目复用正在进行的任务。
+     */
+    Map<String, Object> controlReindex(String project) {
+        String name = requireProjectName(project);
+        ReindexJob job = beginReindex(name, null, "control");
+        Map<String, Object> out = new LinkedHashMap<>(job.toMap());
+        out.put("status", "accepted");
+        out.put("job", job.toMap());
+        out.put("message", "索引已在后台启动（由本地控制面触发，与 MCP 工具 reindex 共享同一任务表）。请轮询 GET /v1/status 或 MCP 工具 index_status，直到 job.status 变为 succeeded 或 failed。");
+        out.put("poll_with", "index_status");
+        return out;
+    }
+
+    /**
+     * 控制面：执行一次手动维护（当前仅 checkpoint_truncate）并返回回执。
+     * 与自动重建收尾共用项目维护锁；锁被占用时 {@code Indexer.runMaintenance} 抛出
+     * {@link com.sodlinken.jindexer.indexer.ProjectBusyException}，HTTP 层转为 409 project_busy。
+     */
+    Map<String, Object> controlMaintenance(String project, String action) {
+        String name = requireProjectName(project);
+        String normalizedAction = action == null || action.isBlank() ? "" : action.trim();
+        if (normalizedAction.isEmpty()) {
+            throw new IllegalArgumentException("action 不能为空（当前仅支持 checkpoint_truncate）");
+        }
+        ProjectContext ctx = resolveProjectContextByName(name);
+        Map<String, Object> receipt = ctx.indexer().runMaintenance(normalizedAction);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("project", name);
+        out.putAll(receipt);
+        return out;
+    }
+
+    private ProjectContext resolveProjectContextByName(String name) {
+        ProjectContext ctx = projects.get(name);
+        if (ctx == null) {
+            throw new IllegalArgumentException("项目不存在: " + name + "，可用项目: " + projects.keySet());
+        }
+        return ctx;
+    }
+
+    /**
+     * 控制面：进程级总览。默认项目 + 每个项目的 index_status 结果（含健康度、最新任务）。
+     */
+    Map<String, Object> controlOverview() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("service", IndexControlServer.SERVICE);
+        out.put("version", com.sodlinken.jindexer.util.Version.getVersion());
+        out.put("pid", ProcessHandle.current().pid());
+        out.put("default_project", defaultProjectName);
+        List<Map<String, Object>> list = new ArrayList<>();
         for (var entry : projects.entrySet()) {
-            ProjectContext ctx = entry.getValue();
-            SearchResult result = ctx.searchProvider().search(query, limit);
+            String name = entry.getKey();
+            Map<String, Object> item = new LinkedHashMap<>();
+            try {
+                JsonObject args = new JsonObject();
+                args.addProperty("project", name);
+                item.putAll(callIndexStatus(args));
+            } catch (Exception e) {
+                item.put("project", name);
+                item.put("error", e.getMessage());
+            }
+            item.put("name", name);
+            try {
+                if (entry.getValue().config() != null && entry.getValue().config().getProjectRoot() != null) {
+                    item.put("root", entry.getValue().config().getProjectRoot().toString());
+                }
+            } catch (Exception e) {
+                log.debug("读取项目 '{}' 根路径失败: {}", name, e.getMessage());
+            }
+            list.add(item);
+        }
+        out.put("projects", list);
+        out.put("total", list.size());
+        return out;
+    }
 
-            Map<String, Object> projectResult = new LinkedHashMap<>();
-            projectResult.put("project", entry.getKey());
-            projectResult.put("symbols", result.symbols().stream().map(s -> Map.of(
-                "name", s.name(),
-                "qualified_name", s.qualifiedName(),
-                "kind", s.kind().name(),
-                "file", s.filePath(),
-                "line", s.startLine()
-            )).toList());
-            projectResult.put("chunks", result.chunks().stream().map(c -> {
-                Map<String, Object> chunkMap = new LinkedHashMap<>();
-                chunkMap.put("file", c.filePath());
-                chunkMap.put("name", c.name() != null ? c.name() : "");
-                chunkMap.put("type", c.type().name());
-                chunkMap.put("line", c.startLine());
-                return chunkMap;
-            }).toList());
-            projectResult.put("total", result.totalHits());
-
-            projectResults.add(projectResult);
-            totalHits += result.totalHits();
+    private Map<String, Object> callSearchAllProjects(JsonObject args) throws Exception {
+        List<Map<String, Object>> projectResults = new ArrayList<>();
+        List<String> errors = new ArrayList<>();
+        long totalHits = 0;
+        long returnedHits = 0;
+        // 与工具 schema 保持一致：search_all_projects 每个项目每个列表的 limit 默认 10（search_code 默认 20）
+        JsonObject effectiveArgs = args.deepCopy();
+        if (!effectiveArgs.has("limit") || effectiveArgs.get("limit").isJsonNull()) {
+            effectiveArgs.addProperty("limit", 10);
         }
 
-        return Map.of(
-            "results", projectResults,
-            "total", totalHits
-        );
+        for (var entry : projects.entrySet()) {
+            String projectName = entry.getKey();
+            ProjectContext ctx = entry.getValue();
+            try {
+                Map<String, Object> result = buildSearchResult(projectName, ctx, effectiveArgs);
+                IndexHealthAssessor assessor = healthAssessors.get(projectName);
+                if (assessor != null) {
+                    boolean indexing = isProjectIndexing(projectName, ctx);
+                    Map<String, Object> health = assessor.assess(indexing);
+                    if (assessor.needsNotice(health)) {
+                        result.put("index_notice", buildIndexNotice(health, indexing));
+                    }
+                }
+                totalHits += ((Number) result.get("total")).longValue();
+                returnedHits += ((Number) result.get("returned")).longValue();
+                projectResults.add(result);
+            } catch (Exception e) {
+                String message = e.getMessage() != null ? e.getMessage() : e.toString();
+                Map<String, Object> errorResult = new LinkedHashMap<>();
+                errorResult.put("project", projectName);
+                errorResult.put("error", message);
+                projectResults.add(errorResult);
+                errors.add(projectName + ": " + message);
+            }
+        }
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("results", projectResults);
+        out.put("total", totalHits);
+        out.put("returned", returnedHits);
+        out.put("projects_total", projects.size());
+        out.put("projects_searched", projects.size() - errors.size());
+        out.put("errors", errors);
+        return out;
     }
 
     private String resolveProjectName(JsonObject args) {
@@ -2028,13 +3226,16 @@ public class McpServer {
         send(notification);
     }
 
-    private void sendProgressNotification(String projectName, String phase, int current, int total) {
+    private void sendProgressNotification(String progressToken, String projectName, String phase, int current, int total) {
+        // 客户端未在 _meta.progressToken 提供令牌时不发送进度通知（MCP 规范要求 progressToken 由请求方给出）
+        if (progressToken == null) return;
         try {
             sendNotification("notifications/progress", Map.of(
-                "progressToken", "reindex-" + projectName,
+                "progressToken", progressToken,
                 "progress", current,
                 "total", total,
-                "phase", phase
+                "phase", phase,
+                "project", projectName
             ));
         } catch (Exception e) {
             log.debug("发送进度通知失败", e);
@@ -2091,6 +3292,17 @@ public class McpServer {
 
     public void shutdown() {
         running = false;
+
+        // 先关闭本地控制面并移除发现文件，避免继续接受新请求
+        IndexControlServer control = controlServer;
+        controlServer = null;
+        if (control != null) {
+            try {
+                control.close();
+            } catch (Exception e) {
+                log.warn("关闭本地索引控制面失败: {}", e.getMessage());
+            }
+        }
 
         // 停止文件监听器
         stopFileWatchers();

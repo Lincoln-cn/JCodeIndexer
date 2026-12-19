@@ -61,6 +61,21 @@ class DatabaseManagerTest {
     }
 
     @Test
+    void walCheckpointTruncateIsSafeToCallAfterWrites() throws Exception {
+        db.initialize();
+        // 初始化过程中的建表/迁移写入会生成 WAL frame；独占连接下 TRUNCATE checkpoint 应能完成
+        DatabaseManager.WalCheckpointResult first = db.checkpointWalTruncate();
+        assertNotNull(first);
+        assertFalse(first.busy(), "唯一连接执行 checkpoint 不应 busy: " + first);
+        assertTrue(first.logFrames() >= 0 && first.checkpointedFrames() >= 0, first.toString());
+        assertEquals(first.logFrames(), first.checkpointedFrames(), "完整 checkpoint 应处理全部 frame: " + first);
+
+        DatabaseManager.WalCheckpointResult second = db.checkpointWalTruncate();
+        assertFalse(second.busy(), second.toString());
+        assertEquals(second.logFrames(), second.checkpointedFrames(), second.toString());
+    }
+
+    @Test
     void executeInTransactionSuccess() throws Exception {
         db.initialize();
 

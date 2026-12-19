@@ -6,10 +6,13 @@ import org.slf4j.LoggerFactory;
 
 import java.sql.*;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * 存储服务，提供符号/引用/调用/代码块/文件元信息的 CRUD 操作
@@ -239,6 +242,32 @@ public class StorageService implements AutoCloseable {
         try (PreparedStatement ps = db.getConnection().prepareStatement(sql)) {
             ps.setInt(1, limit);
             return mapSymbols(ps);
+        }
+    }
+
+    /**
+     * 所有有结构化引用记录的符号 ID（单次查询，供死代码/可达性等批量分析使用）。
+     */
+    public Set<Long> findReferencedSymbolIds() throws SQLException {
+        Set<Long> ids = new HashSet<>();
+        try (Statement stmt = db.getConnection().createStatement();
+             ResultSet rs = stmt.executeQuery("SELECT DISTINCT symbol_id FROM code_references WHERE symbol_id IS NOT NULL")) {
+            while (rs.next()) {
+                ids.add(rs.getLong(1));
+            }
+        }
+        return ids;
+    }
+
+    /** 全部结构化引用（单次查询，供批量分析；按符号与来源位置排序）。 */
+    public List<Reference> findAllReferences() throws SQLException {
+        String sql = """
+            SELECT id, symbol_id, from_file, from_line, context
+            FROM code_references
+            ORDER BY symbol_id, from_file, from_line, id
+            """;
+        try (PreparedStatement ps = db.getConnection().prepareStatement(sql)) {
+            return mapReferences(ps);
         }
     }
 
@@ -585,6 +614,18 @@ public class StorageService implements AutoCloseable {
         }
     }
 
+    /** 所有已存储的调用边（单次查询，供调用图/死代码等批量分析使用）。 */
+    public List<Call> findAllCalls() throws SQLException {
+        String sql = """
+            SELECT id, caller_method, caller_file, caller_line, callee_method, callee_file
+            FROM calls
+            ORDER BY id
+            """;
+        try (PreparedStatement ps = db.getConnection().prepareStatement(sql)) {
+            return mapCalls(ps);
+        }
+    }
+
     public List<Call> findCallers(String qualifiedName) throws SQLException {
         String sql = """
             SELECT id, caller_method, caller_file, caller_line, callee_method, callee_file
@@ -603,6 +644,41 @@ public class StorageService implements AutoCloseable {
             """;
         try (PreparedStatement ps = db.getConnection().prepareStatement(sql)) {
             ps.setString(1, qualifiedName);
+            return mapCalls(ps);
+        }
+    }
+
+    /**
+     * 宽松查询：按简单方法名匹配“被调用方”，用于限定名精确匹配不到时的名称级回退。
+     * 覆盖未解析形式：shortName、this.foo、variable.foo、Scope::foo。结果可能包含不同类的同名方法，
+     * 调用方必须把匹配模式标注为 loose_name_only。
+     */
+    public List<Call> findCallsByCalleeSimpleName(String simpleName) throws SQLException {
+        String sql = """
+            SELECT id, caller_method, caller_file, caller_line, callee_method, callee_file
+            FROM calls WHERE callee_method = ? OR callee_method LIKE ? OR callee_method LIKE ? OR callee_method LIKE ?
+            """;
+        try (PreparedStatement ps = db.getConnection().prepareStatement(sql)) {
+            ps.setString(1, simpleName);
+            ps.setString(2, "%." + simpleName);
+            ps.setString(3, "%::" + simpleName);
+            ps.setString(4, "this." + simpleName);
+            return mapCalls(ps);
+        }
+    }
+
+    /**
+     * 宽松查询：按简单方法名匹配“调用方”（caller_method 是限定名，如 com.x.Foo.bar），
+     * 仅在调用图查询参数为短方法名且精确匹配为空时使用。
+     */
+    public List<Call> findCallsByCallerSimpleName(String simpleName) throws SQLException {
+        String sql = """
+            SELECT id, caller_method, caller_file, caller_line, callee_method, callee_file
+            FROM calls WHERE caller_method = ? OR caller_method LIKE ?
+            """;
+        try (PreparedStatement ps = db.getConnection().prepareStatement(sql)) {
+            ps.setString(1, simpleName);
+            ps.setString(2, "%." + simpleName);
             return mapCalls(ps);
         }
     }
@@ -632,6 +708,103 @@ public class StorageService implements AutoCloseable {
             }
             ps.executeBatch();
         }
+    }
+
+    // ==================== Symbol Usages（索引格式 4） ====================
+
+    public void insertSymbolUsages(List<SymbolUsage> usages) throws SQLException {
+        if (usages == null || usages.isEmpty()) return;
+        String sql = """
+            INSERT INTO symbol_usages (ref_kind, ref_name, qualifier, receiver_type, arg_count,
+                from_file, from_line, caller_symbol, context)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """;
+        try (PreparedStatement ps = db.getConnection().prepareStatement(sql)) {
+            for (SymbolUsage u : usages) {
+                ps.setString(1, u.refKind());
+                ps.setString(2, u.refName());
+                ps.setString(3, u.qualifier());
+                ps.setString(4, u.receiverType());
+                ps.setInt(5, u.argCount());
+                ps.setString(6, u.fromFile());
+                ps.setInt(7, u.fromLine());
+                ps.setString(8, u.callerSymbol());
+                ps.setString(9, u.context());
+                ps.addBatch();
+            }
+            ps.executeBatch();
+        }
+    }
+
+    public void deleteSymbolUsagesByFile(String filePath) throws SQLException {
+        try (PreparedStatement ps = db.getConnection().prepareStatement(
+                "DELETE FROM symbol_usages WHERE from_file = ?")) {
+            ps.setString(1, filePath);
+            ps.executeUpdate();
+        }
+    }
+
+    /** 全部用法（按文件、行号、id 稳定排序），供 UsageResolver 一次性批量解析。 */
+    public List<SymbolUsage> findAllSymbolUsages() throws SQLException {
+        String sql = "SELECT id, ref_kind, ref_name, qualifier, receiver_type, arg_count, "
+            + "from_file, from_line, caller_symbol, context FROM symbol_usages "
+            + "ORDER BY from_file, from_line, id";
+        List<SymbolUsage> out = new ArrayList<>();
+        try (PreparedStatement ps = db.getConnection().prepareStatement(sql);
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) out.add(mapSymbolUsage(rs));
+        }
+        return out;
+    }
+
+    public List<SymbolUsage> findSymbolUsagesByFile(String filePath) throws SQLException {
+        String sql = "SELECT id, ref_kind, ref_name, qualifier, receiver_type, arg_count, "
+            + "from_file, from_line, caller_symbol, context FROM symbol_usages "
+            + "WHERE from_file = ? ORDER BY from_line, id";
+        List<SymbolUsage> out = new ArrayList<>();
+        try (PreparedStatement ps = db.getConnection().prepareStatement(sql)) {
+            ps.setString(1, filePath);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) out.add(mapSymbolUsage(rs));
+            }
+        }
+        return out;
+    }
+
+    public List<SymbolUsage> findSymbolUsagesByRefName(String refName) throws SQLException {
+        String sql = "SELECT id, ref_kind, ref_name, qualifier, receiver_type, arg_count, "
+            + "from_file, from_line, caller_symbol, context FROM symbol_usages "
+            + "WHERE ref_name = ? ORDER BY from_file, from_line, id";
+        List<SymbolUsage> out = new ArrayList<>();
+        try (PreparedStatement ps = db.getConnection().prepareStatement(sql)) {
+            ps.setString(1, refName);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) out.add(mapSymbolUsage(rs));
+            }
+        }
+        return out;
+    }
+
+    public int countSymbolUsages() throws SQLException {
+        try (PreparedStatement ps = db.getConnection().prepareStatement("SELECT COUNT(*) FROM symbol_usages");
+             ResultSet rs = ps.executeQuery()) {
+            return rs.next() ? rs.getInt(1) : 0;
+        }
+    }
+
+    private SymbolUsage mapSymbolUsage(ResultSet rs) throws SQLException {
+        return new SymbolUsage(
+            rs.getLong("id"),
+            rs.getString("ref_kind"),
+            rs.getString("ref_name"),
+            rs.getString("qualifier"),
+            rs.getString("receiver_type"),
+            rs.getInt("arg_count"),
+            rs.getString("from_file"),
+            rs.getInt("from_line"),
+            rs.getString("caller_symbol"),
+            rs.getString("context")
+        );
     }
 
     // ==================== Chunks ====================
@@ -839,6 +1012,32 @@ public class StorageService implements AutoCloseable {
         }
     }
 
+    /**
+     * 全量配置条目（用于配置键追踪，不做 LIKE 过滤）。
+     */
+    public List<ConfigEntry> findAllConfigEntries() throws SQLException {
+        String sql = """
+            SELECT id, file_path, line, key, value, config_type, content
+            FROM config_entries ORDER BY file_path, line
+            """;
+        try (PreparedStatement ps = db.getConnection().prepareStatement(sql);
+             ResultSet rs = ps.executeQuery()) {
+            List<ConfigEntry> list = new ArrayList<>();
+            while (rs.next()) {
+                list.add(new ConfigEntry(
+                    rs.getLong("id"),
+                    rs.getString("file_path"),
+                    rs.getInt("line"),
+                    rs.getString("key"),
+                    rs.getString("value"),
+                    ConfigEntry.ConfigType.valueOf(rs.getString("config_type")),
+                    rs.getString("content")
+                ));
+            }
+            return list;
+        }
+    }
+
     // ==================== Dependencies ====================
 
     public void insertDependencies(List<Dependency> deps) throws SQLException {
@@ -1005,6 +1204,7 @@ public class StorageService implements AutoCloseable {
     public void deleteAllByFile(String filePath) throws SQLException {
         deleteReferencesByFile(filePath);
         deleteCallsByFile(filePath);
+        deleteSymbolUsagesByFile(filePath);
         deleteChunksByFile(filePath);
         deleteSymbolsByFile(filePath);
         deleteConfigEntriesByFile(filePath);
@@ -1123,6 +1323,26 @@ public class StorageService implements AutoCloseable {
         return list;
     }
 
+    /**
+     * 全量配置绑定（用于配置键追踪与 relaxed binding 匹配）。
+     */
+    public List<ConfigBinding> findAllConfigBindings() throws SQLException {
+        String sql = "SELECT id, symbol_id, config_key, field_name, binding_type, file_path, start_line FROM config_bindings";
+        List<ConfigBinding> list = new ArrayList<>();
+        try (PreparedStatement ps = db.getConnection().prepareStatement(sql);
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                list.add(new ConfigBinding(
+                    rs.getLong("id"), rs.getLong("symbol_id"),
+                    rs.getString("config_key"), rs.getString("field_name"),
+                    rs.getString("binding_type"), rs.getString("file_path"),
+                    rs.getInt("start_line")
+                ));
+            }
+        }
+        return list;
+    }
+
     // ==================== Annotations ====================
 
     public long insertAnnotation(Annotation annotation) throws SQLException {
@@ -1170,6 +1390,26 @@ public class StorageService implements AutoCloseable {
         try (PreparedStatement ps = db.getConnection().prepareStatement(sql)) {
             ps.setString(1, symbolName);
             ps.setString(2, symbolName);
+            return mapAnnotations(ps);
+        }
+    }
+
+    /**
+     * 按注解名集合批量查询（条件装配评估等需要一次取出所有候选项）。
+     */
+    public List<Annotation> findAnnotationsByNames(Collection<String> names) throws SQLException {
+        if (names == null || names.isEmpty()) return List.of();
+        StringBuilder placeholders = new StringBuilder();
+        for (int i = 0; i < names.size(); i++) {
+            if (i > 0) placeholders.append(',');
+            placeholders.append('?');
+        }
+        String sql = "SELECT id, symbol_id, name, attributes FROM annotations WHERE name IN (" + placeholders + ") ORDER BY symbol_id, id";
+        try (PreparedStatement ps = db.getConnection().prepareStatement(sql)) {
+            int idx = 1;
+            for (String name : names) {
+                ps.setString(idx++, name);
+            }
             return mapAnnotations(ps);
         }
     }
@@ -1232,45 +1472,32 @@ public class StorageService implements AutoCloseable {
         return list;
     }
 
+    /**
+     * 注解属性（值可能是 Java 字面量如 {@code "true"}、数组 {@code {"a", "b"}} 或 {@code "${key:default}"}）
+     * 统一用 Gson 序列化。旧实现手写 JSON 转义再按 "," / ":" 朴素切分，会破坏带引号/逗号/冒号的值。
+     */
     private String mapToJson(Map<String, String> map) {
         if (map == null || map.isEmpty()) return "{}";
-        StringBuilder sb = new StringBuilder("{");
-        boolean first = true;
-        for (var entry : map.entrySet()) {
-            if (!first) sb.append(",");
-            sb.append("\"").append(escapeJson(entry.getKey())).append("\":\"").append(escapeJson(entry.getValue())).append("\"");
-            first = false;
-        }
-        sb.append("}");
-        return sb.toString();
+        return new com.google.gson.Gson().toJson(map);
     }
 
     private Map<String, String> jsonToMap(String json) {
         Map<String, String> map = new HashMap<>();
         if (json == null || json.isEmpty() || json.equals("{}")) return map;
-        // 简单 JSON 解析
-        json = json.substring(1, json.length() - 1); // 移除 {}
-        String[] pairs = json.split(",");
-        for (String pair : pairs) {
-            String[] kv = pair.split(":");
-            if (kv.length == 2) {
-                String key = unescapeJson(kv[0].trim());
-                String value = unescapeJson(kv[1].trim());
-                map.put(key, value);
+        try {
+            var el = com.google.gson.JsonParser.parseString(json);
+            if (el.isJsonObject()) {
+                for (var entry : el.getAsJsonObject().entrySet()) {
+                    var v = entry.getValue();
+                    if (v == null || v.isJsonNull()) continue;
+                    map.put(entry.getKey(), v.isJsonPrimitive() ? v.getAsString() : v.toString());
+                }
+                return map;
             }
+        } catch (RuntimeException e) {
+            log.warn("注解属性 JSON 解析失败，返回空属性: {}", e.getMessage());
         }
         return map;
-    }
-
-    private String escapeJson(String s) {
-        if (s == null) return "";
-        return s.replace("\\", "\\\\").replace("\"", "\\\"");
-    }
-
-    private String unescapeJson(String s) {
-        if (s == null) return "";
-        s = s.replace("\"", "");
-        return s.replace("\\\"", "\"").replace("\\\\", "\\");
     }
 
     /**
@@ -1283,6 +1510,7 @@ public class StorageService implements AutoCloseable {
         String[][] tableColumns = {
             {"code_references", "from_file"},
             {"calls", "caller_file"},
+            {"symbol_usages", "from_file"},
             {"chunks", "file_path"},
             {"symbols", "file_path"},
             {"config_entries", "file_path"},

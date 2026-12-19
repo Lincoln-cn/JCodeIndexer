@@ -10,6 +10,99 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - **release 流水线 Docker 离线镜像资产**: 修复 `docker-image-*.tar.gz` 始终为空(20 字节)的问题 —— 构建输出改用 buildx `type=docker` 直接导出离线 tar(原 `docker save` 在 `docker-container` driver 下无法访问 buildkit 内的镜像)
 
+## [2.6.0] - 2026-12-19
+
+### Added
+- **统一输出协议 `OutputShaper`**: 除 `search_code` 外，25 个列表型 MCP 工具（`get_call_graph`、`detect_dead_code`、`trace_config_key`、`get_file_info`、`get_type_hierarchy`、`find_*`、`search_symbols`、`search_config`、`get_bean_*`、`complexity_report`、`find_related_tests` 等）经过统一整形：公共参数 `offset`、`limit`、`detail`（`compact`/`full`）、`fields` 字段白名单、`max_result_bytes` 已注入对应工具 `inputSchema`；响应返回 `total`、`offset`、`limit`、`returned`、`has_more`、`next_offset`、`stop_reason`（`limit`/`byte_budget`）；多列表工具额外提供 `pagination.<list>`（`get_call_graph`、`detect_dead_code`、`trace_config_key`、`get_file_info`、`get_type_hierarchy`），顶层 `next_offset` 取各列表推进量的最小值以防跳过条目。默认 `compact` 将 `context`/`content` 截为 160 字符并标 `context_truncated`，按 `notice`/`coverage` 生成 `hint_codes`；`fields` 未知识别为 `invalid_fields`，身份字段始终保留；`summary.returned`/`truncated`、`find_conditional_beans` 的名称列表、`trace_config_key` 的计数按当前页重算。每页每个列表至少 1 条；`search_code` 保持自有的符号/分块/文本三类切片，只追加 `pagination`/`hint_codes`。`health`、`index_status`、`list_projects`、`list_modules`、`reindex`、`search_all_projects`、`find_route` 原样返回。
+- **配置项 `max_result_bytes`**: `config.yaml` 根级可选整数（默认 `32768`，加载时钳制到 `1024..524288`，非整数抛 `ConfigException`），作为整形输出的 UTF-8 字节软预算。
+- **`detect_dead_code` 证据模型（P0 + P1 + P2）**: `dead_code[]` 只在“无生产结构化引用、无精确生产调用、无测试引用、无歧义用法、无注解字符串提及、无词法文本提及”时输出；存在正向证据的符号静默剔除；仅歧义证据的进入新的 `uncertain[]`（`confidence:"low"`，原因 `ambiguous_usage`、`used_only_by_tests`、`annotation_string_mention`、`text_mention_only`、`self_reference_only`），默认折叠并经 `summary.uncertain_total`/`uncertain_by_reason` 暴露，`include_uncertain:true` 展开。候选只给 `high`（非 public/protected 且文本扫描完整、`no_usage_evidence`）或 `medium`（public/protected API 面 `public_api_no_internal_usage`，或扫描不完整）；列表项新增 `category`、`evidence {exact_usages, ambiguous_usages, test_usages, self_usages, annotation_string_mentions, unresolved_same_name_usages, resolution_bases, sample_locations}`（`resolution_bases` 同时置于条目顶层）；`summary` 新增 `usages_indexed`、`unresolved_usages`、`external_usages`；`excluded_by` 类别补齐 `override_supertype`、`persistence_field`、`configuration_binding_accessor` 等。文本扫描剥离注释、字符串/字符/文本块、`import`/`package` 与自身声明；注解实参内字符串字面量另行扫描，其中的标识符只作低置信 `annotation_string_mention` 线索（不做 SpEL/EL 求值，不计入 `text_occurrences`）。P1 起方法/字段/类型证据来自 `symbol_usages` 的 AST 用法经 `UsageResolver` 在查询时解析的结果（`exact` 正向证据、`ambiguous` 歧义证据）；`ambiguous_usage` 仅在无生产精确引用/精确用法、但存在生产代码中的歧义用法时作为不确定原因。索引无 `symbol_usages`（旧格式）时回退到 `calls` 名称级调用边与 `code_references` 并在 `coverage`/`notice` 说明。
+- **AST 语法用法索引与查询时解析（P1）**: `JavaParserAdapter` 新增 `SymbolUsageExtractor`，对每个 Java 文件提取 `symbol_usages`（`ref_kind` 取 `CALL`/`METHOD_REF`/`FIELD_ACCESS`/`NAME_USE`/`TYPE_USE`/`CTOR`/`ANNOTATION`），记录 `ref_name`、`qualifier`、`receiver_type`（能静态推断时：`this`/`super`/局部变量/字段/方法返回类型/类名等）、`arg_count`、`from_file`、`from_line`、`caller_symbol`（lambda 内用法归属外层方法）与 `context`；导入/包声明/注释/Javadoc 不计。新增 `analysis/UsageResolver`：按 receiver 类型闭包（自身+父类+接口及 `super`/`this`/裸名→外层类型）与参数个数收窄重载；receiver 为无法解析的外部/未知类型时退化为全名+参数个数的名称级解析（唯一→`exact_by_unique_name`，多个→`ambiguous`/`same_name_multiple_candidates`，避免把外部类型误判为“项目同名方法无人使用”）；receiver 为项目内类型但闭包无该成员时标为 `external`（`no_member_in_receiver_type_closure`）而非制造同名歧义；字段同理。`UsageResolver` 结果分 `EXACT`/`AMBIGUOUS`/`UNRESOLVED`/`EXTERNAL`。
+- **`find_references` 新契约**: 当索引含 `symbol_usages` 时，`find_references` 改为基于 AST 用法 + `UsageResolver`：`references[]` 每条含 `id`、`symbol_id`、`target`（目标全限定名）、`from_file`、`from_line`、`ref_kind`、`ref_name`、`qualifier`、`receiver_type`、`arg_count`、`caller_symbol`、`context`、`resolution`（`exact`/`ambiguous`）、`ambiguous`、`basis`（如 `receiver_type`、`this_or_owner_type`、`arg_count`、`same_name_multiple_candidates`）、`scope`（`production`/`test`）；顶层含 `symbols_matched[]`（`id/name/qualified_name/kind/file/line`）、`references`、`total`、`exact_count`、`ambiguous_count`、`unresolved_same_name_usages`、`usages_indexed`、`evidence_mode: "symbol_usages"` 与说明 `AMBIGUOUS` 非使用证明的 `notice`。支持 `symbol_id` 精确查询，或 `symbol_name` 子串/`*` 通配匹配名称或全限定名（重载可用 `symbol_id` 区分）；`limit` 等统一输出参数照常生效。旧索引无 `symbol_usages` 时回退到原 `code_references` 名称级匹配并返回 `evidence_mode: "code_references"` 与 `notice`。
+- **索引格式 4（`INDEX_FORMAT_VERSION = "4"`）**: `Schema` 新增 `symbol_usages` 表及 `ref_name`/`from_file` 索引，`DatabaseManager` 增加 v1.9.0（索引格式 4）迁移以对既有数据库 `CREATE TABLE IF NOT EXISTS`；增量索引对每个 Java 文件先删旧 `symbol_usages` 再整批写入；格式低于 4 的索引被 `IndexHealthAssessor` 标为 `legacy`。旧格式数据库升级后新表为空，`find_references` 回退、`detect_dead_code` 走旧证据并在说明中提示；运行一次完整 `reindex` 以获得 AST 用法证据。
+- **P2：接口/父类分派展开、框架规则数据化、注解字符串线索、性能基准**:
+  - `UsageResolver` 新增子类型索引（从 `CLASS` 符号的 `superClass`/`interfaces` 构建反向边，泛型父类名归一化，外部父类忽略）。方法命中某类型后沿已索引子类型传递展开同名同参数个数的覆盖方法：声明方法与每个覆盖方法都记为 `exact`，`basis` 追加 `+subtype_dispatch`（如 `receiver_type+subtype_dispatch`）；`this`/外层类型/裸名分支同样展开；字段与类型用法不展开。`super.foo()`/`super::foo` 在 receiver 分支之前处理，只按调用者父类型闭包解析（`basis: "super_type"`），绝不被分派到子类覆盖方法（修复了提取器把 `super` 的 receiverType 推断为父类名时被误展开的问题）。重载在展开前已按参数个数收窄。
+  - 新增 `analysis/FrameworkRules`：框架注解词表数据化为 `Rule(annotation, target, category)` 列表（`Target` TYPE/METHOD/FIELD × `Category` FRAMEWORK/INJECTION/CONFIG_BOUND/PERSISTENCE/LOMBOK），`allAnnotations()` 并入 `@Override`，`DeadCodeDetector` 改为按类别查询，不再内嵌注解集合。词表扩充至 Spring Boot/测试切片/AOP/`@Transactional`/缓存、JAX-RS/Servlet/WebSocket、`@KafkaListener`/`@RabbitListener`/`@JmsListener`/`@StreamListener`/`@MessageMapping`、JPA 生命周期回调、持久化实体与 Lombok 等注解。
+  - `DeadCodeDetector` 文本扫描新增注解字符串扫描：只统计注解实参内字符串字面量（SpEL/EL/类名等）中的标识符，优先序在测试证据之后、普通文本提及之前，归入 `uncertain` 的 `annotation_string_mention`（`confidence:"low"`，样本位置写入 `evidence.sample_locations`，计数写入 `evidence.annotation_string_mentions`）。不做表达式求值，仅名称级匹配。
+  - 新增测试：`FrameworkRulesTest`（规则非空/唯一/五类齐全）、`UsageResolverDispatchTest`（接口分派、传递子类型与外部父类、`super` 不展开、规模化基准）、`P2EvidenceTest`（端到端：DI 接口字段调用 → 实现类方法获得 `exact` + `+subtype_dispatch` 证据、`super.ping()` 只指向父类型、`@Value("#{vault.refresh()}")` → `annotation_string_mention`、`@KafkaListener`/`@Service` 被框架排除）。`resolveAll()` 的最后一个参数仍为可选的 `projectRoot`。
+
+### Fixed
+- **同文件重载方法在索引中丢失**: `Indexer.writeFileSymbols` 的符号 diff 键由 `qualifiedName|kind` 改为 `qualifiedName|kind|signature`。此前同文件内的重载方法因 `qualifiedName` 相同在增量/全量写入的 symbol map 中相互覆盖，只剩最后一个重载，导致 `arg_count` 收窄与 `find_references` 重载解析失效；修复后同文件内的每个重载各自保留独立符号行。
+
+### Changed
+- MCP 工具数仍为 33（未新增/删除）；控制面 HTTP 协议不变。**索引层有变更**：`INDEX_FORMAT_VERSION` 由 `3` 升至 `4`，新增 `symbol_usages` 表（旧库自动建空表，需一次完整 `reindex` 才能启用新证据；旧索引上的 `find_references`/`detect_dead_code` 保持回退兼容并带 `notice`）。
+- `detect_dead_code`、`find_references` 工具描述与 README/README.zh-CN 更新（证据模型、统一输出协议、配置项、AST 用法解析、P2 分派/框架规则/注解字符串线索）；`doc/plugin-integration-2.6.0.md` 供插件侧对接并补充 P2 说明。
+- 测试数增至 612（81 个测试类；新增 `OutputShaperTest` 8、`UsageEvidenceTest` 3、`FrameworkRulesTest` 3、`UsageResolverDispatchTest` 5、`P2EvidenceTest` 1，扩展 `McpDeadCodeTest`、`McpFindReferencesTest` 等）。全量 `mvn -o test`：612 通过、0 失败/错误/跳过。接口分派规模化基准（400 接口 / 400 实现 / 4000 条分派用法，含构造解析与 `forSymbol` 证据归属）：本机取三轮最优约 220 ms（测试阈值 5000 ms，仅用于防退化，不代表所有机器）。
+- 版本升至 `2.6.0`。
+
+## [2.5.0] - 2026-12-19
+
+### Added
+- **扫描范围指纹与一致性检测**: 索引时记录生效范围的 `scope_fingerprint`（`scope-v1:` + SHA-256，覆盖 `include_patterns`、`exclude_patterns`、`respect_gitignore` 与真实生效的 `.gitignore` / `.git/info/exclude` 内容）；`index_status` / `health` / `find_*` 的 `index_notice` 同时给出 `scope_fingerprint` 与 `current_scope_fingerprint`。有效范围变化（包括长驻进程只改配置文件或 `.gitignore`）时报告 `state:"stale"`、`detection:"scope_changed"`、`changed_files:null` 并提示全量 `reindex`；`INDEX_FORMAT_VERSION` 升至 `3`，旧索引按 `legacy` 报告。全量 `index()` 开始前通过 `ConfigLoader.reloadScope(config)` 重新读取范围配置。
+- **扫描范围配置严格校验（`ConfigException`）**: `config.yaml` 的 `include_patterns` / `exclude_patterns` 必须是字符串列表（或逗号/换行分隔字符串），`respect_gitignore` 必须是布尔开关；非法值抛 `ConfigException`。健康评估捕获后返回 `state:"unknown"`、`detection:"config_error"` 并沿用上一次有效范围；MCP `health` / `index_status` 仍可用。
+- **统一的 WAL 维护协调器**: 新增 `MaintenanceCoordinator`、`Indexer.runMaintenance("checkpoint_truncate")`、`Indexer.maintenanceSnapshot()` 与 `ProjectBusyException`；全量/重建索引末尾自动做一次 `PRAGMA wal_checkpoint(TRUNCATE)`（trigger `auto_reindex`）并把维护回执放入 `IndexResult.maintenance`；显式维护（trigger `manual`）返回回执并记录 `{state, last}` 快照。回执字段：`action`、`trigger`、`status`（`done`/`partial`/`failed`）、`busy`、`logFrames`、`checkpointedFrames`、`durationMs`、`before`/`after`、`reclaimedBytes`、`finishedAt`、`message`。
+- **存储指标 `storage`**: `DatabaseManager.storageMetrics()` / `StorageMetrics` 返回 `dbBytes`、`walBytes`、`shmBytes`、`totalBytes`、`pageSize`、`pageCount`、`freelistPages`、`freeBytesEstimate`；新增到 `index_status` 与 `health.project_stats[]`（MCP 与 HTTP 控制面 `/v1/overview`、`/v1/status` 同步可见）；`index_status` 与 `health.project_stats[]` 新增 `maintenance` 对象。
+- **HTTP 控制面 `POST /v1/maintenance`**: body `{"action":"checkpoint_truncate","project":"<可选>"}` → 200 回执（含 `project`）；忙时 `409 {"error":"project_busy","status":"busy",...}`；空 body / 缺失、非字符串或不支持的 `action` → `400 bad_request`；仅 POST。项目内所有索引与维护共用 `Indexer.maintenanceLock`：全量索引/显式维护强制互斥（拿不到锁立即抛 `ProjectBusyException`），文件监听的增量索引在锁被占用时直接跳过并记录 warn。
+
+### Changed
+- **增量索引不再执行阻塞式 TRUNCATE checkpoint**（依赖 `PRAGMA wal_autocheckpoint=1000`），避免文件监听线程在存在并发读连接时被长时间阻塞；全量索引与手动维护仍会尽力 TRUNCATE。`DatabaseManager.checkpointWalTruncate()` 保留为底层操作，由 `MaintenanceCoordinator` 统一调用并记录回执；新增 `DatabaseManager.storageMetrics()` 与 `StorageMetrics`。
+- `Indexer.index()` 在锁冲突时由抛 `IllegalStateException("索引正在进行中...")` 改为抛 `ProjectBusyException`；增量索引 `incrementalReindex` 在锁冲突时跳过。
+- 测试数增至 592（新增 `IndexerMaintenanceTest`；扩展 `IndexControlServerTest`、`IndexHealthAssessorTest`、`McpControlPlaneTest` 覆盖维护回执、忙时 409、`scope_changed` / `config_error` 等场景）。
+- 版本升至 `2.5.0`。
+
+## [2.4.0] - 2026-12-19
+
+### Added
+- **统一的项目作用域（`.gitignore` 感知）**: 新增 `ProjectScope`，全量索引、增量索引、过期文件清理与 `search_code` 工作区文本扫描共用同一套范围规则：内置排除目录（`target`/`build`/`.git`/`node_modules`/`.jindexer`/`.idea`）→ 根与嵌套 `.gitignore`（`!` 取反、锚定、仅目录规则）与 `.git/info/exclude` → `exclude_patterns`。解决 `innerdoc/`、shell 脚本、未跟踪/被忽略目录被误索引、误报符号与污染检索的问题。
+- **`config.yaml` 的 `respect_gitignore`（默认 `true`）**: 设为 `false` 可显式纳入被忽略路径；`include_patterns` 默认同时收录 Kotlin/Scala/Shell 源码；`include_patterns`/`exclude_patterns` 现可从 `config.yaml` 真正生效（此前仅存在于 `Config` 字段而未加载）。
+- **`search_code` 的 `search_scope`**: 结果中回显 `gitignore_applied`、`config_exclude_patterns`、`include_patterns_applied_to_text_scan` 与说明；`include_patterns` 只限制进入索引的文件，不限制文本检索，被 `.gitignore`/`exclude_patterns` 排除的路径不会再出现在文本命中中。
+- **`detect_dead_code` 降噪重写**: 输出 `confidence`（`high`/`medium`）、`excluded_by` 分类统计、`text_scan` 覆盖信息与 `coverage` 说明；默认排除非 Java、测试源、record/Lombok DTO 及其访问器/方法、接口/枚举、`@Override`、框架入口（`@Bean`、`@Scheduled`、`@EventListener`、请求映射、消息监听、`@Test`、AOP/事务/缓存等）以及被文本证据表明仍被使用的标识符；字段默认折叠（`include_fields: true` 才输出）。`summary.truncated` 为被截断数量。
+- **`find_conditional_beans` 的 `include_unknown`（默认 `false`）**: 默认只展开 `present`/`absent` 明细，`unknown` 折叠为计数（`summary.unknown`/`unknown_total`）与 `hint`；需要时传 `include_unknown: true` 展开。修复“无假设配置时一次返回上百条 unknown、体积数十 KB”的问题。
+- **索引后 WAL checkpoint**: 全量与增量索引结束后尽力执行 `PRAGMA wal_checkpoint(TRUNCATE)` 合并并收缩 `-wal`；被其他连接占用时仅记录日志，不影响索引结果。新增 `DatabaseManager.checkpointWalTruncate()` / `WalCheckpointResult`。
+
+### Changed
+- `search_code` 工具描述更新为默认服从 `.gitignore`，并在输出中新增 `search_scope`。
+- `.gitignore` 或 `include_patterns`/`exclude_patterns`/`respect_gitignore` 变更需 `reindex` 后才会同步到符号索引；增量索引会跳过新进入排除范围的文件，并清理变为被忽略的旧文件。
+- 测试数增至 585（新增 `ProjectScopeTest`、`IndexerScopeIntegrationTest`、`WorkspaceSearchScopeTest`、`McpDeadCodeTest` 及 WAL 相关测试），README/README.zh-CN 与 `detect_dead_code`/配置说明同步更新。
+- 版本升至 `2.4.0`。
+
+## [2.3.0] - 2026-12-19
+
+### Added
+- **`search_code` 检索范围扩大到工作区文本**: 新增 `source` 参数（`all` 默认 / `index` / `files`）。`all` 与 `files` 会遍历项目根目录下符合 `include`/`exclude` 的文本文件并返回 `matches[]`（`file`、`line`、`column`、`file_line`、`scope`、`text`），即使项目索引为空（0 符号）或文件类型不在索引范围内（`.md`、`.sql`、`.json`、`.txt`、`.xml`、脚本等）也能检索。
+- **工作区扫描的诚实上限统计**: `workspace_scan { files_scanned, files_skipped_large, files_skipped_binary, files_skipped_unreadable, bytes_scanned, truncated, stop_reason }`；单文件上限 2 MB、单次扫描上限 50,000 个文件 / 512 MB 内容，触顶时 `truncated: true` 并给出 `stop_reason`（`max_files` / `max_total_bytes` / `walk_error`）；`sources` 标明参与检索的语料（`index` / `files`）。
+- **`search_all_projects` 复用同一引擎**: 每个项目返回与 `search_code` 相同的结构（`matches`、`sources`、`workspace_scan`、`by_scope`、`total` 为三类命中之和），未就绪项目在自己条目上带 `index_notice`；单项目失败只进入该项目的 `error` 与顶层 `errors`，不影响其他项目。
+- **就绪度汇总字段**: `health` 顶层新增 `ready_projects` / `empty_projects` / `stale_projects` / `indexing_projects`，`project_stats[]` 每项附带 `state` / `indexing` / `notice` / `index_notice` 等；`list_projects.projects[]` 同样附带就绪度字段并新增顶层 `ready` / `not_ready`，插件面板可直接消费而无需自行探测 git/sqlite。
+
+### Changed
+- `search_code` 输出新增 `total_matches`、`returned_matches`、`matches`、`source`、`sources`、`workspace_scan`；`total` 现在是 `total_symbols + total_chunks + total_matches`，`returned` 是三类返回数量之和，`by_scope` 统计全部三类命中；`offset`/`limit` 同时独立分页索引结果与文本行命中。索引为空/陈旧时仍附 `index_notice`，但工作区文本命中仍有效。
+- README 更新 `search_code`、`health`、`list_projects`、`search_all_projects` 文档与审计速查表（增加“工作区文本/常量在何处使用”一行），并补充 `workspace_scan` 限制与文本检索复核边界。
+- 版本升至 `2.3.0`。
+
+### Fixed
+- 修复“索引为空或文件未被索引时 `search_code` 返回 0 命中，容易被误读为工作区中不存在该文本”的问题：默认检索不再局限于索引，且明确区分索引命中与工作区文本命中。
+
+## [2.2.0] - 2026-12-19
+
+### Added
+- **空索引/陈旧索引透明度**: `index_status` / `health` 返回 `state` (`empty`/`stale`/`fresh`/`unknown`)、`detection`、`last_indexed_commit` / `head_commit`、`changed_files` / `changed_paths_sample`、`index_format_version`、`notice`；带 `project` 的查询结果附带 `index_notice`（空索引、陈旧、旧格式或在建任务），空结果不再被静默当作“无调用/无引用”。
+- **异步索引与任务状态**: `reindex` 立即返回 `status:"accepted"`、`job_id` 与嵌套 `job`，后台线程执行；用 `index_status`（可带 `job_id`）轮询 `job.status` / `phase` / `current` / `total`；同一项目进行中的任务复用；客户端提供 `progressToken` 时发送 MCP `notifications/progress`。
+- **`find_conditional_beans` 工具**: 列出带条件注解的 Bean 候选（含继承类级条件的 `@Bean` 方法），按 `config_overrides` 静态评估 `@ConditionalOnProperty` → `present` / `absent` / `unknown`，逐条给出 `reason` 与 `coverage`；`@ConditionalOnMissingBean` / `@Profile` 等一律 `unknown`。
+- **`trace_config_key` 工具**: 配置键端到端追踪 —— YAML / Properties / .env 定义 + `@ConfigurationProperties` 字段（camelCase → kebab-case）/ 字段级 `@Value` 字面量占位符 / `Environment` 字面量读取，返回 `file:line`、`summary` 与 `coverage`。
+- **`find_config_bindings` 真正可用**: 新增 `ConfigBindingExtractor` 并在索引时写入 `config_bindings` 表；按前缀查询时返回绑定类型、所在文件与读取行。
+- **本地控制面 HTTP（面向插件面板）**: MCP 启动后在 `127.0.0.1` 随机端口提供 `GET /v1/health`、`GET /v1/overview`、`GET /v1/status`、`POST /v1/reindex`；原子写入 `<data-dir>/control.json`（port / token / pid / version），Bearer 鉴权，与 MCP 工具共享同一进程内任务表与索引锁。
+- **`auto_index_on_start` 开关**: MCP 启动时仅对空索引（0 符号且 0 文件）后台建索引；可用配置 `auto_index_on_start: false`、CLI `--auto-index-on-start false` / `--no-auto-index-on-start`、环境变量 `INDEXER_AUTO_INDEX_ON_START` 关闭（优先级：环境变量 > CLI > config.yaml > 默认 `true`）。
+- **`search_code` 增强**: 本地扫描所有已索引符号与代码块；支持字面子串、`*`/`?` 通配、Java 正则；路径 `include`/`exclude`（默认排除 target / build / .git / node_modules / .jindexer / .idea）；`offset`/`limit` 分页与 `next_offset`；结果带 `file:line`、`scope`（production/test）、`by_scope` 与字面量查询的 `highlights`。
+
+### Changed
+- **`get_call_graph` 覆盖率改进**: 记录 lambda 体内的调用（归属外层方法）与方法引用边（`kind:"method_reference"`）；裸方法名与 `this.method` 调用在同一文件内解析到唯一的同名方法；回退到简单名匹配时返回 `match_mode:"loose_name_only"`、每项 `match:"unresolved_name_match"` 与 `notice`；始终返回 `coverage.complete=false` 及 includes / limitations 说明。
+- 索引格式版本升级到 `2`（`INDEX_FORMAT_VERSION`）；增量索引不会补齐新表数据，旧索引首次需完整 `reindex`；旧格式索引被识别为 `state:"stale"`、`detection:"legacy"`。
+- 新增 `find_conditional_beans` 与 `trace_config_key` 两个工具（注册总数 33 个；单项目模式 31 个，`list_projects` / `search_all_projects` 仅多项目模式注册）。
+- README 增补 `search_code` 参数与语义、`get_call_graph` 覆盖/匹配模式、索引新鲜度与旧格式说明、`find_conditional_beans` / `trace_config_key` 用法、审计速查表、配置优先级与本地控制面 HTTP 契约。
+
+### Fixed
+- `find_config_bindings` 此前因解析器从未写入 `config_bindings` 而始终返回空。
+- `@ConfigurationProperties` 字段此前未抽取注解（仅类/方法级），现补充字段与 record 组件的注解抽取用于绑定追踪。
+
 ## [2.1.1] - 2026-08-23
 
 ### Fixed

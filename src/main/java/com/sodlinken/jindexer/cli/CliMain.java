@@ -22,6 +22,7 @@ import java.nio.file.Path;
  *   java -jar jindexer.jar --project-root <path> --status
  *   java -jar jindexer.jar --project-root <path> --search <query>
  *   java -jar jindexer.jar --project-root <path>           (启动 MCP 服务)
+ *   java -jar jindexer.jar --project-root <path> --no-auto-index-on-start   (MCP 启动时不自动索引，由外部统一调度)
  */
 public class CliMain {
 
@@ -47,6 +48,7 @@ public class CliMain {
         boolean statusMode = false;
         String searchQuery = null;
         String exportFile = null;
+        Boolean cliAutoIndex = null;
 
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
@@ -73,6 +75,18 @@ public class CliMain {
                         exportFile = args[++i];
                     }
                 }
+                case "--auto-index-on-start" -> {
+                    if (i + 1 < args.length) {
+                        String raw = args[++i];
+                        cliAutoIndex = ConfigLoader.parseBooleanSwitch(raw);
+                        if (cliAutoIndex == null) {
+                            System.err.println("警告: --auto-index-on-start 需要布尔值（true/false），已忽略: " + raw);
+                        }
+                    } else {
+                        System.err.println("警告: --auto-index-on-start 缺少参数，已忽略");
+                    }
+                }
+                case "--no-auto-index-on-start" -> cliAutoIndex = Boolean.FALSE;
             }
         }
 
@@ -86,6 +100,18 @@ public class CliMain {
 
             if (dataDir != null) {
                 config.setDataDir(dataDir);
+            }
+
+            // CLI 开关应用：优先级 环境变量 INDEXER_AUTO_INDEX_ON_START > CLI > config.yaml > 默认 true
+            if (cliAutoIndex != null) {
+                Boolean envAutoIndex = ConfigLoader.parseBooleanSwitch(System.getenv(ConfigLoader.ENV_AUTO_INDEX_ON_START));
+                if (envAutoIndex != null) {
+                    log.info("环境变量 {}={} 优先于命令行开关，保持 auto_index_on_start={}",
+                        ConfigLoader.ENV_AUTO_INDEX_ON_START, envAutoIndex, envAutoIndex);
+                } else {
+                    config.setAutoIndexOnStart(cliAutoIndex);
+                    log.info("命令行开关生效: auto_index_on_start={}", cliAutoIndex);
+                }
             }
 
             DatabaseManager dbManager = new DatabaseManager(config.getDbPath());
@@ -306,6 +332,8 @@ public class CliMain {
         System.out.println("  --status               显示索引统计信息");
         System.out.println("  --search <query>       直接搜索（无需启动 MCP 服务）");
         System.out.println("  --export <file>        导出索引数据为 JSON 文件");
+        System.out.println("  --auto-index-on-start <true|false>  MCP 启动时是否为空索引自动建索引（默认 true）");
+        System.out.println("  --no-auto-index-on-start           等价于 --auto-index-on-start false，供外部统一调度索引任务时使用");
         System.out.println("  --version              显示版本号");
         System.out.println("  --help, -h             显示帮助");
         System.out.println();
@@ -324,5 +352,8 @@ public class CliMain {
         System.out.println();
         System.out.println("  # 启动 MCP 服务（供 Claude Code 等工具调用）");
         System.out.println("  java -jar jindexer.jar --project-root /path/to/project");
+        System.out.println();
+        System.out.println("  # 由 IDE 插件/控制台统一调度索引任务时，关闭 MCP 启动时的自动索引");
+        System.out.println("  java -jar jindexer.jar --project-root /path/to/project --no-auto-index-on-start");
     }
 }

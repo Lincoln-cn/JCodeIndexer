@@ -3,11 +3,14 @@ package com.sodlinken.jindexer.indexer;
 import com.sodlinken.jindexer.analysis.ComplexityAnalyzer;
 import com.sodlinken.jindexer.chunker.Chunker;
 import com.sodlinken.jindexer.config.Config;
+import com.sodlinken.jindexer.config.ConfigLoader;
 import com.sodlinken.jindexer.model.*;
 import com.sodlinken.jindexer.parser.*;
 import com.sodlinken.jindexer.storage.DatabaseManager;
 import com.sodlinken.jindexer.storage.StorageService;
 import com.sodlinken.jindexer.util.Sha1Util;
+import com.sodlinken.jindexer.util.GitInfo;
+import com.sodlinken.jindexer.util.ProjectScope;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -18,6 +21,7 @@ import java.security.NoSuchAlgorithmException;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.Optional;
 
 /**
@@ -30,6 +34,18 @@ import java.util.Optional;
 public class Indexer {
 
     private static final Logger log = LoggerFactory.getLogger(Indexer.class);
+
+    /** index_metadata 中记录索引数据格式版本的键。 */
+    public static final String META_FORMAT_VERSION = "index_format_version";
+    /**
+     * 当前索引格式版本。2 表示包含 last_indexed_commit、config_bindings（@ConfigurationProperties/@Value/
+     * Environment 读取点）与方法引用调用边等数据；3 表示同时记录扫描范围指纹（scope_fingerprint）并按该范围清理
+     * 索引（不在范围内或不支持的文件类型不会被索引）。旧版本建立的索引缺少这些数据，需要完整重建一次。
+     */
+    public static final String INDEX_FORMAT_VERSION = "4";
+
+    /** index_metadata 中记录扫描范围指纹（ProjectScope#fingerprint）的键。 */
+    public static final String META_SCOPE_FINGERPRINT = "scope_fingerprint";
 
     private final Config config;
     private final StorageService storage;
@@ -44,12 +60,15 @@ public class Indexer {
     private final Chunker chunker;
 
     private volatile boolean indexing = false;
-    private final Object lock = new Object();
+    /** 项目级维护锁：全量索引、文件监听增量索引与显式维护（如 WAL checkpoint）互斥。 */
+    private final ReentrantLock maintenanceLock = new ReentrantLock();
+    private final MaintenanceCoordinator maintenanceCoordinator;
 
     public Indexer(Config config, StorageService storage, DatabaseManager dbManager) {
         this.config = config;
         this.storage = storage;
         this.dbManager = dbManager;
+        this.maintenanceCoordinator = new MaintenanceCoordinator(dbManager);
         this.javaParser = new JavaParserAdapter(config);
         this.kotlinParser = new KotlinParserAdapter(config);
         this.scalaParser = new ScalaParserAdapter(config);
@@ -71,16 +90,17 @@ public class Indexer {
      * 执行增量索引（带进度回调）
      */
     public IndexResult index(ProgressListener progress) throws Exception {
-        synchronized (lock) {
-            if (indexing) {
-                throw new IllegalStateException("索引正在进行中，请稍后重试");
-            }
-            indexing = true;
-        }
-
         long startTime = System.currentTimeMillis();
         Path projectRoot = config.getProjectRoot();
+        // 开始索引前重新读取扫描范围（include_patterns / exclude_patterns / respect_gitignore），
+        // 配置变更无需重启进程即可生效；配置非法时抛出 ConfigException 且沿用上一次有效范围。
+        ConfigLoader.reloadScope(config);
+        ProjectScope scope = ProjectScope.forIndex(projectRoot, config);
 
+        if (!maintenanceLock.tryLock()) {
+            throw new ProjectBusyException("项目正在执行索引或维护任务，请稍后重试");
+        }
+        indexing = true;
         log.info("开始增量索引: {}", projectRoot);
 
         try {
@@ -95,7 +115,7 @@ public class Indexer {
             List<Path> pomFiles = new ArrayList<>();
             List<Path> gradleFiles = new ArrayList<>();
 
-            scanFiles(projectRoot, javaFiles, kotlinFiles, scalaFiles, shellFiles, configFileFiles, pomFiles, gradleFiles);
+            scanFiles(projectRoot, scope, javaFiles, kotlinFiles, scalaFiles, shellFiles, configFileFiles, pomFiles, gradleFiles);
 
             int totalFiles = javaFiles.size() + kotlinFiles.size() + scalaFiles.size() + shellFiles.size() + configFileFiles.size() + pomFiles.size() + gradleFiles.size();
             progress.onPhaseEnd("扫描文件");
@@ -239,24 +259,36 @@ public class Indexer {
 
             // 6. 重新统计
             int[] stats = storage.getProjectStats();
-            long durationMs = System.currentTimeMillis() - startTime;
 
+            // 更新索引时间戳
+            storage.upsertIndexMetadata("last_indexed_at", String.valueOf(System.currentTimeMillis()));
+            // 记录本次完整扫描对应的 git HEAD，供 MCP 查询结果判断索引是否落后
+            storage.upsertIndexMetadata("last_indexed_commit", GitInfo.headCommit(projectRoot).orElse(""));
+            // 标记索引数据格式版本，供健康度评估识别旧版本建立的索引
+            storage.upsertIndexMetadata(META_FORMAT_VERSION, INDEX_FORMAT_VERSION);
+            // 记录本次生效的扫描范围指纹，配置变化后健康度评估可识别需要重建
+            storage.upsertIndexMetadata(META_SCOPE_FINGERPRINT, scope.fingerprint());
+
+            // 7. 完整扫描/重建结束后收缩 WAL 并记录回执（busy 或失败不影响索引结果）
+            progress.onPhaseStart("清理 WAL", 0);
+            Map<String, Object> maintenance = maintenanceCoordinator.checkpointTruncateInternal("auto_reindex");
+            progress.onPhaseEnd("清理 WAL");
+
+            long durationMs = System.currentTimeMillis() - startTime;
             IndexResult result = new IndexResult(
                 totalFiles, toUpdate.size(), toDelete.size(),
                 stats[0], stats[1], stats[2], stats[3],
                 stats[5], stats[6],
-                durationMs, errors
+                durationMs, errors, maintenance
             );
 
-            log.info("索引完成: 更新={} 删除={} 耗时={}ms 错误={}",
-                toUpdate.size(), toDelete.size(), durationMs, errors.size());
-
-            // 更新索引时间戳
-            storage.upsertIndexMetadata("last_indexed_at", String.valueOf(System.currentTimeMillis()));
+            log.info("索引完成: 更新={} 删除={} 耗时={}ms 错误={} WAL清理={}",
+                toUpdate.size(), toDelete.size(), durationMs, errors.size(), maintenance.get("status"));
 
             return result;
         } finally {
             indexing = false;
+            maintenanceLock.unlock();
         }
     }
 
@@ -282,11 +314,15 @@ public class Indexer {
             List<Chunk> chunks = (parsed.cu() != null && parsed.lines() != null)
                 ? chunker.chunkFile(relativePath, parsed.cu(), parsed.lines(), packageName)
                 : chunker.chunkFile(relativePath, filePath, packageName);
+            List<ConfigBinding> configBindings = parsed.cu() != null
+                ? ConfigBindingExtractor.extract(parsed.cu(), relativePath)
+                : List.of();
             return new FileParseResult(relativePath, fileName, sha1,
                 parsed.symbols(), parsed.references(), parsed.calls(),
                 chunks, List.of(), List.of(),
                 parsed.annotations(), parsed.apiRoutes(), parsed.beanDependencies(),
-                parsed.testMappings(), parsed.annotationRefs(), parsed.beanSources());
+                parsed.testMappings(), parsed.annotationRefs(), parsed.beanSources(),
+                configBindings, parsed.symbolUsages());
         } else if (KotlinParserAdapter.isKotlinFile(fileName)) {
             ParseResult parsed = kotlinParser.parse(relativePath, filePath);
             String packageName = "";
@@ -301,7 +337,8 @@ public class Indexer {
             return new FileParseResult(relativePath, fileName, sha1,
                 parsed.symbols(), parsed.references(), parsed.calls(),
                 chunks, List.of(), List.of(),
-                List.of(), List.of(), List.of(), List.of(), List.of(), List.of());
+                List.of(), List.of(), List.of(), List.of(), List.of(), List.of(),
+                List.of(), List.of());
         } else if (ScalaParserAdapter.isScalaFile(fileName)) {
             ParseResult parsed = scalaParser.parse(relativePath, filePath);
             String packageName = "";
@@ -316,33 +353,39 @@ public class Indexer {
             return new FileParseResult(relativePath, fileName, sha1,
                 parsed.symbols(), parsed.references(), parsed.calls(),
                 chunks, List.of(), List.of(),
-                List.of(), List.of(), List.of(), List.of(), List.of(), List.of());
+                List.of(), List.of(), List.of(), List.of(), List.of(), List.of(),
+                List.of(), List.of());
         } else if (ShellParserAdapter.isShellFile(fileName)) {
             ParseResult parsed = shellParser.parse(relativePath, filePath);
             List<Chunk> chunks = chunker.chunkFile(relativePath, filePath, "");
             return new FileParseResult(relativePath, fileName, sha1,
                 parsed.symbols(), parsed.references(), parsed.calls(),
                 chunks, List.of(), List.of(),
-                List.of(), List.of(), List.of(), List.of(), List.of(), List.of());
+                List.of(), List.of(), List.of(), List.of(), List.of(), List.of(),
+                List.of(), List.of());
         } else if (PomParser.isPomFile(fileName)) {
             List<Dependency> deps = pomParser.parse(relativePath, filePath);
             return new FileParseResult(relativePath, fileName, sha1,
                 List.of(), List.of(), List.of(), List.of(), List.of(), deps,
-                List.of(), List.of(), List.of(), List.of(), List.of(), List.of());
+                List.of(), List.of(), List.of(), List.of(), List.of(), List.of(),
+                List.of(), List.of());
         } else if (GradleParser.isGradleFile(fileName)) {
             List<Dependency> deps = gradleParser.parse(relativePath, filePath);
             return new FileParseResult(relativePath, fileName, sha1,
                 List.of(), List.of(), List.of(), List.of(), List.of(), deps,
-                List.of(), List.of(), List.of(), List.of(), List.of(), List.of());
+                List.of(), List.of(), List.of(), List.of(), List.of(), List.of(),
+                List.of(), List.of());
         } else if (ConfigFileParser.isConfigFile(fileName)) {
             List<ConfigEntry> entries = configFileParser.parse(relativePath, filePath);
             return new FileParseResult(relativePath, fileName, sha1,
                 List.of(), List.of(), List.of(), List.of(), entries, List.of(),
-                List.of(), List.of(), List.of(), List.of(), List.of(), List.of());
+                List.of(), List.of(), List.of(), List.of(), List.of(), List.of(),
+                List.of(), List.of());
         }
         return new FileParseResult(relativePath, fileName, sha1,
             List.of(), List.of(), List.of(), List.of(), List.of(), List.of(),
-            List.of(), List.of(), List.of(), List.of(), List.of(), List.of());
+            List.of(), List.of(), List.of(), List.of(), List.of(), List.of(),
+            List.of(), List.of());
     }
 
     /**
@@ -353,11 +396,11 @@ public class Indexer {
         List<Symbol> oldSymbols = storage.findSymbolsByFile(relativePath);
         Map<String, Symbol> oldSymbolMap = new LinkedHashMap<>();
         for (Symbol s : oldSymbols) {
-            oldSymbolMap.put(s.qualifiedName() + "|" + s.kind(), s);
+            oldSymbolMap.put(symbolIdentityKey(s), s);
         }
         Map<String, Symbol> newSymbolMap = new LinkedHashMap<>();
         for (Symbol s : result.symbols()) {
-            newSymbolMap.put(s.qualifiedName() + "|" + s.kind(), s);
+            newSymbolMap.put(symbolIdentityKey(s), s);
         }
         List<Long> symbolIdsToDelete = new ArrayList<>();
         for (Map.Entry<String, Symbol> entry : oldSymbolMap.entrySet()) {
@@ -373,6 +416,16 @@ public class Indexer {
             }
         }
         if (!symbolsToInsert.isEmpty()) storage.insertSymbols(symbolsToInsert);
+    }
+
+    /**
+     * 文件内符号去重键。重载方法的 qualifiedName 相同（如 A.log），
+     * 因此必须把签名纳入身份，否则同文件的重载会被合并成一个、其余重载从索引里丢失，
+     * 依赖 arg_count 收窄的用法解析也会失效。
+     */
+    private static String symbolIdentityKey(Symbol s) {
+        String signature = s.signature() != null ? s.signature().trim() : "";
+        return s.qualifiedName() + "|" + s.kind() + "|" + signature;
     }
 
     private void writeParsedFile(FileParseResult result) throws Exception {
@@ -407,19 +460,35 @@ public class Indexer {
 
         // --- 调用：先删旧的，再插入 ---
         storage.deleteCallsByFile(relativePath);
+        List<Symbol> callFileSymbols = storage.findSymbolsByFile(relativePath);
         for (Call call : result.calls()) {
+            String resolvedCallee = call.calleeMethod();
+            String resolvedFile = call.calleeFile();
             if (call.calleeFile() == null || call.calleeFile().isEmpty()) {
                 try {
-                    var calleeSymbol = storage.findSymbolByQualifiedName(call.calleeMethod());
+                    var calleeSymbol = storage.findSymbolByQualifiedName(resolvedCallee);
                     if (calleeSymbol.isPresent()) {
-                        call = new Call(call.id(), call.callerMethod(), call.callerFile(),
-                            call.callerLine(), call.calleeMethod(), calleeSymbol.get().filePath());
+                        resolvedCallee = calleeSymbol.get().qualifiedName();
+                        resolvedFile = calleeSymbol.get().filePath();
+                    } else {
+                        Symbol sameFileCallee = resolveSameFileCallee(call.callerMethod(), resolvedCallee, callFileSymbols);
+                        if (sameFileCallee != null) {
+                            resolvedCallee = sameFileCallee.qualifiedName();
+                            resolvedFile = sameFileCallee.filePath();
+                        }
                     }
                 } catch (Exception e) {
-                    // 查找失败时保持 null
+                    // 查找失败时保持原值
                 }
             }
-            storage.insertCall(call);
+            storage.insertCall(new Call(call.id(), call.callerMethod(), call.callerFile(),
+                call.callerLine(), resolvedCallee, resolvedFile));
+        }
+
+        // --- 语法层用法（索引格式 4）：先删本文件的旧用法，再整批写入；目标在查询时解析 ---
+        storage.deleteSymbolUsagesByFile(relativePath);
+        if (!result.symbolUsages().isEmpty()) {
+            storage.insertSymbolUsages(result.symbolUsages());
         }
 
         // --- 注解：先删旧的，再插入新的 ---
@@ -442,6 +511,19 @@ public class Indexer {
             if (!annotationsToInsert.isEmpty()) {
                 storage.insertAnnotations(annotationsToInsert);
             }
+        }
+
+        // --- 配置绑定：先删旧的，再解析所属符号后插入 ---
+        storage.deleteConfigBindingsByFile(relativePath);
+        if (!result.configBindings().isEmpty()) {
+            List<Symbol> fileSymbols = storage.findSymbolsByFile(relativePath);
+            List<ConfigBinding> bindingsToInsert = new ArrayList<>();
+            for (ConfigBinding binding : result.configBindings()) {
+                long symbolId = resolveBindingSymbolId(binding, fileSymbols);
+                bindingsToInsert.add(new ConfigBinding(0, symbolId, binding.configKey(), binding.fieldName(),
+                    binding.bindingType(), relativePath, binding.startLine()));
+            }
+            storage.insertConfigBindings(bindingsToInsert);
         }
 
         // --- API 路由 ---
@@ -568,6 +650,68 @@ public class Indexer {
         calculateAndStoreCodeMetrics(relativePath, absPath, result.symbols(), result.chunks());
 
         log.debug("写入完成: {}", relativePath);
+    }
+
+    /**
+     * 把“没有显式接收者类型”的调用（裸方法名、this.method）解析到当前文件的同名方法符号：
+     * 优先调用者所在类的同名方法；否则仅当本文件只有一个同名 METHOD 时采用。
+     * 其他对象上的调用（service.foo / Scope::foo）不做猜测，保留名称级调用边，
+     * 由调用图做宽松匹配并明确标注可能误关联不同类的同名方法。
+     */
+    private Symbol resolveSameFileCallee(String callerMethod, String calleeName, List<Symbol> fileSymbols) {
+        if (callerMethod == null || calleeName == null) return null;
+        String simple;
+        if (calleeName.startsWith("this.") && calleeName.length() > "this.".length()) {
+            simple = calleeName.substring("this.".length());
+        } else if (calleeName.matches("[A-Za-z_$][\\w$]*")) {
+            simple = calleeName;
+        } else {
+            return null;
+        }
+        String callerClass = callerMethod.contains(".")
+            ? callerMethod.substring(0, callerMethod.lastIndexOf('.')) : callerMethod;
+        Symbol unique = null;
+        int matches = 0;
+        for (Symbol s : fileSymbols) {
+            if (s.kind() != Symbol.SymbolKind.METHOD || !simple.equals(s.name())) continue;
+            if (s.qualifiedName().equals(callerClass + "." + simple)) return s;
+            unique = s;
+            matches++;
+        }
+        return matches == 1 ? unique : null;
+    }
+
+    /**
+     * 为配置绑定定位所属符号：@ConfigurationProperties / @Value 先按名称与行号邻近匹配字段或方法；
+     * Environment 读取点按行号落在方法体内匹配。无法定位时返回 0（保留绑定记录，用 file:line 定位）。
+     */
+    private long resolveBindingSymbolId(ConfigBinding binding, List<Symbol> fileSymbols) {
+        if (!ConfigBindingExtractor.TYPE_ENVIRONMENT.equals(binding.bindingType())) {
+            Symbol best = null;
+            int bestDistance = Integer.MAX_VALUE;
+            for (Symbol s : fileSymbols) {
+                if (!s.name().equals(binding.fieldName())) continue;
+                if (s.kind() != Symbol.SymbolKind.FIELD && s.kind() != Symbol.SymbolKind.METHOD) continue;
+                int distance = Math.abs(s.startLine() - binding.startLine());
+                if (distance < bestDistance) {
+                    bestDistance = distance;
+                    best = s;
+                }
+            }
+            if (best != null) return best.id();
+        }
+        Symbol best = null;
+        int bestSpan = Integer.MAX_VALUE;
+        for (Symbol s : fileSymbols) {
+            if (s.kind() != Symbol.SymbolKind.METHOD) continue;
+            if (binding.startLine() < s.startLine() || binding.startLine() > s.endLine()) continue;
+            int span = s.endLine() - s.startLine();
+            if (span < bestSpan) {
+                bestSpan = span;
+                best = s;
+            }
+        }
+        return best != null ? best.id() : 0;
     }
 
     /**
@@ -701,6 +845,7 @@ public class Indexer {
      * 扫描项目目录，按文件类型分类
      */
     private void scanFiles(Path root,
+                           ProjectScope scope,
                            List<Path> javaFiles,
                            List<Path> kotlinFiles,
                            List<Path> scalaFiles,
@@ -711,19 +856,28 @@ public class Indexer {
         Files.walkFileTree(root, new SimpleFileVisitor<>() {
             @Override
             public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
-                String dirName = dir.getFileName().toString();
-                for (String pattern : config.getExcludePatterns()) {
-                    String excludeDir = pattern.replace("**/", "").replace("/**", "");
-                    if (dirName.equals(excludeDir)) {
-                        return FileVisitResult.SKIP_SUBTREE;
-                    }
+                if (dir.equals(root)) {
+                    return FileVisitResult.CONTINUE;
+                }
+                String relativeDir = root.relativize(dir).toString().replace("\\", "/");
+                if (scope.isExcludedDirectory(relativeDir)) {
+                    return FileVisitResult.SKIP_SUBTREE;
                 }
                 return FileVisitResult.CONTINUE;
             }
 
             @Override
             public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
+                if (!attrs.isRegularFile()) {
+                    return FileVisitResult.CONTINUE;
+                }
                 if (attrs.size() > config.getMaxFileSizeKB() * 1024L) {
+                    return FileVisitResult.CONTINUE;
+                }
+
+                String relativePath = root.relativize(file).toString().replace("\\", "/");
+                // 统一范围：exclude_patterns / .gitignore 排除，include_patterns 白名单（默认覆盖全部已支持语言）
+                if (!scope.isIndexable(relativePath)) {
                     return FileVisitResult.CONTINUE;
                 }
 
@@ -754,6 +908,18 @@ public class Indexer {
         return indexing;
     }
 
+    /** 维护状态与最近一次回执快照：{state: idle|checkpointing, last: 回执或 null}。 */
+    public Map<String, Object> maintenanceSnapshot() {
+        return maintenanceCoordinator.snapshot();
+    }
+
+    /**
+     * 执行显式维护动作（与索引共享项目维护锁）。并发索引/维护进行中时抛出 {@link ProjectBusyException}。
+     */
+    public Map<String, Object> runMaintenance(String action) {
+        return maintenanceCoordinator.run(action, maintenanceLock, "manual");
+    }
+
     /**
      * 从引用上下文中提取被引用的类型/类名
      */
@@ -776,21 +942,35 @@ public class Indexer {
     public void incrementalReindex(List<Path> files) {
         if (files.isEmpty()) return;
 
-        synchronized (lock) {
-            if (indexing) {
-                log.warn("索引正在进行中，跳过增量更新");
-                return;
-            }
-            indexing = true;
+        // 索引或显式维护（如 WAL checkpoint）进行中时跳过本次增量更新，下一次事件会重试
+        if (!maintenanceLock.tryLock()) {
+            log.warn("索引或维护正在进行中，跳过增量更新");
+            return;
         }
-
+        indexing = true;
         try {
             Path projectRoot = config.getProjectRoot();
+            try {
+                // 增量更新前尽量读取最新扫描范围；非法配置沿用上一次有效值，不阻塞文件监听
+                ConfigLoader.reloadScope(config);
+            } catch (Exception e) {
+                log.warn("重新加载扫描范围配置失败，沿用上一次有效范围: {}", e.getMessage());
+            }
+            ProjectScope scope = ProjectScope.forIndex(projectRoot, config);
             Map<String, String> sha1Cache = new HashMap<>();
 
+            List<Path> scopedFiles = new ArrayList<>();
             for (Path file : files) {
                 try {
+                    if (!file.toAbsolutePath().normalize().startsWith(projectRoot.toAbsolutePath().normalize())) {
+                        continue;
+                    }
                     String relativePath = projectRoot.relativize(file).toString().replace("\\", "/");
+                    if (!scope.isIndexable(relativePath)) {
+                        log.debug("跳过范围之外的增量文件: {}", relativePath);
+                        continue;
+                    }
+                    scopedFiles.add(file);
                     sha1Cache.put(relativePath, Sha1Util.compute(file));
                 } catch (Exception e) {
                     log.warn("计算 SHA-1 失败: {}", file, e);
@@ -799,7 +979,7 @@ public class Indexer {
 
             // Phase A: 并行解析
             List<FileParseResult> parseResults = new ArrayList<>();
-            for (Path file : files) {
+            for (Path file : scopedFiles) {
                 try {
                     String relPath = projectRoot.relativize(file).toString().replace("\\", "/");
                     FileParseResult result = parseFile(projectRoot, file, sha1Cache.get(relPath));
@@ -832,31 +1012,37 @@ public class Indexer {
             }
 
             // 清理已删除的文件
-            cleanupDeletedFiles(projectRoot);
+            cleanupDeletedFiles(projectRoot, scope);
 
             // 更新索引时间戳
             try {
                 storage.upsertIndexMetadata("last_indexed_at", String.valueOf(System.currentTimeMillis()));
+                // 局部增量后无法保证索引与 HEAD 一致，清空提交记录让新鲜度检查退回 mtime 判定
+                storage.upsertIndexMetadata("last_indexed_commit", "");
             } catch (Exception e) {
                 log.warn("更新索引时间戳失败", e);
             }
+            // 注意：增量更新不执行 TRUNCATE checkpoint（文件监听/IDE 常驻连接下会频繁 busy），
+            // WAL 增长由 PRAGMA wal_autocheckpoint=1000 控制；彻底收缩由显式维护 action=checkpoint_truncate 完成。
 
-            log.info("增量索引完成: {} 个文件", files.size());
+            log.info("增量索引完成: {} 个文件（提交 {}，范围外跳过 {}）", scopedFiles.size(), files.size(), files.size() - scopedFiles.size());
         } finally {
             indexing = false;
+            maintenanceLock.unlock();
         }
     }
 
     /**
      * 清理已删除的文件：检查 file_meta 中存在但磁盘上不存在的文件
      */
-    private void cleanupDeletedFiles(Path projectRoot) {
+    private void cleanupDeletedFiles(Path projectRoot, ProjectScope scope) {
         try {
             var allFileMeta = storage.findAllFileMeta();
             int deleted = 0;
             for (var meta : allFileMeta.values()) {
                 Path filePath = projectRoot.resolve(meta.filePath());
-                if (!java.nio.file.Files.exists(filePath)) {
+                boolean outOfScope = scope != null && !scope.isIndexable(meta.filePath());
+                if (!java.nio.file.Files.exists(filePath) || outOfScope) {
                     storage.deleteAllByFile(meta.filePath());
                     deleted++;
                 }
@@ -868,4 +1054,5 @@ public class Indexer {
             log.warn("清理删除文件失败", e);
         }
     }
+
 }

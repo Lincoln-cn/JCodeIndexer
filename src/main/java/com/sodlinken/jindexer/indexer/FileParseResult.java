@@ -22,6 +22,8 @@ record FileParseResult(
     List<BeanDependency> beanDependencies,
     List<TestMapping> testMappings,
     List<AnnotationRef> annotationRefs,
-    List<BeanSource> beanSources
+    List<BeanSource> beanSources,
+    List<ConfigBinding> configBindings,
+    List<SymbolUsage> symbolUsages
 ) {
 }

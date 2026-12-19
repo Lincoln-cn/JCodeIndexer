@@ -272,7 +272,11 @@ public final class Schema {
             CREATE_INDEX_METADATA,
             CREATE_CODE_METRICS,
             CREATE_INDEX_CODE_METRICS_SYMBOL,
-            CREATE_INDEX_CODE_METRICS_FILE
+            CREATE_INDEX_CODE_METRICS_FILE,
+            // 索引格式 4（symbol_usages）
+            CREATE_SYMBOL_USAGES,
+            CREATE_INDEX_SYMBOL_USAGES_NAME,
+            CREATE_INDEX_SYMBOL_USAGES_FILE
         };
     }
 
@@ -479,6 +483,44 @@ public final class Schema {
             "CREATE INDEX IF NOT EXISTS idx_config_bindings_key ON config_bindings(config_key)",
             "ALTER TABLE code_metrics ADD COLUMN cyclomatic_complexity INTEGER DEFAULT 0",
             "ALTER TABLE code_metrics ADD COLUMN cognitive_complexity INTEGER DEFAULT 0"
+        };
+    }
+
+    // ==================== 索引格式 4（v1.9.0）: 语法层用法 ====================
+
+    /**
+     * symbol_usages：AST 级用法记录。只存“源码里出现的用法形态”，解析目标在查询时重算，
+     * 因此不会因跨文件类型变化而失效。
+     */
+    public static final String CREATE_SYMBOL_USAGES = """
+        CREATE TABLE IF NOT EXISTS symbol_usages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ref_kind TEXT NOT NULL,
+            ref_name TEXT NOT NULL,
+            qualifier TEXT,
+            receiver_type TEXT,
+            arg_count INTEGER,
+            from_file TEXT NOT NULL,
+            from_line INTEGER NOT NULL,
+            caller_symbol TEXT,
+            context TEXT
+        )
+        """;
+
+    public static final String CREATE_INDEX_SYMBOL_USAGES_NAME =
+        "CREATE INDEX IF NOT EXISTS idx_symbol_usages_name ON symbol_usages(ref_name)";
+    public static final String CREATE_INDEX_SYMBOL_USAGES_FILE =
+        "CREATE INDEX IF NOT EXISTS idx_symbol_usages_file ON symbol_usages(from_file)";
+
+    /**
+     * 获取迁移语句（v1.9.0 / 索引格式 4：添加 symbol_usages 表）。
+     * 旧索引的表结构会被补齐，但内容为空；由 legacy 机制提示完整重建一次。
+     */
+    public static String[] migrationV1_9_0() {
+        return new String[] {
+            "CREATE TABLE IF NOT EXISTS symbol_usages (id INTEGER PRIMARY KEY AUTOINCREMENT, ref_kind TEXT NOT NULL, ref_name TEXT NOT NULL, qualifier TEXT, receiver_type TEXT, arg_count INTEGER, from_file TEXT NOT NULL, from_line INTEGER NOT NULL, caller_symbol TEXT, context TEXT)",
+            "CREATE INDEX IF NOT EXISTS idx_symbol_usages_name ON symbol_usages(ref_name)",
+            "CREATE INDEX IF NOT EXISTS idx_symbol_usages_file ON symbol_usages(from_file)"
         };
     }
 }

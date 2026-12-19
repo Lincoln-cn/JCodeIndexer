@@ -1,9 +1,11 @@
 package com.sodlinken.jindexer.model;
 
 import java.util.List;
+import java.util.Map;
 
 /**
- * 索引结果
+ * 索引结果。{@code maintenance} 为索引结束时 WAL TRUNCATE checkpoint 的回执（见 MaintenanceCoordinator），
+ * 旧调用方可用 11 个参数的构造器（maintenance 默认为空 Map）。
  */
 public record IndexResult(
     int totalFiles,         // 扫描文件总数
@@ -16,5 +18,13 @@ public record IndexResult(
     int configCount,        // 提取的配置项总数
     int dependencyCount,    // 提取的依赖总数
     long durationMs,        // 耗时
-    List<String> errors     // 解析失败的文件列表
-) {}
+    List<String> errors,    // 解析失败的文件列表
+    Map<String, Object> maintenance // WAL checkpoint 回执（可能为 null / 空）
+) {
+    public IndexResult(int totalFiles, int updatedFiles, int deletedFiles, int symbolCount,
+                       int referenceCount, int callCount, int chunkCount, int configCount,
+                       int dependencyCount, long durationMs, List<String> errors) {
+        this(totalFiles, updatedFiles, deletedFiles, symbolCount, referenceCount, callCount,
+            chunkCount, configCount, dependencyCount, durationMs, errors, Map.of());
+    }
+}

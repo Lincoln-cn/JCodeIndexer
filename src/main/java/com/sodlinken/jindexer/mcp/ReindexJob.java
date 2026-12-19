@@ -1,0 +1,103 @@
+package com.sodlinken.jindexer.mcp;
+
+import com.sodlinken.jindexer.model.IndexResult;
+
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+/**
+ * 一次后台索引任务的运行状态。reindex 工具异步提交后立即返回 job_id，
+ * 调用方通过 index_status 轮询该任务的进度与终态。
+ */
+public class ReindexJob {
+
+    private final String jobId;
+    private final String project;
+    private final String trigger;
+    private final long startedAt;
+
+    private volatile String status = "queued"; // queued | running | succeeded | failed
+    private volatile String phase = "queued";
+    private volatile int current;
+    private volatile int total;
+    private volatile long finishedAt;
+    private volatile String error;
+    private volatile Integer filesProcessed;
+    private volatile Integer filesUpdated;
+    private volatile Integer symbolsCount;
+    private volatile Long durationMs;
+    private volatile Map<String, Object> maintenance;
+
+    ReindexJob(String jobId, String project, String trigger) {
+        this.jobId = jobId;
+        this.project = project;
+        this.trigger = trigger;
+        this.startedAt = System.currentTimeMillis();
+    }
+
+    public String jobId() { return jobId; }
+    public String project() { return project; }
+    public String trigger() { return trigger; }
+    public String status() { return status; }
+    public long startedAt() { return startedAt; }
+    public String error() { return error; }
+
+    /** queued 或 running 视为进行中 */
+    public boolean isActive() {
+        String s = status;
+        return "queued".equals(s) || "running".equals(s);
+    }
+
+    void markRunning(String phase) {
+        this.status = "running";
+        this.phase = phase;
+        this.current = 0;
+        this.total = 0;
+    }
+
+    void update(String phase, int current, int total) {
+        this.phase = phase;
+        this.current = current;
+        this.total = total;
+    }
+
+    void succeed(IndexResult result) {
+        this.filesProcessed = result.totalFiles();
+        this.filesUpdated = result.updatedFiles();
+        this.symbolsCount = result.symbolCount();
+        this.maintenance = result.maintenance();
+        this.durationMs = System.currentTimeMillis() - startedAt;
+        this.phase = "done";
+        this.finishedAt = System.currentTimeMillis();
+        this.status = "succeeded";
+    }
+
+    void markFailed(String message) {
+        this.error = message;
+        this.durationMs = System.currentTimeMillis() - startedAt;
+        this.phase = "failed";
+        this.finishedAt = System.currentTimeMillis();
+        this.status = "failed";
+    }
+
+    /** 可序列化为 JSON 的快照 */
+    public Map<String, Object> toMap() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("job_id", jobId);
+        out.put("project", project);
+        out.put("trigger", trigger);
+        out.put("status", status);
+        out.put("phase", phase);
+        out.put("current", current);
+        out.put("total", total);
+        out.put("started_at", startedAt);
+        out.put("finished_at", finishedAt > 0 ? finishedAt : null);
+        out.put("duration_ms", durationMs);
+        out.put("files_processed", filesProcessed);
+        out.put("files_updated", filesUpdated);
+        out.put("symbols_count", symbolsCount);
+        out.put("maintenance", maintenance);
+        out.put("error", error);
+        return out;
+    }
+}

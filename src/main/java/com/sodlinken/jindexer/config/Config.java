@@ -28,13 +28,25 @@ public class Config {
     private boolean extractJavadoc = false;
     private boolean followSymlinks = false;
     private int maxFileSizeKB = 512;
-    private String[] includePatterns = new String[]{
-        "**/*.java", "**/*.yml", "**/*.yaml", "**/*.properties", "**/*.env",
+    private volatile String[] includePatterns = new String[]{
+        "**/*.java", "**/*.kt", "**/*.kts", "**/*.scala", "**/*.sc",
+        "**/*.sh", "**/*.bash", "**/*.zsh", "**/*.ksh", "**/*.fish",
+        "**/*.yml", "**/*.yaml", "**/*.properties", "**/*.env",
         "**/pom.xml", "**/build.gradle", "**/build.gradle.kts"
     };
-    private String[] excludePatterns = new String[]{
-        "**/target/**", "**/build/**", "**/.git/**", "**/node_modules/**"
+    private volatile String[] excludePatterns = new String[]{
+        "**/target/**", "**/build/**", "**/.git/**", "**/node_modules/**", "**/.jindexer/**"
     };
+
+    // === 扫描范围 ===
+    // 索引与工作区文本检索是否服从项目内的 .gitignore（含嵌套 .gitignore 与 .git/info/exclude）
+    private volatile boolean respectGitignore = true;
+
+    /**
+     * 当前配置对象的扫描范围来源文件（由 ConfigLoader 记录）。
+     * 为 null 表示配置从未从文件加载（例如测试里编程构造的 Config），热加载时不会覆盖其范围。
+     */
+    private volatile String configSourcePath;
 
     // === 存储 ===
     private String dbName = "index.db";
@@ -49,8 +61,14 @@ public class Config {
     private int watchIntervalSeconds = 5;
     private int watchDebounceMs = 500;
     private String[] watchExclude = new String[]{
-        "**/target/**", "**/build/**", "**/.git/**", "**/node_modules/**"
+        "**/target/**", "**/build/**", "**/.git/**", "**/node_modules/**", "**/.jindexer/**"
     };
+
+    // === MCP 服务 ===
+    // 启动 MCP 服务时，若某项目索引为空则在后台自动触发一次全量索引（不阻塞请求）
+    private boolean autoIndexOnStart = true;
+    // 单次列表型工具响应的默认字节预算（可用调用参数 max_result_bytes 覆盖；范围 1024..524288）
+    private int maxResultBytes = 32768;
 
     // === Getters / Setters ===
 
@@ -100,6 +118,22 @@ public class Config {
     public String[] getExcludePatterns() { return excludePatterns; }
     public void setExcludePatterns(String[] excludePatterns) { this.excludePatterns = excludePatterns; }
 
+    public boolean isRespectGitignore() { return respectGitignore; }
+    public void setRespectGitignore(boolean respectGitignore) { this.respectGitignore = respectGitignore; }
+
+    /**
+     * 原子替换扫描范围（长驻 MCP 进程在重建前/健康度评估时热加载配置使用）。
+     */
+    public synchronized void replaceScope(String[] includePatterns, String[] excludePatterns, boolean respectGitignore) {
+        this.includePatterns = includePatterns;
+        this.excludePatterns = excludePatterns;
+        this.respectGitignore = respectGitignore;
+    }
+
+    /** 扫描范围来源配置文件路径；null 表示编程构造或尚未从文件加载。 */
+    public String getConfigSourcePath() { return configSourcePath; }
+    public void setConfigSourcePath(String configSourcePath) { this.configSourcePath = configSourcePath; }
+
     public String getDbName() { return dbName; }
     public void setDbName(String dbName) { this.dbName = dbName; }
 
@@ -123,6 +157,12 @@ public class Config {
 
     public String[] getWatchExclude() { return watchExclude; }
     public void setWatchExclude(String[] watchExclude) { this.watchExclude = watchExclude; }
+
+    public boolean isAutoIndexOnStart() { return autoIndexOnStart; }
+    public void setAutoIndexOnStart(boolean autoIndexOnStart) { this.autoIndexOnStart = autoIndexOnStart; }
+
+    public int getMaxResultBytes() { return maxResultBytes; }
+    public void setMaxResultBytes(int maxResultBytes) { this.maxResultBytes = maxResultBytes; }
 
     /**
      * 获取数据库文件的完整路径

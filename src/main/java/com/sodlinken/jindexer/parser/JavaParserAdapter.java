@@ -25,6 +25,7 @@ import com.sodlinken.jindexer.model.BeanSource;
 import com.sodlinken.jindexer.model.Call;
 import com.sodlinken.jindexer.model.Reference;
 import com.sodlinken.jindexer.model.Symbol;
+import com.sodlinken.jindexer.model.SymbolUsage;
 import com.sodlinken.jindexer.model.TestMapping;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -181,6 +182,8 @@ public class JavaParserAdapter {
                             ));
                         }
                     });
+                    // 提取方法引用（Scope::method），作为名称级调用边记录
+                    extractMethodReferences(method, methodQualified, relativePath, calls);
                 });
 
                 // 字段符号
@@ -201,6 +204,8 @@ public class JavaParserAdapter {
                             extractModifiers(field.getModifiers()),
                             null
                         ));
+                        // 提取字段注解（@Value、@Autowired、@ConfigurationProperties 字段绑定等的注解索引）
+                        extractAnnotations(field.getAnnotations(), fieldQualified, Symbol.SymbolKind.FIELD, annotations, annotationRefs);
                     });
                 });
             });
@@ -230,6 +235,9 @@ public class JavaParserAdapter {
                     recordInterfaces.isEmpty() ? null : recordInterfaces
                 ));
 
+                // 提取 record 类注解（如 @ConfigurationProperties、条件注解）
+                extractAnnotations(record.getAnnotations(), qualifiedName, Symbol.SymbolKind.CLASS, annotations, annotationRefs);
+
                 // record 组件作为 FIELD 符号
                 record.getParameters().forEach(param -> {
                     String paramName = param.getNameAsString();
@@ -247,6 +255,8 @@ public class JavaParserAdapter {
                         0x0001 | 0x0010, // public final
                         null
                     ));
+                    // record 组件上的注解（如 @Value、@JsonProperty）归到对应的 FIELD 符号
+                    extractAnnotations(param.getAnnotations(), paramQualified, Symbol.SymbolKind.FIELD, annotations, annotationRefs);
                 });
 
                 // record 内部的方法
@@ -277,6 +287,7 @@ public class JavaParserAdapter {
                             ));
                         }
                     });
+                    extractMethodReferences(method, methodQualified, relativePath, calls);
                 });
 
                 // record 内部的字段
@@ -297,6 +308,7 @@ public class JavaParserAdapter {
                             extractModifiers(field.getModifiers()),
                             null
                         ));
+                        extractAnnotations(field.getAnnotations(), fieldQualified, Symbol.SymbolKind.FIELD, annotations, annotationRefs);
                     });
                 });
 
@@ -312,6 +324,7 @@ public class JavaParserAdapter {
                             ));
                         }
                     });
+                    extractMethodReferences(ctor, qualifiedName + "." + recordName, relativePath, calls);
                 });
             });
 
@@ -354,8 +367,13 @@ public class JavaParserAdapter {
         // 提取测试映射
         List<TestMapping> testMappings = extractTestMappings(relativePath, symbols);
 
+        // 索引格式 4：AST 级用法（CALL/METHOD_REF/FIELD_ACCESS/NAME_USE/TYPE_USE/ANNOTATION/CTOR）
+        List<SymbolUsage> symbolUsages = cu != null
+            ? SymbolUsageExtractor.extract(cu, relativePath, lines)
+            : List.of();
+
         return new ParseResult(symbols, references, calls, annotations, errors,
-            apiRoutes, beanDependencies, testMappings, annotationRefs, beanSources, cu, lines);
+            apiRoutes, beanDependencies, testMappings, annotationRefs, beanSources, cu, lines, symbolUsages);
     }
 
     private String buildClassSignature(ClassOrInterfaceDeclaration clazz) {
@@ -534,6 +552,24 @@ public class JavaParserAdapter {
         }
 
         return methodName;
+    }
+
+    /**
+     * 提取方法引用（{@code Scope::method}），作为名称级调用边记录（callee 形如 {@code Scope::method}）。
+     * 构造器引用（{@code Foo::new}）及过长/含字符串或 lambda 的 scope 跳过；
+     * lambda 体内的方法调用本身由 {@code method.findAll(MethodCallExpr.class)} 覆盖，归属于定义 lambda 的外层方法。
+     */
+    private void extractMethodReferences(com.github.javaparser.ast.Node node, String callerQualified,
+                                         String relativePath, List<Call> calls) {
+        node.findAll(MethodReferenceExpr.class).forEach(ref -> {
+            String identifier = ref.getIdentifier();
+            if (identifier == null || identifier.isEmpty() || "new".equals(identifier)) return;
+            String scope = ref.getScope() != null ? ref.getScope().toString().trim() : "";
+            if (scope.isEmpty() || scope.length() > 120) return;
+            if (scope.contains("\"") || scope.contains("->")) return;
+            calls.add(new Call(0, callerQualified, relativePath,
+                ref.getBegin().map(p -> p.line).orElse(0), scope + "::" + identifier, null));
+        });
     }
 
     /**

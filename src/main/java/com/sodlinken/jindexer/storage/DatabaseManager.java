@@ -18,15 +18,23 @@ public class DatabaseManager implements AutoCloseable {
     private static final Logger log = LoggerFactory.getLogger(DatabaseManager.class);
 
     private final String dbUrl;
+    private final Path dbPath;
     private volatile Connection connection;
 
     public DatabaseManager(Path dbPath) {
-        this.dbUrl = "jdbc:sqlite:" + dbPath.toAbsolutePath();
+        Path absolute = dbPath.toAbsolutePath();
+        this.dbPath = absolute;
+        this.dbUrl = "jdbc:sqlite:" + absolute;
         try {
-            Files.createDirectories(dbPath.getParent());
+            Files.createDirectories(absolute.getParent());
         } catch (Exception e) {
-            throw new RuntimeException("无法创建数据目录: " + dbPath.getParent(), e);
+            throw new RuntimeException("无法创建数据目录: " + absolute.getParent(), e);
         }
+    }
+
+    /** 主数据库文件的绝对路径。 */
+    public Path getDbPath() {
+        return dbPath;
     }
 
     /**
@@ -73,6 +81,8 @@ public class DatabaseManager implements AutoCloseable {
             stmt.execute("PRAGMA synchronous=NORMAL");
             stmt.execute("PRAGMA cache_size=-64000");
             stmt.execute("PRAGMA mmap_size=268435456");
+            // 增量写入（文件监听/增量索引）期间按页数自动 checkpoint，避免 WAL 无限增长
+            stmt.execute("PRAGMA wal_autocheckpoint=1000");
         }
 
         // 完整性检查
@@ -202,6 +212,18 @@ public class DatabaseManager implements AutoCloseable {
                     }
                 }
             }
+            // v1.9.0（索引格式 4）: 添加 symbol_usages 表
+            for (String sql : Schema.migrationV1_9_0()) {
+                try {
+                    stmt.execute(sql);
+                    log.debug("迁移执行成功: {}", sql);
+                } catch (SQLException e) {
+                    // 表/索引已存在，忽略
+                    if (!isTableOrIndexAlreadyExists(e)) {
+                        log.warn("迁移执行失败: {}", sql, e);
+                    }
+                }
+            }
         } catch (SQLException e) {
             log.warn("迁移过程出错", e);
         }
@@ -286,6 +308,62 @@ public class DatabaseManager implements AutoCloseable {
     @FunctionalInterface
     public interface TransactionAction<T> {
         T execute(Connection conn) throws Exception;
+    }
+
+    /** PRAGMA wal_checkpoint(TRUNCATE) 的结果行：busy=1 表示有其他连接占用，未能完全截断。 */
+    public record WalCheckpointResult(boolean busy, int logFrames, int checkpointedFrames) {}
+
+    /**
+     * 尝试把 WAL 合并回主库并截断 -wal 文件。SQLite 在存在其他连接时不会抛错而是返回 busy=1，
+     * 由调用方决定是否记录日志；本方法本身不修改事务状态。
+     */
+    public synchronized WalCheckpointResult checkpointWalTruncate() throws SQLException {
+        Connection conn = getConnection();
+        try (Statement stmt = conn.createStatement();
+             java.sql.ResultSet rs = stmt.executeQuery("PRAGMA wal_checkpoint(TRUNCATE)")) {
+            if (rs.next()) {
+                return new WalCheckpointResult(rs.getInt(1) != 0, rs.getInt(2), rs.getInt(3));
+            }
+        }
+        return new WalCheckpointResult(false, 0, 0);
+    }
+
+    /**
+     * 观测当前存储占用：db/wal/shm 文件字节数 + 页大小、页数、freelist 页数。
+     * 文件不存在时对应字节计为 0；PRAGMA 失败时页信息保守返回 0（不影响字节数）。
+     */
+    public synchronized StorageMetrics storageMetrics() {
+        long dbBytes = fileSize(dbPath);
+        long walBytes = fileSize(Path.of(dbPath + "-wal"));
+        long shmBytes = fileSize(Path.of(dbPath + "-shm"));
+        int pageSize = 0;
+        int pageCount = 0;
+        int freelistPages = 0;
+        try {
+            Connection conn = getConnection();
+            try (Statement stmt = conn.createStatement()) {
+                try (java.sql.ResultSet rs = stmt.executeQuery("PRAGMA page_size")) {
+                    if (rs.next()) pageSize = rs.getInt(1);
+                }
+                try (java.sql.ResultSet rs = stmt.executeQuery("PRAGMA page_count")) {
+                    if (rs.next()) pageCount = rs.getInt(1);
+                }
+                try (java.sql.ResultSet rs = stmt.executeQuery("PRAGMA freelist_count")) {
+                    if (rs.next()) freelistPages = rs.getInt(1);
+                }
+            }
+        } catch (Exception e) {
+            log.debug("读取 SQLite 存储指标失败（仅返回文件体积）: {}", e.getMessage());
+        }
+        return new StorageMetrics(dbBytes, walBytes, shmBytes, pageSize, pageCount, freelistPages);
+    }
+
+    private static long fileSize(Path path) {
+        try {
+            return Files.isRegularFile(path) ? Files.size(path) : 0L;
+        } catch (Exception e) {
+            return 0L;
+        }
     }
 
     @Override

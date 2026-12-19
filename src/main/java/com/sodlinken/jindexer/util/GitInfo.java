@@ -1,0 +1,147 @@
+package com.sodlinken.jindexer.util;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * 轻量级 Git 信息读取工具。
+ *
+ * <p>读取 HEAD 提交哈希不依赖 git 可执行文件（直接解析 .git/HEAD 与 ref 文件），
+ * 计算两次提交之间的变更文件需要调用 git 命令，失败时返回 null 由调用方决定降级策略。</p>
+ */
+public final class GitInfo {
+
+    private GitInfo() {
+    }
+
+    /**
+     * 读取工作区 HEAD 提交哈希。非 git 仓库或读取失败返回 empty。
+     */
+    public static Optional<String> headCommit(Path projectRoot) {
+        try {
+            if (projectRoot == null) return Optional.empty();
+            Path gitDir = resolveGitDir(projectRoot);
+            if (gitDir == null) return Optional.empty();
+            Path commonDir = gitDir;
+            Path commondirFile = gitDir.resolve("commondir");
+            if (Files.isRegularFile(commondirFile)) {
+                String rel = Files.readString(commondirFile, StandardCharsets.UTF_8).trim();
+                if (!rel.isEmpty()) commonDir = gitDir.resolve(rel).normalize();
+            }
+            Path headFile = gitDir.resolve("HEAD");
+            if (!Files.isRegularFile(headFile)) return Optional.empty();
+            String head = Files.readString(headFile, StandardCharsets.UTF_8).trim();
+            if (!head.startsWith("ref:")) {
+                return isSha(head) ? Optional.of(head) : Optional.empty();
+            }
+            String ref = head.substring(4).trim();
+            for (Path dir : List.of(gitDir, commonDir)) {
+                Path refFile = dir.resolve(ref);
+                if (Files.isRegularFile(refFile)) {
+                    String sha = Files.readString(refFile, StandardCharsets.UTF_8).trim();
+                    if (isSha(sha)) return Optional.of(sha);
+                }
+            }
+            Path packed = commonDir.resolve("packed-refs");
+            if (Files.isRegularFile(packed)) {
+                for (String line : Files.readAllLines(packed, StandardCharsets.UTF_8)) {
+                    if (line.isBlank() || line.startsWith("#") || line.startsWith("^")) continue;
+                    int sp = line.indexOf(' ');
+                    if (sp > 0 && line.substring(sp + 1).trim().equals(ref)) {
+                        String sha = line.substring(0, sp).trim();
+                        if (isSha(sha)) return Optional.of(sha);
+                    }
+                }
+            }
+            return Optional.empty();
+        } catch (Exception e) {
+            return Optional.empty();
+        }
+    }
+
+    private static Path resolveGitDir(Path projectRoot) throws Exception {
+        Path dotGit = projectRoot.resolve(".git");
+        if (Files.isDirectory(dotGit)) return dotGit;
+        if (Files.isRegularFile(dotGit)) {
+            String content = Files.readString(dotGit, StandardCharsets.UTF_8).trim();
+            if (content.startsWith("gitdir:")) {
+                Path p = projectRoot.resolve(content.substring(7).trim()).normalize();
+                if (Files.isDirectory(p)) return p;
+            }
+        }
+        return null;
+    }
+
+    private static boolean isSha(String s) {
+        if (s == null || (s.length() != 40 && s.length() != 64)) return false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return false;
+        }
+        return true;
+    }
+
+    /**
+     * 列出 fromCommit 到 toCommit 之间（不含工作区）发生变更的文件路径，相对 projectRoot、以 / 分隔。
+     * git 不可用、失败或参数为空时返回 null。
+     */
+    public static List<String> changedPathsBetween(Path projectRoot, String fromCommit, String toCommit) {
+        if (fromCommit == null || fromCommit.isBlank() || toCommit == null || toCommit.isBlank()) return null;
+        String out = runGit(projectRoot, 5, "diff", "--name-only", "--no-renames", "--relative",
+            fromCommit + ".." + toCommit);
+        if (out == null) return null;
+        List<String> paths = new ArrayList<>();
+        for (String line : out.split("\\R")) {
+            String trimmed = line.trim();
+            if (!trimmed.isEmpty()) paths.add(trimmed.replace('\\', '/'));
+        }
+        return paths;
+    }
+
+    /**
+     * 执行 git 命令并返回 stdout；超时、非零退出或不可用返回 null。
+     */
+    private static String runGit(Path projectRoot, int timeoutSeconds, String... args) {
+        Process process = null;
+        try {
+            List<String> cmd = new ArrayList<>();
+            cmd.add("git");
+            cmd.add("-C");
+            cmd.add(projectRoot.toString());
+            cmd.addAll(Arrays.asList(args));
+            ProcessBuilder pb = new ProcessBuilder(cmd);
+            pb.redirectError(ProcessBuilder.Redirect.DISCARD);
+            process = pb.start();
+            process.getOutputStream().close();
+            final Process p = process;
+            final AtomicReference<byte[]> bytesRef = new AtomicReference<>();
+            Thread reader = new Thread(() -> {
+                try (var in = p.getInputStream()) {
+                    bytesRef.set(in.readAllBytes());
+                } catch (Exception ignored) {
+                }
+            }, "git-info-reader");
+            reader.setDaemon(true);
+            reader.start();
+            boolean done = process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
+            if (!done) {
+                process.destroyForcibly();
+                return null;
+            }
+            reader.join(2000);
+            if (process.exitValue() != 0) return null;
+            byte[] bytes = bytesRef.get();
+            return bytes == null ? "" : new String(bytes, StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            if (process != null) process.destroyForcibly();
+            return null;
+        }
+    }
+}

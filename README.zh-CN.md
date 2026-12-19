@@ -130,22 +130,24 @@ Options:
 
 ---
 
-## MCP 工具（26 个工具）
+## MCP 工具（33 个工具）
+
+> 本中文表格为概览；最新、完整的契约与参数语义以英文 [README.md](README.md) 为准（`search_code` 的 `source`/`matches`/`workspace_scan`、索引就绪度字段、本地控制面 HTTP 等）。单项目模式注册 31 个工具（`list_projects` / `search_all_projects` 仅多项目模式）。
 
 以 MCP 服务模式运行时，Java Code Indexer 提供以下工具：
 
 | 工具 | 说明 |
 |------|------|
 | `find_symbol` | 按名称查找符号（类/方法/字段），支持 `*` 通配符 |
-| `find_references` | 查找符号的所有引用位置 |
+| `find_references` | 查找符号引用并给证据：索引格式 4 由 `symbol_usages` AST 用法在查询时解析，每条引用带 `ref_kind`、`receiver_type`、`arg_count`、`caller_symbol`、`resolution`（`exact`/`ambiguous`）、`basis` 与 `scope`（`production`/`test`）；重载按 receiver 类型与参数个数收窄。旧索引回退到名称级 `code_references`（`evidence_mode: "code_references"` + `notice`） |
 | `get_call_graph` | 方法调用图 — 调用者、被调用者、或双向。支持 `filter`（all/project/jdk）和 `limit` 参数 |
-| `search_code` | 搜索符号名和代码内容（FTS5 全文搜索） |
+| `search_code` | 搜索已索引符号/代码块 **与工作区文本文件**（默认 `source:"all"`，索引为空也能搜）：子串/通配/正则、`include`/`exclude`、`offset`/`limit` 分页、`file:line` + `column`、`scope`、`by_scope`、`sources`、`workspace_scan` 扫描统计 |
 | `get_file_info` | 文件详情：符号（含 qualified_name）、代码块、调用关系 |
 | `search_config` | 搜索配置文件（YAML / Properties / .env） |
 | `find_dependencies` | 搜索项目依赖（Maven / Gradle） |
-| `health` | 服务器健康检查，返回状态和统计信息 |
-| `list_projects` | 列出已索引项目（仅多项目模式） |
-| `search_all_projects` | 跨所有项目搜索（多项目模式） |
+| `health` | 服务器健康检查，返回状态、统计信息与每个项目的索引就绪度（`state`、`indexing`、`notice`、`index_notice`），顶层含 `ready_projects` / `empty_projects` / `stale_projects` / `indexing_projects` |
+| `list_projects` | 列出项目及其就绪度字段，顶层含 `ready` / `not_ready`（仅多项目模式） |
+| `search_all_projects` | 与 `search_code` 同引擎、同结果结构的跨项目检索（多项目模式）；未就绪项目在自己条目上带 `index_notice`，单项目失败进入 `errors` |
 | `find_implementations` | 查找接口的所有实现类 |
 | `find_overrides` | 查找方法的所有重写 |
 | `find_usages` | 查找字段的所有使用位置 |
@@ -157,16 +159,55 @@ Options:
 | `get_bean_dependencies` | 查找 Bean 的依赖（它依赖哪些 Bean） |
 | `get_bean_dependents` | 查找依赖该 Bean 的其他 Bean |
 | `find_related_tests` | 查找与源代码相关的测试类 |
-| `reindex` | 触发项目重新索引 |
-| `index_status` | 获取当前索引状态和统计信息 |
+| `reindex` | 在后台触发完整重建索引，立即返回 `status=accepted` 与 `job_id`（不会因全量索引耗时触发 MCP 超时） |
+| `index_status` | 获取当前索引状态与统计信息；支持 `job_id`，返回新鲜度（`last_indexed_commit` / `head_commit` / `changed_files` / `state`）与后台任务进度 |
 | `search_symbols` | 高级符号搜索，支持类型/注解过滤 |
 | `get_code_metrics` | 获取类的代码度量（代码行数、方法/字段数量） |
 | `list_modules` | 列出自动发现的所有子模块（auto_discover 模式） |
 | `find_bean_sources` | 查找 Bean 的定义位置（@Bean 方法） |
-| `find_config_bindings` | 查找配置项绑定的类（@ConfigurationProperties） |
+| `find_config_bindings` | 按前缀查找配置绑定：`@ConfigurationProperties` 字段、`@Value` 与 `Environment` 读取点 |
+| `find_conditional_beans` | 列出带条件注解的 Bean 候选，按 `config_overrides` 静态评估 `@ConditionalOnProperty` → `present` / `absent` / `unknown`；默认把 `unknown` 折叠为计数，传 `include_unknown: true` 展开明细 |
+| `trace_config_key` | 端到端追踪单个配置键：YAML/Properties/.env 定义 → 绑定字段 / `@Value` / `Environment` 读取点（`file:line`） |
 | `complexity_report` | 获取代码复杂度报告（圈复杂度、认知复杂度） |
-| `detect_dead_code` | 检测潜在死代码（未被引用的 public 方法/类） |
+| `detect_dead_code` | 基于证据的未使用符号候选：只有**没有正向使用证据**的符号才进入 `dead_code[]`；已确证使用的（生产结构化引用或 AST/调用边的精确用法）直接剔除，仅有歧义证据的折叠进 `uncertain[]`。每项含 `confidence`、`reason`、`text_occurrences` 与 `evidence { exact_usages, ambiguous_usages, test_usages, self_usages, unresolved_same_name_usages, resolution_bases, sample_locations }`。支持 `include_uncertain`（默认 `false`）、`include_fields`（默认 `false`）与下表统一输出参数 |
 | `find_circular_deps` | 检测类间的循环依赖 |
+
+### 统一输出协议（分页、detail、字段投影）
+
+25 个返回列表的 MCP 工具都经过同一个输出整形器（`OutputShaper`），调用方不需要为每个工具写分页逻辑。`search_code` 保留自己的 `offset`/`limit` 切片，只额外获得顶层 `pagination`；`health`、`index_status`、`list_projects`、`list_modules`、`reindex`、`search_all_projects` 与返回单个对象的 `find_route` 原样返回。
+
+公共可选参数（会注入对应工具的 schema）：
+
+| 参数 | 含义 |
+|------|------|
+| `offset` | 从 0 开始的起始位置，默认 `0`；非法或负数返回可读错误 `参数无效: offset …` |
+| `limit` | 每页条数，按工具取默认值（多数为 20–50，`get_file_info` 200，`find_conditional_beans` 100）并钳制到 `max`；被钳制时返回 `limit_clamped: true`。`detect_dead_code` 上限为 500。非正数或非整数返回 `参数无效: limit …` |
+| `detail` | `compact`（默认）把整形列表项中名为 `context`/`content` 的超长字符串截为 160 字符并标记 `context_truncated: true`，同时根据 `notice`/`coverage` 文本生成 `hint_codes`（`index_empty`、`legacy_index`、`indexing`、`coverage_limited`、`name_based_match`、`see_notice`）；`full` 返回原值且不生成 `hint_codes`。不作用于 `search_code` |
+| `fields` | 字段白名单，可为字符串数组或逗号分隔字符串，如 `fields: "name,file,line,confidence"`。身份字段（`id`、`name`、`qualified_name`、`file`、`line`、`from_file`、`from_line`、`method`、`config_key`、`field_name`、`http_method`、`path`）始终保留；未知字段直接报 `invalid_fields: …` 并列出可用字段。不作用于 `search_code` |
+| `max_result_bytes` | 投影后列表项的序列化 UTF-8 字节软上限；默认取 `config.yaml` 根级 `max_result_bytes`（未配置时 `32768`，加载时钳制到 `1024..524288`）。单次传参必须是 `1024..524288` 的整数，越界返回可读错误。每页每个列表至少返回一条，不会原地卡死。不作用于 `search_code` |
+
+返回契约：
+
+- **单列表工具**：顶层返回 `total`、`offset`、`limit`、`returned`、`has_more`、`next_offset`、`stop_reason`（被钳制时另含 `limit_clamped: true`）。`has_more` 为 `true` 时把 `next_offset` 作为下一次的 `offset`；最后一页 `has_more: false`、`next_offset: null`、`stop_reason: null`。否则 `stop_reason` 为 `limit`（按条数还有下一页）或 `byte_budget`（被 `max_result_bytes` 截停）。
+- **多列表工具**：`get_call_graph`（`callers`/`callees`）、`detect_dead_code`（`dead_code`，展开时另有 `uncertain`）、`trace_config_key`（`config_entries`/`bindings`）、`get_file_info`、`get_type_hierarchy` 顶层同样有上述字段；顶层 `next_offset` = `offset` + 仍有后续数据的列表中最小推进量，避免被字节预算截断的列表被跳过；顶层 `has_more` 表示任一列表还有后续，`stop_reason` 只要任一列表因预算截停即为 `byte_budget`，否则为 `limit`。此外还返回 `pagination: { <list>: { offset, limit, total, returned, has_more, next_offset, stop_reason } }`，每个 active 列表一项。
+- `search_code` 的 `pagination { symbols, chunks, matches }` 含同样的分项字段，顶层另有 `has_more`、`stop_reason`、`limit_clamped`、`hint_codes`。
+- `total` 保持工具原有语义：单列表为分页前完整结果条数；`get_call_graph` 为 callers + callees；`detect_dead_code` 为 `dead_code[]` 候选数（**不含** uncertain，其数量在 `summary.uncertain_total`）；其他多列表工具为 active 列表 `total` 之和。`pagination.<list>.total` 始终是该列表自身全量条数。
+- `summary.returned`/`summary.truncated` 描述第一个列表（`detect_dead_code` 为 `dead_code`）的当前页：`truncated = max(0, total_candidates - offset - returned)`，即本页之外还未返回的 `dead_code[]` 候选数。`trace_config_key` 的 `config_entries_returned`/`bindings_returned` 按当前页重算。对 `detect_dead_code`，`total`、`summary.total_candidates`、`summary.returned`、`summary.truncated` 都只统计 `dead_code[]`；uncertain 使用独立的 `summary.uncertain_total`/`summary.uncertain_by_reason` 计数，展开时另有 `pagination.uncertain`。
+- `detail` 与 `fields` 在分页之后生效，不改变 `total`/`returned`/`has_more`。
+- `find_conditional_beans` 的 `present`/`absent`/`unknown` 名称数组按当前页 `beans[]` 重新生成；`summary.unknown_total`/`unknown_folded` 仍为全量计数。
+
+### find_references 说明（AST 用法证据）
+
+`find_references` 回答“这个方法、字段或类型在哪里被使用”。索引格式 4 起证据来自 `symbol_usages`：解析 Java 源码时由 `SymbolUsageExtractor` 逐文件写出的 AST 用法表；查询时由 `UsageResolver` 在内存中重算“这条用法是否指向该符号”，它不是预先固化的调用边。
+
+- **目标选择**：传 `symbol_id` 精确定位符号（重载首选，`find_symbol` 结果中有 `id`）；或传 `symbol_name` 按简单名/全限定名的子串或 `*` 通配匹配。`symbols_matched[]` 列出所有匹配符号（`id/name/qualified_name/kind/file/line`），每条 `references[]` 带 `symbol_id` 与 `target`（目标全限定名）。一个名称命中多个重载时，每个被命中的符号分别列出其引用；歧义用法按重载分别计入。
+- **引用字段**：`id`、`symbol_id`、`target`、`from_file`、`from_line`、`ref_kind`（`CALL`/`METHOD_REF`/`FIELD_ACCESS`/`NAME_USE`/`TYPE_USE`/`CTOR`/`ANNOTATION`）、`ref_name`、`qualifier`、`receiver_type`（能静态推断时的 receiver/owner 类型）、`arg_count`、`caller_symbol`（lambda 内的用法归属外层方法）、`context`、`resolution`（`exact`/`ambiguous`）、`ambiguous`、`basis`、`scope`（`production`/`test`）。
+- **解析规则**：receiver 为 `this`/`super`/裸名时从外层类型及其父类/接口查找成员；类型明确的局部变量/字段/方法返回/类名 receiver 将候选收窄到该类型层次；再用参数个数区分重载。receiver 类型未知或属于索引外的外部类型时退化为“名称 + 参数个数”：唯一候选为 `exact`（`basis: "exact_by_unique_name"`），多个候选为 `ambiguous`（`basis: "same_name_multiple_candidates"`）。receiver 是项目内已知类型但其层次中不存在该成员时记为 `external`（`no_member_in_receiver_type_closure`），不制造同名歧义。
+- **接口/父类分派展开（P2）**：当 receiver 解析到项目内类型且命中的是可覆盖方法时，解析器会把目标展开到所有已索引子类型（沿 `extends`/`implements` 传递，泛型父类名做归一化）中同名同参数个数的覆盖方法。展开后的这条用法对声明方法与每个覆盖方法都记为 `exact`，并在 `basis` 末尾追加 `subtype_dispatch`（如 `receiver_type+subtype_dispatch`）。正因如此，经接口类型 DI 字段或参数发出的调用（如 `Greeter greeter; greeter.greet("x")`）才能给 `GreeterImpl.greet` 提供使用证据。展开是静态启发式：子类型中同名同参数个数的方法被视作覆盖，子类型只包含索引内类型。`super` 限定调用（`super.ping()`/`super::ping`）在 receiver 解析之前单独处理，只指向父类型方法（`basis: "super_type"`），绝不会被子类覆盖方法分掉证据。未知或外部父类型被忽略而不报错。
+- **顶层字段**：`symbols_matched[]`、`references[]`、`total`、`exact_count`、`ambiguous_count`、`unresolved_same_name_usages`、`usages_indexed`、`evidence_mode` 与 `notice`。格式 4 索引的 `evidence_mode` 为 `"symbol_usages"`。**`ambiguous` 不是已使用的证明**：它表示多个同名候选中至少一个可能接收该调用；只有 `exact` 是正向证据。
+- **旧索引回退**：没有 `symbol_usages` 时回退到存储的名称级 `code_references`，返回 `evidence_mode: "code_references"` 与 `notice`；该模式无法区分重载，也不区分生产/测试，`symbol_name` 查询沿用其原有 `limit` 行为。
+- **覆盖边界**：只覆盖已索引文件里静态可见的 Java 结构。反射、`MethodHandle`、动态代理/SpEL、字节码生成、指向外部 jar 的调用、被 gitignore/未索引路径中的用法，以及无法推断 receiver 类型的用法不可见或退化为名称级匹配（如上）。`unresolved_same_name_usages > 0` 时不能据此断言某符号未被使用。
+- 分页使用下文统一输出协议的 `offset`/`limit`/`detail`/`fields`/`max_result_bytes`。
 
 ### get_call_graph 参数
 
@@ -192,6 +233,26 @@ Options:
 | `STREAM` | Stream 操作 |
 | `RECORD_ACCESSOR` | Record 访问器 |
 | `UNKNOWN` | 无法推断 |
+
+### detect_dead_code 说明（摘要，完整契约见英文 README）
+
+- 返回的是**候选清单**而非确定性结论，问题定义为“在已索引的 Java 源码里找不到任何正向使用证据的符号”。参数：`limit`（默认 50，上限 500）、`offset`、`include_fields`、`include_uncertain`（默认 `false`）、`detail`、`fields`、`max_result_bytes` 及多项目模式的 `project`。
+- 两阶段：先按排除规则过滤无法由静态引用判定的符号并计入 `excluded_by`（非 Java 源码、测试源码、接口、record、enum、Lombok 类/合成访问器、`@Override`/结构 override、框架入口如 `@Bean`/`@Scheduled`/`@EventListener`/请求映射/`@KafkaListener` 等消息监听/`@Test` 与 JUnit 生命周期/AOP 等、`main`、注入/持久化/配置绑定字段、接口/枚举常量、record 组件/访问器、Lombok 字段等）；框架注解词表由 `analysis/FrameworkRules` 数据化管理（`Target` TYPE/METHOD/FIELD × `Category` FRAMEWORK/INJECTION/CONFIG_BOUND/PERSISTENCE/LOMBOK），新增框架覆盖只需加规则；类型级框架注解（`@Service`、`@Component`、`@Configuration`、`@SpringBootApplication`、`@Mapper`、`@Entity`、测试切片等）同样计入 `framework_entrypoint` 排除项。其余候选再评估四类证据来源（前三个彼此独立）：结构化引用 `code_references`、AST 用法 `symbol_usages`（查询时经 `UsageResolver` 解析：`exact` 为精确生产用法，`ambiguous` 为生产代码中的歧义用法）、旧调用边表 `calls`（仅当索引没有 `symbol_usages` 时参考）、**所有已索引 `.java` 源文件**的词法扫描：
+  - **正向证据**（生产代码结构化引用，或精确解析到该符号的 AST 生产用法/精确生产调用边）→ 已使用，**直接剔除**，不进入任何列表也不计入 `excluded_by`。
+  - **歧义证据**（生产代码中歧义的 AST 用法 `ambiguous_usage`，即多个同名候选可能接收或 receiver 未知且同名不唯一；仅测试引用/用法 `used_only_by_tests`；仅在注解字符串字面量中被提及的标识符 `annotation_string_mention`，如 `@Value("#{vault.refresh()}")`、`@PreAuthorize("@auth.check()")`，不做表达式求值，仅按名称匹配；仅词法文本提及 `text_mention_only`；仅自引用 `self_reference_only`）→ 进入独立的 `uncertain[]`，`confidence: "low"`，绝不混入 `dead_code[]`。`ambiguous_usage` 只在没有生产精确引用/用法时出现。`summary.uncertain_total`/`uncertain_by_reason` 始终为全量计数；`uncertain[]` 默认折叠不输出，`include_uncertain: true` 才展开。
+  - **无任何正向/歧义证据**（无生产引用、无精确生产调用、无测试引用、无歧义调用、无文本提及）→ 才进入 `dead_code[]`。仅非 public/protected API（private/包级）且文本扫描完整时 `confidence: "high"`；public/protected 为 `medium`、`reason: "public_api_no_internal_usage"`；文本扫描缺失/不完整也降为 `medium`。不存在“确信未使用”类别。
+- 文本扫描使用词法级标识符提取：先剥离注释、字符串、字符/文本块、import/package 语句与符号声明本身，剩余代码标识符只作为 `text_mention_only` 证据进入 `uncertain`，不再把候选直接排除。注解实参内的字符串字面量单独扫描并只作为更低优先级的 `annotation_string_mention` 线索（`text_occurrences` 不计数，`evidence.annotation_string_mentions` 计数）。字段默认折叠；`include_fields: true` 后才列为候选。
+- 输出：`summary`（含 `total_candidates`、`uncertain_total`、`uncertain_by_reason`、`high_confidence`、`medium_confidence`、`include_fields`、`include_uncertain`、`uncertain_expanded`、`usages_indexed`、`unresolved_usages`、`external_usages`、`returned`、`truncated`、`scanned_symbols`、`java_unreferenced_symbols`）、`dead_code[]`、可选 `uncertain[]`、`excluded_by`、`text_scan`、`coverage` 与 `notice`。每项含 `name`、`qualified_name`、`kind`、`file`、`line`、`reason`、`confidence`、`category`、`text_occurrences`、`resolution_bases`、`evidence { exact_usages, ambiguous_usages, test_usages, self_usages, annotation_string_mentions, unresolved_same_name_usages, resolution_bases, sample_locations }` 及字段候选的 `is_field: true`。`usages_indexed` 为参与判定的 AST 用法条数，`unresolved_usages` 为解析器未能解析的用法数，`external_usages` 为 receiver 属于外部/不可解析到项目代码的用法数。
+- 旧索引（无 `symbol_usages`）回退到 `calls` 表与存储引用作为正向证据，`coverage`/`notice` 会说明；重建到格式 4 后才具备按 receiver 类型/参数个数精确化的证据。
+- `coverage.complete` 恒为 `false`：反射、动态代理、SpEL、模板引擎、生成代码、未索引模块/被 gitignore 的调用方均不可见；`summary.truncated` 是本页之外被分页截断的候选数量。删除任何代码前必须结合 `find_references`、调用图 `coverage`、包含 ignored 文件的 `git grep` 与运行态复核。
+
+### 索引范围与 `.gitignore`
+
+全量/增量索引、过期文件清理与 `search_code` 工作区文本扫描共用同一范围：先排除内置目录（`target`、`build`、`.git`、`node_modules`、`.jindexer`、`.idea`），再服从 `.gitignore`（根与嵌套、`!` 取反、锚定与仅目录规则、`.git/info/exclude`），再应用 `exclude_patterns`。`include_patterns` 只限制进入索引的文件，不限制 `search_code` 文本扫描；`search_scope` 字段回显实际生效的范围。默认 `respect_gitignore: true`，如需索引被忽略的 `innerdoc/` 等目录请显式设为 `false` 后 `reindex`。配置变更或 `.gitignore` 变化后，索引内数据才会同步；结构工具（`find_references`、`get_call_graph`、`detect_dead_code` 等）看不到未索引文件中的用法。
+
+**扫描范围指纹（2.5.0）**：索引记录生效范围的 `scope_fingerprint`（`scope-v1:…`，包含 `include_patterns`、`exclude_patterns`、`respect_gitignore` 及实际生效的 `.gitignore` / `.git/info/exclude` 内容）；`index_status` / `health` 同时返回 `current_scope_fingerprint`。二者不一致时报告 `state:"stale"`、`detection:"scope_changed"` 并提示 `reindex` 全量重建——长驻进程也会重新读取配置并检测 `.gitignore` 变化。扫描范围配置非法（如 `include_patterns` 不是字符串列表）时报告 `state:"unknown"`、`detection:"config_error"`，沿用上一次有效范围直到修正。2.5.0 的索引格式为 `3`，缺少指纹的索引会被识别为 `legacy` / `stale`；**2.6.0 起索引格式版本升至 `4`**（新增 `symbol_usages` AST 用法表，旧库升级时自动 `CREATE TABLE IF NOT EXISTS` 建空表），所有 `index_format_version < 4` 的索引都识别为 `legacy`，需完整 `reindex` 一次才能补齐指纹与 AST 用法证据（增量索引不会回填；旧格式上 `find_references`/`detect_dead_code` 保持回退兼容并在 `notice` 说明）。
+
+**WAL 维护与存储指标（2.5.0）**：全量索引/重建完成后自动尽力执行 `PRAGMA wal_checkpoint(TRUNCATE)`，回执在 `IndexResult.maintenance` 与 `index_status.maintenance.last`；增量索引不执行阻塞式 TRUNCATE，仅依赖 `wal_autocheckpoint=1000`。`index_status` 与 `health.project_stats[]` 新增 `storage`（`dbBytes`/`walBytes`/`shmBytes`/`totalBytes`/`pageSize`/`pageCount`/`freelistPages`/`freeBytesEstimate`）和 `maintenance`（`state`/`last`）。空闲时可调用 `POST /v1/maintenance`（body `{"action":"checkpoint_truncate","project":"<可选>"}`）手动整理 WAL；忙时立即返回 `409 project_busy`，回执 `status` 为 `done`/`partial`/`failed`。完整契约见英文 [README.md](README.md) 的 *Local Index Control Plane* 与 *Maintenance and storage metrics*。
 
 ---
 
@@ -220,9 +281,21 @@ extract_javadoc: false
 # 是否跟随符号链接
 follow_symlinks: false
 
+# 索引与工作区文本检索是否服从 .gitignore（含嵌套 .gitignore 与 .git/info/exclude）
+respect_gitignore: true
+
 # 包含的文件模式
 include_patterns:
   - "**/*.java"
+  - "**/*.kt"
+  - "**/*.kts"
+  - "**/*.scala"
+  - "**/*.sc"
+  - "**/*.sh"
+  - "**/*.bash"
+  - "**/*.zsh"
+  - "**/*.ksh"
+  - "**/*.fish"
   - "**/*.yml"
   - "**/*.yaml"
   - "**/*.properties"
@@ -284,7 +357,9 @@ auto_discover: true
 
 ### 配置优先级
 
-CLI 参数 → 环境变量 → 配置文件 → 默认值
+环境变量 → CLI 参数 → 配置文件 → 默认值
+
+`auto_index_on_start` 还可用 `INDEXER_AUTO_INDEX_ON_START`（`true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`）或 CLI 参数 `--auto-index-on-start` / `--no-auto-index-on-start` 覆盖。
 
 ### 完整配置项说明
 
@@ -296,8 +371,11 @@ CLI 参数 → 环境变量 → 配置文件 → 默认值
 | `max_file_size_kb` | int | `512` | 最大文件大小（KB） |
 | `extract_javadoc` | bool | `false` | 提取 Javadoc 注释 |
 | `follow_symlinks` | bool | `false` | 跟随符号链接 |
-| `include_patterns` | list | `["**/*.java", ...]` | 要索引的文件模式 |
-| `exclude_patterns` | list | `["**/target/**", ...]` | 要跳过的文件模式 |
+| `respect_gitignore` | bool | `true` | 索引、增量索引、清理与 `search_code` 工作区扫描服从 `.gitignore`（根/嵌套、`!` 取反、`.git/info/exclude`）；设为 `false` 可纳入被忽略的路径 |
+| `auto_index_on_start` | bool | `true` | MCP 启动且索引为空时是否后台自动索引；可被环境变量/CLI 参数覆盖 |
+| `max_result_bytes` | int | `32768` | 整形后 MCP 列表响应的默认 UTF-8 字节预算（加载时钳制到 `1024..524288`；必须为整数，否则配置校验失败）。单次调用可用 `max_result_bytes` 参数在同一范围内覆盖 |
+| `include_patterns` | list | `["**/*.java", "**/*.kt", "**/*.kts", "**/*.scala", "**/*.sc", "**/*.sh", "**/*.bash", "**/*.zsh", "**/*.ksh", "**/*.fish", "**/*.yml", "**/*.yaml", "**/*.properties", "**/*.env", "**/pom.xml", "**/build.gradle", "**/build.gradle.kts"]` | 要索引的文件模式（只限制索引；`search_code` 文本扫描不受其限制） |
+| `exclude_patterns` | list | `["**/target/**", "**/build/**", "**/.git/**", "**/node_modules/**"]` | 索引与 `search_code` 工作区扫描都跳过的文件模式（在 `.gitignore` 之后生效） |
 | `db_name` | string | `index.db` | 数据库文件名 |
 | `log_level` | string | `INFO` | 日志级别（DEBUG/INFO/WARN/ERROR） |
 | `verbose` | bool | `false` | 启用详细日志 |
@@ -308,10 +386,6 @@ CLI 参数 → 环境变量 → 配置文件 → 默认值
 | `watch_exclude` | list | `["**/target/**", ...]` | 监听排除的目录 |
 | `auto_discover` | bool | `false` | 自动发现 Maven/Gradle 子模块 |
 | `projects` | list | `[]` | 多项目模式配置 |
-| `watch_interval_seconds` | int | `5` | 文件监听间隔（秒） |
-| `watch_exclude` | list | `["**/target/**", ...]` | 监听排除的目录 |
-| `projects` | list | `[]` | 多项目模式配置 |
-
 ---
 
 ## AI 助手集成
