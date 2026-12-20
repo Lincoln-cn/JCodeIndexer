@@ -4,17 +4,15 @@
 > 索引格式版本仍为 `4`，无新表/迁移；升级只需替换 JAR，但旧索引建议执行一次完整 `reindex` 以写入新的 `worktree_dirty_*` 元数据。
 > 工具总数 **33 → 34**（新增 `audit_config_tree`），经 `OutputShaper` 整形的列表工具 **25 → 26**。
 
-## 1. `detect_dead_code`：新增三个独立列表与参数
+## 1. `detect_dead_code`：新增三个独立列表与一个参数
 
-新增布尔参数（默认均为 `false`），无需在插件侧硬编码值，核心会注入 schema：
+新增布尔参数 `export`（默认 `false`）。`framework_usage[]` 与 `read_write_asymmetry[]` **始终返回**（没有展开开关；实测传 `include_framework_usage` / `include_read_write_asymmetry` 会被忽略，请勿在插件提示或 UI 中暴露这两个不存在的参数）：
 
 | 参数 | 作用 |
 |---|---|
-| `include_framework_usage` | 展开 `framework_usage[]`（默认折叠） |
-| `include_read_write_asymmetry` | 展开 `read_write_asymmetry[]`（默认折叠） |
 | `export` | 把完整未截断报告写到项目根 `.jindexer/exports/dead-code-<yyyyMMdd-HHmmss-SSS>.json` |
 
-响应顶层新增（在整形器过滤掉折叠列表之前，原始响应同时含 `framework_usage`、`read_write_asymmetry` 两个数组；是否出现在最终响应由上面的开关和 OutputShaper 决定）：
+响应顶层新增（`framework_usage`、`read_write_asymmetry` 两个数组始终在最终响应中，随 `offset`/`limit` 分页；只有 `uncertain[]` 受 `include_uncertain` 控制折叠）：
 
 - `framework_usage[]`：`category: "framework_or_reflective_usage"`、`confidence: "high"`（正向框架使用归类，不是死代码候选），`reason` 为具体原因码：
   `logback_reflection_setter`、`injected_field`、`record_accessor`、`jackson_accessor`、`lombok_generated_accessor`、`configuration_binding_accessor`、`persistence_accessor`。
@@ -58,7 +56,7 @@
 - 记录的提交与当前 `HEAD` 不一致 → `state: "stale"`，消息提示落后于 git HEAD（仍可继续查询，但须提示 `reindex`）。
 - 同一 `HEAD` 但工作区脏路径摘要变化 → `state: "stale"`、`detection: "worktree_changed"`。
 - 非 git 项目或空索引（0 symbols 且 0 files）时评估器不执行 `git status`，这四个字段为 `null`。
-- **每个 MCP 工具结果顶层都会附带 `index_commit_line`**（如 `索引对应提交 abc1234 vs 当前 HEAD abc1234`）；整形工具与未整形工具（`health`/`index_status` 等）均有。`health.index_notice` 内也包含该行。插件 UI 可直接展示这一行作为“索引对应提交 vs 当前 HEAD”。
+- **返回位置（实测）**：带顶层 `project` 字段的普通查询工具结果顶层附带 `index_commit_line`（如 `索引对应提交 abc1234 vs 当前 HEAD abc1234`）；`index_status` 在 git 工作区顶层返回 worktree 四字段与 `index_commit_line`，非 git 目录时这些字段省略；`health` 顶层没有这些字段，它们位于 `health.project_stats[]` / `health.index_notice` 内。状态类工具（`health`、`index_status`、`list_projects`、`list_modules`、`reindex`、`search_all_projects`）不走通用 notice 装饰。插件 normalize 应同时兼容顶层与 health 内层；非 git 或空索引时值为 `null`/省略。
 
 ## 4. 默认索引范围变化（需要插件提示用户）
 
@@ -69,5 +67,5 @@
 ## 5. 升级回归清单（建议插件侧执行）
 
 1. `npm test` 与包检查（插件工具数/协议测试如硬编码 33 需要更新为 34、25 改为 26）。
-2. smoke：真实进程启动后调用 `detect_dead_code`（确认默认响应不含折叠列表，开关后出现）、`audit_config_tree`、`index_status`，检查顶层 `index_commit_line`。
+2. smoke：真实进程启动后调用 `detect_dead_code`（确认默认响应已含 `framework_usage[]` / `read_write_asymmetry[]`，且 schema 中没有 `include_framework_usage` / `include_read_write_asymmetry`）、`audit_config_tree`、`index_status`，检查顶层 `index_commit_line`（非 git 目录会省略）。
 3. 替换 `vendor/java-code-indexer-2.7.0.jar` 并更新 `package.json` 版本/说明；运行真实进程 smoke。
