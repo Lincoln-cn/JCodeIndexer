@@ -72,10 +72,18 @@ public final class ProjectScope {
             if (config.getExcludePatterns() != null) excludes.addAll(List.of(config.getExcludePatterns()));
             if (config.getIncludePatterns() != null) includes.addAll(List.of(config.getIncludePatterns()));
         }
+        boolean respectGitignore = config == null || config.isRespectGitignore();
         // VCS 元数据与索引自身的数据目录永不进入索引
         excludes.add("**/.git/**");
         excludes.add("**/.jindexer/**");
-        boolean respectGitignore = config == null || config.isRespectGitignore();
+        if (respectGitignore) {
+            // 默认排除文档/临时目录中的源码副本与脚本，避免噪声污染符号与 AST 证据；
+            // 关闭 respect_gitignore 时不再附加这些噪声默认值（便于显式索引 innerdoc 等目录）。
+            excludes.add("**/innerdoc/**");
+            excludes.add("**/tmp/**");
+            excludes.add("**/temp/**");
+            excludes.add("**/.tmp/**");
+        }
         return new ProjectScope(root, respectGitignore, excludes, includes);
     }
 

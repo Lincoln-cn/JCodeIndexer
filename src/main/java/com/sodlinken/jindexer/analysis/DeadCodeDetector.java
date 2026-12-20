@@ -25,6 +25,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 /**
  * 死代码候选检测器（证据驱动版，P0）。
@@ -58,6 +61,26 @@ public class DeadCodeDetector {
 
     public static final String CATEGORY_CANDIDATE = "candidate";
     public static final String CATEGORY_UNCERTAIN = "uncertain";
+    /** 2.7.0：由框架/反射/注解处理在运行时使用的入口（不再混入普通候选或 medium 置信度）。 */
+    public static final String CATEGORY_FRAMEWORK = "framework_or_reflective_usage";
+
+    /**
+     * 归类为“框架或反射使用”的原因码：这些成员在生产代码里没有任何精确用法，
+     * 但会被 Logback/Jackson/Spring/Lombok/持久化层的反射或注解处理调用，不能作为死代码候选。
+     */
+    public static final Set<String> FRAMEWORK_USAGE_REASONS = Set.of(
+            "injected_field", "record_accessor", "lombok_generated_accessor",
+            "configuration_binding_accessor", "persistence_accessor",
+            "logback_reflection_setter", "jackson_accessor");
+
+    /** Jackson 注解（owner 类上出现任意一个时，其 JavaBean 访问器视为 Jackson 可能通过反射调用的方法）。 */
+    private static final Set<String> JACKSON_ANNOTATIONS = Set.of(
+            "JsonCreator", "JsonProperty", "JsonIgnore", "JsonInclude", "JsonFormat", "JsonValue",
+            "JsonAnyGetter", "JsonAnySetter", "JsonSetter", "JsonGetter", "JsonDeserialize", "JsonSerialize",
+            "JsonTypeInfo", "JsonSubTypes", "JsonUnwrapped", "JsonAlias", "JsonView", "JsonNaming",
+            "JsonRootName", "JsonManagedReference", "JsonBackReference", "JsonIdentityInfo", "JsonTypeName");
+
+    private Set<String> logbackClasses = Set.of();
 
     // P2：Lombok / 框架入口 / 注入 / 配置绑定 / 持久化 规则集中声明在 FrameworkRules（数据驱动），
     // 本类只按规则类别判定，不再内嵌注解名单。
@@ -101,9 +124,13 @@ public class DeadCodeDetector {
      *                      证据视为不完整，原本的 dead_code 候选一律降级为 uncertain。
      */
     public Report analyze(boolean includeFields, boolean indexing) throws SQLException {
+        this.logbackClasses = findLogbackXmlClasses();
         List<Symbol> allSymbols = storage.listAllSymbols(Integer.MAX_VALUE);
         Map<Long, Set<String>> annotationsBySymbol = new HashMap<>();
-        for (Annotation a : storage.findAnnotationsByNames(FrameworkRules.allAnnotations())) {
+        // 框架注解 + Jackson 注解都需要加载：后者不是框架入口规则，但决定 class 内访问器是否属于 Jackson 反射面
+        Set<String> annotationNamesToLoad = new HashSet<>(FrameworkRules.allAnnotations());
+        annotationNamesToLoad.addAll(JACKSON_ANNOTATIONS);
+        for (Annotation a : storage.findAnnotationsByNames(annotationNamesToLoad)) {
             annotationsBySymbol.computeIfAbsent(a.symbolId(), k -> new HashSet<>()).add(a.name());
         }
 
@@ -183,6 +210,7 @@ public class DeadCodeDetector {
         Map<String, Integer> excludedBy = new LinkedHashMap<>();
         List<DeadCodeInfo> candidates = new ArrayList<>();
         List<DeadCodeInfo> uncertain = new ArrayList<>();
+        List<DeadCodeInfo> frameworkUsage = new ArrayList<>();
         Map<String, Integer> uncertainByReason = new LinkedHashMap<>();
         int scannedSymbols = 0;
         int javaUnreferenced = 0;
@@ -272,7 +300,16 @@ public class DeadCodeDetector {
                     fieldNamesByOwner.getOrDefault(owner == null ? -1L : owner.id(), Set.of()),
                     structurallyOverridden.contains(sym.id()));
             if (exclusion != null) {
-                count(excludedBy, exclusion);
+                if (FRAMEWORK_USAGE_REASONS.contains(exclusion)) {
+                    frameworkUsage.add(new DeadCodeInfo(sym.name(), sym.qualifiedName(), sym.kind().name(), sym.filePath(), sym.startLine(),
+                            exclusion, CONFIDENCE_HIGH, sym.kind() == Symbol.SymbolKind.FIELD,
+                            textScan.counts.getOrDefault(sym.name(), 0),
+                            CATEGORY_FRAMEWORK, totalExact, totalAmbiguous, totalTest,
+                            List.copyOf(limit(evidenceSamples, 5)), totalSelf, unresolvedSameName,
+                            List.copyOf(limit(resolutionBases, 6)), 0));
+                } else {
+                    count(excludedBy, exclusion);
+                }
                 continue;
             }
 
@@ -330,6 +367,7 @@ public class DeadCodeDetector {
                 .thenComparing(DeadCodeInfo::qualifiedName, Comparator.nullsLast(Comparator.naturalOrder()));
         candidates.sort(order);
         uncertain.sort(order);
+        frameworkUsage.sort(order);
 
         String coverage = buildCoverage(textScan, includeFields, usagesAvailable, allUsages.size(),
                 usageResult.unresolvedCount(), usageResult.externalCount(),
@@ -338,7 +376,44 @@ public class DeadCodeDetector {
         return new Report(List.copyOf(candidates), Map.copyOf(excludedBy), scannedSymbols, javaUnreferenced,
                 candidates.size(), textScanInfo, coverage, List.copyOf(uncertain), Map.copyOf(uncertainByReason), uncertain.size(),
                 allUsages.size(), usageResult.unresolvedCount(), usageResult.externalCount(),
-                usageStatus, astUsageVersion, astUsagePending.size(), usageEvidenceComplete);
+                usageStatus, astUsageVersion, astUsagePending.size(), usageEvidenceComplete,
+                List.copyOf(frameworkUsage), frameworkUsage.size());
+    }
+
+    /**
+     * 扫描项目里的 logback*.xml（以及 logback-test.xml 等），取出 class="..." 属性里的类名。
+     * 这些类会被 Logback 以反射方式调用 setter，因此其 set* 方法属于框架使用。
+     */
+    private Set<String> findLogbackXmlClasses() {
+        if (projectRoot == null || !Files.isDirectory(projectRoot)) return Set.of();
+        Set<String> classes = new HashSet<>();
+        Pattern classAttr = Pattern.compile("class\\s*=\\s*[\"']([A-Za-z_$][\\w.$]*)[\"']");
+        try (Stream<Path> stream = Files.walk(projectRoot, 12)) {
+            stream.filter(Files::isRegularFile)
+                    .filter(p -> {
+                        String lower = p.getFileName().toString().toLowerCase(Locale.ROOT);
+                        return lower.startsWith("logback") && lower.endsWith(".xml");
+                    })
+                    .filter(p -> {
+                        String rel = normalize(projectRoot.relativize(p).toString());
+                        for (String seg : rel.split("/")) {
+                            String l = seg.toLowerCase(Locale.ROOT);
+                            if (l.equals(".git") || l.equals("target") || l.equals("build") || l.equals("out")
+                                    || l.equals("dist") || l.equals("node_modules") || l.equals(".idea")
+                                    || l.equals(".jindexer") || l.equals("innerdoc")) return false;
+                        }
+                        return true;
+                    })
+                    .forEach(p -> {
+                        try {
+                            Matcher m = classAttr.matcher(Files.readString(p));
+                            while (m.find()) classes.add(m.group(1));
+                        } catch (Exception ignored) {
+                        }
+                    });
+        } catch (Exception ignored) {
+        }
+        return classes;
     }
 
     private static String trimToNull(String value) {
@@ -578,6 +653,9 @@ public class DeadCodeDetector {
         boolean lombokOwner = FrameworkRules.matches(ownerAnns, FrameworkRules.Target.TYPE, FrameworkRules.Category.LOMBOK);
         boolean configBoundOwner = FrameworkRules.matches(ownerAnns, FrameworkRules.Target.TYPE, FrameworkRules.Category.CONFIG_BOUND);
         boolean persistenceOwner = FrameworkRules.matches(ownerAnns, FrameworkRules.Target.TYPE, FrameworkRules.Category.PERSISTENCE);
+        String ownerQualified = owner == null ? null : (owner.qualifiedName() != null ? owner.qualifiedName() : owner.name());
+        boolean logbackOwner = owner != null && ownerQualified != null && logbackClasses.contains(ownerQualified);
+        boolean jacksonOwner = ownerAnnotationsContainAny(ownerAnns, JACKSON_ANNOTATIONS);
 
         if (sym.kind() == Symbol.SymbolKind.CLASS) {
             if (ownerSource != null && (declaresType(ownerSource, "interface", sym.name())
@@ -608,14 +686,25 @@ public class DeadCodeDetector {
         if (anns.contains("Override")) return "override_method";
         if (structuralOverride) return "override_supertype";
         if (FrameworkRules.matches(anns, FrameworkRules.Target.METHOD, FrameworkRules.Category.FRAMEWORK)) return "framework_entrypoint";
+        // 2.7.0：Logback XML 反射 setter 与 Jackson 访问器属于框架/反射使用，而不是候选或普通排除
+        if (logbackOwner && sym.name() != null && sym.name().startsWith("set") && sym.name().length() > 3) {
+            return "logback_reflection_setter";
+        }
+        if (jacksonOwner && looksLikeBeanAccessor(sym)) return "jackson_accessor";
         if (ownerIsRecord) {
             if (ownerFieldNames.contains(sym.name())) return "record_accessor";
             return "record_method";
         }
         if (ownerIsInterface) return "interface_method";
         if (ownerIsEnum) return "enum_method";
-        if (lombokOwner) return "lombok_class_method";
-        if (configBoundOwner) return "configuration_binding_accessor";
+        if (lombokOwner) {
+            if (looksLikeBeanAccessor(sym)) return "lombok_generated_accessor";
+            return "lombok_class_method";
+        }
+        if (configBoundOwner) {
+            if (looksLikeBeanAccessor(sym)) return "configuration_binding_accessor";
+            return "configuration_bound_class_method";
+        }
         if (persistenceOwner && looksLikeBeanAccessor(sym)) return "persistence_accessor";
         return null;
     }
@@ -1167,6 +1256,8 @@ public class DeadCodeDetector {
             String usageStatus,
             String astUsageVersion,
             int astUsagePendingFiles,
-            boolean usageEvidenceComplete
+            boolean usageEvidenceComplete,
+            List<DeadCodeInfo> frameworkUsage,
+            int frameworkUsageCount
     ) {}
 }

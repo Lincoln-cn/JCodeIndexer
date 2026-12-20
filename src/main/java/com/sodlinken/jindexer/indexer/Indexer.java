@@ -62,6 +62,10 @@ public class Indexer {
 
     /** index_metadata 中记录扫描范围指纹（ProjectScope#fingerprint）的键。 */
     public static final String META_SCOPE_FINGERPRINT = "scope_fingerprint";
+    /** 建索引时工作区脏文件清单的摘要（git status --porcelain 排序后 SHA-256 前 16 位）。 */
+    public static final String META_WORKTREE_DIGEST = "worktree_dirty_digest";
+    /** 建索引时工作区脏文件数量。 */
+    public static final String META_WORKTREE_DIRTY_FILES = "worktree_dirty_files";
 
     private final Config config;
     private final StorageService storage;
@@ -345,6 +349,18 @@ public class Indexer {
             }
             // 记录本次生效的扫描范围指纹，配置变化后健康度评估可识别需要重建
             storage.upsertIndexMetadata(META_SCOPE_FINGERPRINT, scope.fingerprint());
+            // 记录建索引时的实际 HEAD 与工作区脏文件摘要（git status 排序后 SHA-256 前 16 位），
+            // 后续健康度评估用它与当前 HEAD / 当前脏文件清单比对，切分支、合并或未提交改动都会触发重建提示。
+            List<String> dirtyEntries = GitInfo.worktreeDirtyEntries(projectRoot);
+            String dirtyDigest = GitInfo.worktreeDigest(dirtyEntries);
+            storage.upsertIndexMetadata("last_indexed_commit", GitInfo.headCommit(projectRoot).orElse(""));
+            if (dirtyDigest != null) {
+                storage.upsertIndexMetadata(META_WORKTREE_DIGEST, dirtyDigest);
+                storage.upsertIndexMetadata(META_WORKTREE_DIRTY_FILES, String.valueOf(dirtyEntries.size()));
+            } else {
+                storage.deleteIndexMetadata(META_WORKTREE_DIGEST);
+                storage.deleteIndexMetadata(META_WORKTREE_DIRTY_FILES);
+            }
 
             // 7. 完整扫描/重建结束后收缩 WAL 并记录回执（busy 或失败不影响索引结果）
             progress.onPhaseStart("清理 WAL", 0);
@@ -1007,6 +1023,15 @@ public class Indexer {
 
                 if (fileName.endsWith(".java")) {
                     javaFiles.add(file);
+                } else if (!config.isIndexNonJavaSources()) {
+                    // 默认只索引 Java 与配置/构建文件；Kotlin/Scala/Shell 需显式 index_non_java_sources=true
+                    if (ConfigFileParser.isConfigFile(fileName)) {
+                        configFileFiles.add(file);
+                    } else if (PomParser.isPomFile(fileName)) {
+                        pomFiles.add(file);
+                    } else if (GradleParser.isGradleFile(fileName)) {
+                        gradleFiles.add(file);
+                    }
                 } else if (KotlinParserAdapter.isKotlinFile(fileName)) {
                     kotlinFiles.add(file);
                 } else if (ScalaParserAdapter.isScalaFile(fileName)) {

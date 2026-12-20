@@ -141,7 +141,7 @@ No flags → start MCP server over stdio.
 
 ---
 
-## MCP Tools (33 tools)
+## MCP Tools (34 tools)
 
 When running as an MCP server, Java Code Indexer exposes these tools:
 
@@ -178,12 +178,13 @@ When running as an MCP server, Java Code Indexer exposes these tools:
 | `find_conditional_beans` | List conditional Bean candidates (`@ConditionalOnProperty`, `@ConditionalOnMissingBean`, `@Profile`, …) and evaluate them under `config_overrides` → `present` / `absent` / `unknown`. By default `unknown` is folded to a count; pass `include_unknown: true` to expand its details |
 | `trace_config_key` | Trace one config key end-to-end: YAML/Properties/.env definitions → `@ConfigurationProperties` / `@Value` / `Environment` reads, with `file:line` |
 | `complexity_report` | Get cyclomatic/cognitive complexity report |
-| `detect_dead_code` | Evidence-based unused-symbol candidates: only symbols with **no** positive evidence are listed — confirmed-used ones (structured production references or exact AST/production-call usages) are dropped; ambiguous ones are folded into `uncertain` (separate from `dead_code`). Every item carries `confidence`, `reason`, `text_occurrences` and `evidence { exact_usages, ambiguous_usages, test_usages, self_usages, unresolved_same_name_usages, resolution_bases, sample_locations }`. Parameters: `include_uncertain` (default `false`), `include_fields` (default `false`) and the common output parameters below |
+| `detect_dead_code` | Evidence-based audit report. `dead_code[]` holds only symbols with no positive or ambiguous evidence; `uncertain[]` (folded by default) holds ambiguous/test-only/annotation-string/text-only/self/incomplete-index cases; **`framework_usage[]`** (new in 2.7.0) separately lists framework or reflective usage (Logback XML setters, `@Autowired` fields, record/Jackson/Lombok accessors, config-bound setters) with `category: "framework_or_reflective_usage"`; **`read_write_asymmetry[]`** lists half-wired components (production read/write role counts). Items carry `confidence_reason`, `verify_commands` and evidence counters (`evidence.prod_refs`, `evidence.test_refs`, `evidence.last_test`). Parameters: `include_uncertain`, `include_fields`, `include_framework_usage`, `include_read_write_asymmetry`, `export`, plus the common output parameters |
+| `audit_config_tree` | New in 2.7.0. Config-tree audit: `unbound_config_keys[]` (YAML/Properties/.env keys that exist but have no `@ConfigurationProperties`/`@Value`/`Environment` consumer) and `bound_but_unread_fields[]` (bound fields with zero production getter/read sites). Static approximation of `NoUnboundElementsBindHandler`; see coverage notes |
 | `find_circular_deps` | Detect circular dependencies between classes |
 
 ### Unified result protocol (pagination, detail, field projection)
 
-The 25 list-returning MCP tools go through the same output shaper (`OutputShaper`), so callers do not need per-tool
+The 26 list-returning MCP tools go through the same output shaper (`OutputShaper`), so callers do not need per-tool
 paging code. `search_code` keeps its own `offset`/`limit` slicing and only receives an additional top-level
 `pagination` block. `health`, `index_status`, `list_projects`, `list_modules`, `reindex`, `search_all_projects` and
 `find_route` (a single object) are returned unchanged.
@@ -382,9 +383,12 @@ the index is empty, a background index job is triggered automatically.
 |-------|---------|
 | `last_indexed_at` / `last_indexed_at_iso` | When the index was last written: raw epoch millis (`unknown` if never) and its ISO-8601 form |
 | `last_indexed_commit` / `head_commit` | Indexed commit vs. current `HEAD` (read from `.git` without the git binary) |
+| `index_worktree_digest` / `current_worktree_digest` | SHA-256 (first 16 hex chars) of the sorted dirty-worktree path list recorded at index time vs. now: modified, staged, deleted and untracked files (`git status --porcelain=v1 --untracked-files=all`). `null` for non-git projects or indexes without the record |
+| `indexed_worktree_dirty_files` / `current_worktree_dirty_files` | Number of dirty-worktree entries when indexed vs. now (the digest covers path names only, not file contents; a clean tree has `null` digest and `0` dirty files) |
+| `index_commit_line` | One-line freshness text attached to **every** MCP tool result: indexed commit short SHA vs. current HEAD short SHA (and wording when the index is empty or absent from a git repo) |
 | `changed_files` / `changed_paths_sample` | Count (and up to 10 example paths) of index-relevant files changed: `git diff --name-only` between the recorded commit and `HEAD` when they differ, plus files whose mtime is newer than `last_indexed_at`. `null` when meaningless/unavailable (e.g. `git` executable missing while commits differ, or empty index) |
-| `detection` | How freshness was determined: `none` (empty index) · `legacy` (index created by an older index format) · `scope_changed` (effective scan scope differs from the indexed fingerprint) · `mtime` (no recorded commit; working-tree mtime only) · `git_commit_and_mtime` · `unknown` (index lacks `last_indexed_at`) · `config_error` (scan-scope config is invalid; last valid scope kept) · `error` |
-| `state` | `empty` (0 symbols and 0 files) · `stale` (legacy format, missing timestamp, scan scope changed, commit behind HEAD with changed files, or files modified after indexing) · `fresh` · `unknown` (assessment failed or scan-scope config invalid) |
+| `detection` | How freshness was determined: `none` (empty index) · `legacy` (index created by an older index format) · `scope_changed` (effective scan scope differs from the indexed fingerprint) · `worktree_changed` (same `HEAD` but the dirty/untracked path digest changed: uncommitted edits, staged/deleted files, stash/pop, new untracked files) · `git_commit_and_mtime` (git project with a recorded commit; when the recorded commit differs from `HEAD` — branch switch, merge, rebase or new commits — `state` is `stale` and the message says 索引落后于 git HEAD) · `mtime` (no recorded commit; working-tree mtime only) · `unknown` (index lacks `last_indexed_at`) · `config_error` (scan-scope config is invalid; last valid scope kept) · `error` |
+| `state` | `empty` (0 symbols and 0 files) · `stale` (legacy format, missing timestamp, scan scope changed, commit behind `HEAD`, dirty-worktree digest changed, or files modified after indexing) · `fresh` · `unknown` (assessment failed or scan-scope config invalid) |
 | `indexing` | Whether a reindex job is currently active |
 | `notice` | Human-readable warning when the index is empty/stale; empty results returned in that state are not evidence of “no references / no calls” |
 | `job` | Latest (or requested) background job: `status`, `phase`, `current`, `total`, `error`, … |
@@ -396,6 +400,13 @@ Notes:
 
 - When `HEAD` differs but the commit diff cannot be computed, `changed_files` is `null` and `state` is `stale`
   (freshness cannot be confirmed). A non-git project is judged by mtime only (`detection: "mtime"`).
+- **Commit vs. worktree (2.7.0)**: every index records `last_indexed_commit`, `worktree_dirty_digest` and
+  `worktree_dirty_files`. A different `HEAD` (branch switch / merge / rebase / new commit) reports `stale` and the
+  `index_commit_line` is attached to every MCP result; the same `HEAD` with a different dirty/untracked path digest
+  reports `stale` with `detection: "worktree_changed"`. The digest covers path names only, not file contents; ignored
+  untracked files are not reported by `git status --porcelain` and therefore do not affect it. On non-git projects or
+  an empty index no `git status` runs during assessment (a clean tree records a clean-state marker so a later dirty
+  tree is still detected). Legacy indexes lack the worktree fields (`null`); reindex once to start tracking them.
 - Auto-index on startup only triggers for projects whose index is **empty** (0 symbols and 0 files). Stale non-empty
   indexes are reported by `index_status` / tool notices and refreshed by calling `reindex`.
 - The per-project `health` object contains the same freshness fields plus `last_indexed_commit_short`,
@@ -569,6 +580,47 @@ Output:
   and third-party jars are not extracted. The response's `coverage` text says so; verify empty results with grep /
   runtime when the key is critical.
 
+### audit_config_tree (Config Tree Audit, 2.7.0)
+
+`trace_config_key` follows one key end-to-end; `audit_config_tree` sweeps the whole config surface for two shapes:
+keys that exist but are never bound, and bound fields that are never read.
+
+```json
+{ "limit": 50, "offset": 0, "fields": "key,file,line,reason", "detail": "compact" }
+```
+
+Parameters: `project` plus the common output parameters (`limit` default/clamp 50/200, `offset`, `detail`, `fields`,
+`max_result_bytes`). The audit always computes both lists and returns them as two paginated lists.
+
+- `unbound_config_keys[]` — config keys present in the indexed `config_entries` (YAML / Properties / `.env`) that have
+  **no static binding consumer**. A key is considered consumed when it equals, or is a parent container of, a
+  binding key: `@ConfigurationProperties` prefix (plus `prefix.<kebab-case field>` for each declared field),
+  literal `@Value("${key}")` and `Environment` literal reads. Keys are normalized (camelCase ↔ kebab-case; `.env`
+  underscores are approximated as dots) and grouped before comparison. This is the static counterpart of Spring
+  Boot's `NoUnboundElementsBindHandler` failure. Each item: `key`, `normalized_key`, `value`, `config_type`
+  (`YAML`/`PROPERTIES`/`ENV`), `file`, `line`, `occurrences`, `locations` (up to 10 `file:line`),
+  `confidence: "medium"`, `reason: "no_static_binding_consumer"`, `confidence_reason` (prose) and
+  `verify_commands` (`git grep -n -F '<key>'` and the normalized key limited to `'*.java'`).
+- `bound_but_unread_fields[]` — `@ConfigurationProperties`-bound fields (`binding_type == "ConfigurationProperties"`)
+  with **zero production reads**: no `exact` AST field usage (outside the getter/setter/constructor and same-name
+  accessor methods) and no production method usage whose `ref_name` is `getX`/`isX`/`<fieldName>`. Setter calls
+  and constructor assignments are excluded. Test files are not counted. Each item: `config_key`, `normalized_key`,
+  `field_name`, `binding_type`, `owner_class`, `owner_qualified_name`, `file`, `line`, `getter_names`,
+  `field_prod_reads`, `getter_prod_calls`, `confidence: "medium"`,
+  `reason: "bound_but_no_getter_or_field_read"`, `confidence_reason` (prose) and `verify_commands`
+  (`git grep -n -w -F '<field>' -- '*.java'` and `git grep -n -E '(get|is)<Name>\s*\(' -- '*.java'`).
+- Top-level `summary { distinct_config_keys, bindings_total, configuration_properties_fields,
+  unbound_config_keys_total, unbound_config_keys_returned, bound_but_unread_fields_total,
+  bound_but_unread_fields_returned }`, plus `coverage` and `notice`. Both lists are shaped by the common output
+  protocol like any other tool (pagination, `detail: "compact"` truncation of `confidence_reason`/`coverage`,
+  `fields` projection). There is no separate export flag on this tool.
+- Limitations (stated in `coverage`): the unbound check does not understand `Binder`/whole-`Map`/whole-`List`
+  binding, `@ConfigurationPropertiesScan`/constructor binding, third-party auto-configurations, or keys assembled
+  from constants. `bound_but_unread_fields` only counts indexed production `exact` field reads and same-name getter
+  method usages; reflection, SpEL, templates, Lombok-generated method bodies and unindexed modules are invisible,
+  and `getter_prod_calls` is matched by name, not by receiver type. All items are `medium` confidence candidates:
+  confirm with `verify_commands` and runtime behaviour.
+
 ### Audit Cheat Sheet
 
 Always start with `index_status` (or `health`) and confirm `state` is not `empty`/`stale` and `indexing` is false.
@@ -581,9 +633,11 @@ If it is empty or stale, call `reindex` and poll. Then use the structural tools 
 | Which scheduled tasks exist? | `find_by_annotation` with `Scheduled` | tasks registered programmatically or via third-party jars |
 | What calls this method / what does it call? | `get_call_graph` (`callers` / `callees` / `both`) | `match_mode=loose_name_only`, `notice` present, or the edge relies on polymorphism, reflection, or callback timing; `coverage.complete` is always `false` |
 | Is this method/field/type used, and by which overload? | `find_references` (index format 4: `resolution` + `basis` + `scope`; use `symbol_id` for overloads) | `resolution: "ambiguous"` (it is not proof of usage), `evidence_mode: "code_references"` (legacy index), or the usage is reflection/dynamic |
-| Is this class/method unused? | `detect_dead_code`, `find_references`, `get_call_graph` | always for dynamic entry points (@Scheduled, @EventListener, reflection, config-driven wiring, Spring Data repositories); treat `uncertain` as undecided, not dead |
+| Is this class/method unused? | `detect_dead_code` (check `dead_code`, `uncertain`, `framework_usage`, `read_write_asymmetry`; read `prod_refs`/`test_refs`/`verify_commands`), `find_references`, `get_call_graph` | always for dynamic entry points; `framework_usage[]` means framework/reflective use was already seen (not dead); `usage_index_incomplete` means reindex first |
+| Is this component half-wired (readers exist but writer/producer is never called)? | `detect_dead_code` → `read_write_asymmetry[]` (`include_read_write_asymmetry: true`) | roles are heuristic (name + signature); confirm call sites with `verify_commands` and runtime/reflection paths |
 | Which Beans would be absent under config X? | `find_conditional_beans` with `config_overrides` | any Bean in `unknown` (especially `@ConditionalOnMissingBean`, `@Profile`, class-path checks) or outside the index (third-party auto-config) |
 | Where is this config key defined, bound and read? | `trace_config_key`, `find_config_bindings`, `search_config` | `config_entries`/`bindings` are empty or `coverage` lists a non-literal/indirect read pattern |
+| Which config keys are never consumed, or which bound fields are never read? | `audit_config_tree` (`unbound_config_keys`, `bound_but_unread_fields`) | constructor binding, SpEL/dynamic keys, reflective access, map/list element access, Lombok-generated callers |
 | Which Bean depends on which? | `get_bean_dependencies`, `get_bean_dependents`, `find_bean_sources` | constructor injection through interfaces / `@Lookup` / programmatic `getBean` calls |
 | Which tests cover this class? | `find_related_tests` | non-standard naming conventions |
 
@@ -595,11 +649,18 @@ Golden rule: **an empty structural result is a statement about the index, not ab
 
 Full indexing, incremental indexing, stale-file cleanup and `search_code` workspace text scans share one scope:
 built-in excluded directories (`target`, `build`, `.git`, `node_modules`, `.jindexer`, `.idea`), then `.gitignore`
-rules (root and nested `.gitignore`, `!` negations, anchored and directory-only rules, `.git/info/exclude`), then
-configured `exclude_patterns`. `include_patterns` only limits which files enter the index; it does not restrict the
-`search_code` text scan. Set `respect_gitignore: false` in `config.yaml` when gitignored directories (for example
-`innerdoc/` or generated modules) contain files you want indexed or searched. `search_code` echoes the effective
-scope in `search_scope`.
+rules (root and nested `.gitignore`, `!` negations, anchored and directory-only rules, `.git/info/exclude`), then the
+2.7.0 default parse-noise exclusions (`innerdoc/**`, `tmp/**`, `temp/**`, `.tmp/**`, applied together with the
+`.gitignore` layer while `respect_gitignore` is true; both the indexer and `search_code` workspace scans see them),
+then configured `exclude_patterns`. `include_patterns` only limits which files enter the index; it does not restrict
+the `search_code` text scan. `search_code` echoes the effective scope in `search_scope`.
+
+**Non-Java sources are opt-in (2.7.0).** By default only `.java` source files, config files (`.yml`/`.yaml`/
+`.properties`/`.env`) and `pom.xml`/`build.gradle`/`build.gradle.kts` are indexed. Kotlin/Scala/Shell scripts inside a
+Java repo (for example vendored shell helpers under `innerdoc/`) no longer enter the index and can no longer emit
+failed parse items that mark AST evidence as incomplete. Set `index_non_java_sources: true` in `config.yaml` to
+restore Kotlin/Scala/Shell indexing. Existing indexes keep previously indexed files until a full `reindex` cleans
+them up. `search_code` text scanning still covers any in-scope workspace file regardless of source type.
 
 - After changing `.gitignore`, run `reindex`: files that became ignored are removed from the index, and incremental
   indexing skips newly added out-of-scope files.
@@ -653,8 +714,11 @@ resolves "does this usage point at this symbol?" at query time via `UsageResolve
 
 `detect_dead_code` answers a narrower question than "is this dead?": **which symbols have no positive evidence of use
 in the indexed workspace?** It never claims that a symbol is confidently unused. Parameters: `limit` (default 50,
-clamped to 1–500), `offset`, `include_fields` (default `false`), `include_uncertain` (default `false`), `detail`,
-`fields`, `max_result_bytes`, and `project` in multi-project mode.
+clamped to 1–500), `offset`, `include_fields` (default `false`), `include_uncertain` (default `false`),
+`include_framework_usage` (default `false`), `include_read_write_asymmetry` (default `false`), `export` (boolean,
+default `false`: write the **complete untruncated** report to `.jindexer/exports/dead-code-<timestamp>.json`,
+independent of `limit`/`include_*`/`max_result_bytes`; the response adds `export { file, relative_path, bytes, lists,
+hint }`), `detail`, `fields`, `max_result_bytes`, and `project` in multi-project mode.
 
 The detector runs in two phases so a flat "no structural references" query can no longer produce thousands of
 candidates:
@@ -705,17 +769,59 @@ candidates:
      `warning`, and `coverage` states that AST usage evidence is incomplete. When this happens the detector
      invalidates the project's health cache so an immediately following `index_status` reflects the stale state. An empty
      `symbol_usages` table alone never triggers this gate.
+   - **Framework usage (2.7.0, separate list)** — evidence that a framework or the reflective runtime uses the symbol
+     is reported in **`framework_usage[]`** with `category: "framework_or_reflective_usage"` and `confidence: "high"`
+     (it is a positive framework-use finding, not a dead-code candidate) instead of remaining in
+     `dead_code[]`/`uncertain[]`. `reason` is one of `logback_reflection_setter` (a class referenced via
+     `class="…"` in a `logback*.xml` under the project — excluding `.git/target/build/out/dist/node_modules/.idea/
+     .jindexer/innerdoc` — and its `setX` methods), `injected_field` (`@Autowired`/`@Value`/`@Resource`/`@Inject`
+     fields), `record_accessor` (record component accessors), `jackson_accessor` (JavaBean accessors of a class
+     carrying any of the Jackson annotations in `DeadCodeDetector.JACKSON_ANNOTATIONS`: `@JsonCreator`,
+     `@JsonProperty`, `@JsonGetter`, `@JsonSetter`, `@JsonValue`, `@JsonAnyGetter`, …), `lombok_generated_accessor`
+     (JavaBean accessors of `@Data`/`@Getter`/`@Setter`/`@Builder`-style Lombok classes), `configuration_binding_accessor`
+     (setters in a `@ConfigurationProperties` class) and `persistence_accessor` (`@Entity`/`@Document`-style
+     accessors). `summary.framework_usage_total` gives the full count; expand with `include_framework_usage: true`.
+   - **Read/write asymmetry (2.7.0, separate list)** — `ReadWriteAsymmetryAnalyzer` classifies the methods of each
+     class by name and return type: `void` methods and names starting with `set/with/put/add/remove/delete/save/store/
+     cache/publish/emit/send/handle/process/update/insert/upsert/append/register/…` (full list `WRITE_PREFIXES`) are
+     **write-role**; other non-void methods (getters `get*/is*/has*`, `find*/query*/list*/load*/read*/count*/…` and
+     by default other returning methods) are **read-role**. Calls are production `CALL` usages that resolve with
+     `EXACT` to that method; self-calls and unresolved/ambiguous calls are not counted, test-file calls are counted
+     separately (`test_calls`). Classes that have both roles, at least one production read call, and **zero**
+     production write calls are listed in **`read_write_asymmetry[]`**: `class_name`, `qualified_name`, `file`,
+     `line`, `category: "read_write_asymmetry"`, `confidence: "medium"`, `reason:
+     "read_paths_called_but_write_paths_uncalled"`, `confidence_reason` (a prose explanation), `write_prod_calls`,
+     `read_prod_calls`, `write_test_calls`, `read_test_calls`, `write_methods`/`read_methods` (each `name`,
+     `qualified_name`, `line`, `method_kind` (`WRITE`/`READ`), `prod_calls`, `test_calls`, `prod_call_locations` up to
+     5) and `verify_commands`. This is a heuristic triage signal for half-wired components (reflection/framework
+     callbacks/unindexed modules are not counted); confirm with `verify_commands` and runtime behaviour. Expand with
+     `include_read_write_asymmetry: true`; full count in `summary.read_write_asymmetry_total`.
 
-- Output: `summary { total_candidates, uncertain_total, uncertain_by_reason, high_confidence, medium_confidence,
+- **Per-item shortcuts (2.7.0).** Every `dead_code[]`, `uncertain[]` and `framework_usage[]` item carries
+  `confidence_reason` (a prose explanation of why the symbol received its confidence) and `verify_commands`
+  (`git grep -n -F '<Name>'` and the same limited to `'*.java'`), and its `evidence` object carries `prod_refs`
+  (production `exact_usages + ambiguous_usages`), `test_refs` (`test_usages`) and `last_test` (a `"file:line"`
+  string of the first test-file usage sample, or `null`), alongside `exact_usages`, `ambiguous_usages`, `test_usages`,
+  `self_usages`, `annotation_string_mentions`, `unresolved_same_name_usages`, `resolution_bases` and
+  `sample_locations`. `used_only_by_tests` items therefore show `evidence.prod_refs: 0`,
+  `evidence.test_refs: N`, `evidence.last_test: "…"` directly — no manual `git grep` is needed to see why they are
+  not in `dead_code[]`. `read_write_asymmetry[]` items carry the call-count fields listed above instead of an
+  `evidence` object.
+- Output: `summary { total_candidates, uncertain_total, uncertain_by_reason, framework_usage_total, framework_usage_by_reason,
+  read_write_asymmetry_total, high_confidence, medium_confidence,
   scanned_symbols, java_unreferenced_symbols, include_fields, include_uncertain, uncertain_expanded, usages_indexed,
   unresolved_usages, external_usages, usage_status, usage_evidence_complete, ast_usage_version,
   ast_usage_expected_version, ast_usage_pending_files, returned, truncated }`, `dead_code[]`, optional `uncertain[]`,
+  optional `framework_usage[]`, optional `read_write_asymmetry[]`, optional `export { file, relative_path, bytes,
+  lists, hint }`,
   `excluded_by`, `text_scan { performed, files_scanned, files_unreadable, complete }`, `coverage`, a `notice` and
   (when evidence is incomplete) a `warning`. `usage_status` is one of `complete`, `indexing`, `ast_usage_missing`,
-  `ast_usage_version_mismatch`, `ast_usage_pending_files`. Each item carries
-  `name`, `qualified_name`, `kind`, `file`, `line`, `reason`, `confidence`, `category`, `text_occurrences`,
-  `resolution_bases`, `evidence { exact_usages, ambiguous_usages, test_usages, self_usages, annotation_string_mentions,
+  `ast_usage_version_mismatch`, `ast_usage_pending_files`. Each `dead_code`/`uncertain`/`framework_usage` item carries
+  `name`, `qualified_name`, `kind`, `file`, `line`, `reason`, `confidence`, `confidence_reason` (prose),
+  `category`, `text_occurrences`, `verify_commands`, `resolution_bases`, and `evidence { exact_usages,
+  ambiguous_usages, test_usages, prod_refs, test_refs, last_test, self_usages, annotation_string_mentions,
   unresolved_same_name_usages, resolution_bases, sample_locations }`, plus `is_field: true` for field candidates.
+  `read_write_asymmetry[]` items carry the fields listed in the asymmetry bullet above instead.
   `usages_indexed` is the number of AST usages considered, `unresolved_usages` the count of usages the resolver left
   unresolved, and `external_usages` the count treated as external/unresolvable-to-project code. On an index without
   `symbol_usages` the legacy `calls` table + stored references decide the positive evidence instead, and the
@@ -726,11 +832,16 @@ candidates:
   low-confidence clue, never as proof of use. When the index has `symbol_usages` but unresolved usages exist, coverage also reports that name-level
   evidence may be incomplete. The tool can only rule out usage that is visible to the index; it cannot prove a symbol
   is unused.
-- Pagination and folding: `dead_code` is paged first; `uncertain` is paged from the same `offset`/`limit` but only
-  expanded with `include_uncertain: true`. `summary.returned` is the number of `dead_code[]` candidates on this page,
+- Pagination and folding: `dead_code`, `uncertain`, `framework_usage` and `read_write_asymmetry` are all paged with
+  the same `offset`/`limit`; `uncertain` is only expanded with `include_uncertain: true`, `framework_usage` with
+  `include_framework_usage: true` and `read_write_asymmetry` with `include_read_write_asymmetry: true`.
+  `summary.returned` is the number of `dead_code[]` candidates on this page,
   `summary.truncated` counts `dead_code[]` candidates beyond this page, top-level `next_offset` is the next offset
-  (per-list offsets in `pagination.dead_code.next_offset` / `pagination.uncertain.next_offset`), and `total` stays
-  the full `dead_code[]` candidate count. Always confirm
+  (per-list offsets in `pagination.<list>.next_offset`), and `total` stays the full `dead_code[]` candidate count.
+  For bulk lists that would be truncated by the byte budget, pass `export: true`: the whole report (all four lists,
+  every item, no byte limit) is written to `.jindexer/exports/dead-code-<timestamp>.json` under the project root, and
+  the response's `export` block reports `file`, `relative_path`, `bytes`, per-list `lists` counts and a hint; the
+  normal paged response is still returned alongside it. Always confirm
   a proposed deletion with `find_references`, the call graph's `coverage`, a repo-wide `git grep` (including ignored
   files) and the runtime before removing code.
 
@@ -766,6 +877,9 @@ follow_symlinks: false
 
 # Follow .gitignore (root/nested .gitignore + .git/info/exclude) when indexing and scanning workspace text
 respect_gitignore: true
+
+# Index Kotlin/Scala/Shell sources too (default false: Java + config/build files only, avoids parse noise)
+index_non_java_sources: false
 
 # Include patterns (files to index)
 include_patterns:
@@ -856,6 +970,7 @@ the startup index for empty projects — explicit `reindex` calls and the HTTP c
 | `indexing_threads` | int | `4` | Number of indexing threads |
 | `auto_index_on_start` | bool | `true` | Start a background index job on MCP startup only when the index is empty. Overridable by `--auto-index-on-start` / `--no-auto-index-on-start` and `INDEXER_AUTO_INDEX_ON_START` |
 | `max_result_bytes` | int | `32768` | Default UTF-8 byte budget for list items in shaped MCP tool responses (clamped on load to `1024..524288`; must be an integer, otherwise config validation fails). A single call may override it via the `max_result_bytes` argument within the same range |
+| `index_non_java_sources` | bool | `false` | Index Kotlin/Scala/Shell source files in addition to Java, config files and build files. Default `false` avoids parse noise (e.g. vendored shell scripts under `innerdoc/`) marking AST evidence incomplete. Existing indexes need a full `reindex` to apply a change |
 | `max_file_size_kb` | int | `512` | Max file size to index (KB) |
 | `extract_javadoc` | bool | `false` | Extract Javadoc comments |
 | `follow_symlinks` | bool | `false` | Follow symbolic links |

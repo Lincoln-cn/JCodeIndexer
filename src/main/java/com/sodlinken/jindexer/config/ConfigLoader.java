@@ -310,6 +310,9 @@ public class ConfigLoader {
         if (map.containsKey("auto_index_on_start")) {
             config.setAutoIndexOnStart(toBool(map.get("auto_index_on_start"), true));
         }
+        if (map.containsKey("index_non_java_sources")) {
+            config.setIndexNonJavaSources(toBool(map.get("index_non_java_sources"), false));
+        }
 
         // 列表型工具响应的默认字节预算（调用参数 max_result_bytes 可单次覆盖）
         if (map.containsKey("max_result_bytes")) {

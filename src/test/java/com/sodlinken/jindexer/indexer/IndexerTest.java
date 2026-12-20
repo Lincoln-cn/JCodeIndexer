@@ -32,6 +32,7 @@ class IndexerTest {
         Config config = new Config();
         config.setProjectRoot(tempDir);
         config.setDataDir(tempDir.resolve(".jindexer"));
+        config.setIndexNonJavaSources(true); // 本类包含 Kotlin/Scala 解析测试
 
         db = new DatabaseManager(config.getDbPath());
         db.initialize();

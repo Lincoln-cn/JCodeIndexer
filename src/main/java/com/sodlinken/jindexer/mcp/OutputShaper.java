@@ -58,8 +58,9 @@ final class OutputShaper {
         single("find_config_bindings", "bindings", 20, 200);
         single("find_conditional_beans", "beans", 100, 200);
         multi("trace_config_key", List.of("config_entries", "bindings"), 50, 200);
+        multi("audit_config_tree", List.of("unbound_config_keys", "bound_but_unread_fields"), 50, 200);
         single("complexity_report", "methods", 50, 200);
-        multi("detect_dead_code", List.of("dead_code", "uncertain"), 50, 500);
+        multi("detect_dead_code", List.of("dead_code", "uncertain", "framework_usage", "read_write_asymmetry"), 50, 500);
         single("find_circular_deps", "cycles", 20, 200);
         single("find_related_tests", "related_tests", 10, 200);
         single("search_symbols", "symbols", 20, 200);

@@ -702,6 +702,17 @@ public class McpServer {
             "【配置键追踪】给定配置键，串联 YAML/Properties/.env 中的定义（config_entries）、@ConfigurationProperties 字段绑定与 @Value / Environment 读取点（bindings），输出 file:line。键名按 Spring relaxed binding 规范化后比较（camelCase 与 kebab-case 视为同一键），支持父键/子键前缀关联。覆盖范围：只含静态可解析的字面量；常量拼接、嵌套占位符、通过 java.util.Properties 或自定义封装读取的配置不在覆盖范围，空结果需结合 grep/运行态复核。",
             traceConfigParams));
 
+        // 21f. audit_config_tree（配置树静态审计：未被消费的键 / 已绑定但无人读取的字段）
+        Map<String, Object> auditConfigParams = new LinkedHashMap<>();
+        auditConfigParams.put("limit", Map.of("type", "integer", "description", "每类最大返回条数（默认 50，上限 200）", "default", 50));
+        if (multiProject) auditConfigParams.put("project", projectParam);
+        toolsArray.add(createTool("audit_config_tree",
+            "【配置树静态审计】补 trace_config_key 覆盖不到的两类“能设、能回显、没人读”问题："
+                + "unbound_config_keys = YAML/Properties/.env 中存在、但没有任何 @ConfigurationProperties 字段 / @Value / Environment 静态绑定消费的键（等价 NoUnboundElementsBindHandler 的静态版，但基于静态绑定表，不能感知 @ConfigurationPropertiesScan/第三方自动配置或自定义 Binder 消费）；"
+                + "bound_but_unread_fields = 已被 @ConfigurationProperties 绑定的字段，在生产代码里既没有结构化字段读取、也没有其 getter（含 Lombok 风格 getX/isX 名称）或 record 同名访问器的生产调用。"
+                + "只统计已索引生产源码（排除 /test/ 路径）；反射读取、SpEL、模板、未索引模块、继承字段与嵌套对象内部字段可能造成误报，条目置信度 medium，必须人工复核。",
+            auditConfigParams));
+
         // 27. complexity_report（复杂度分析）
         Map<String, Object> complexityParams = new LinkedHashMap<>();
         complexityParams.put("class_name", Map.of("type", "string", "description", "类名或限定名（如 UserService）"));
@@ -715,6 +726,7 @@ public class McpServer {
         Map<String, Object> deadCodeParams = new LinkedHashMap<>();
         deadCodeParams.put("limit", Map.of("type", "integer", "description", "最大返回条数（1-500）", "default", 50));
         deadCodeParams.put("include_fields", Map.of("type", "boolean", "description", "是否把字段也列为候选（默认 false：字段受序列化/依赖注入/反射影响最大，默认折叠）", "default", false));
+        deadCodeParams.put("export", Map.of("type", "boolean", "description", "是否把完整未截断的候选清单（dead_code/uncertain/framework_usage/read_write_asymmetry 全量）导出为项目 .jindexer/exports/ 下的 JSON 文件；默认 false。适合大结果被字节预算截断时一次性取全", "default", false));
         if (multiProject) deadCodeParams.put("project", projectParam);
         toolsArray.add(createTool("detect_dead_code",
             "【死代码候选检测】只返回未被否证的候选，绝不是“死代码清单”。索引格式 4 起证据来自 symbol_usages：AST 提取的方法/字段/类型用法在查询时按 receiver 声明类型、同类/父类成员、参数个数解析为 exact 或 ambiguous；"
@@ -859,6 +871,7 @@ public class McpServer {
                 case "find_config_bindings" -> callFindConfigBindings(callArgs);
                 case "find_conditional_beans" -> callFindConditionalBeans(callArgs);
                 case "trace_config_key" -> callTraceConfigKey(callArgs);
+                case "audit_config_tree" -> callAuditConfigTree(callArgs);
                 case "complexity_report" -> callComplexityReport(callArgs);
                 case "detect_dead_code" -> callDetectDeadCode(callArgs);
                 case "find_circular_deps" -> callFindCircularDeps(callArgs);
@@ -2305,6 +2318,195 @@ public class McpServer {
         return a.equals(b) || b.startsWith(a + ".") || a.startsWith(b + ".");
     }
 
+    /**
+     * 配置树静态审计（2.7.0）：
+     * 1) unbound_config_keys —— YAML/Properties/.env 中存在、但没有任何静态绑定消费的键；
+     * 2) bound_but_unread_fields —— @ConfigurationProperties 已绑定字段，但生产源码里没有字段读取，也没有 getter/访问器调用。
+     */
+    private Map<String, Object> callAuditConfigTree(JsonObject args) throws Exception {
+        ProjectContext ctx = resolveProject(args);
+        StorageService storage = ctx.storage();
+        String projectName = resolveProjectName(args);
+        int limit = args.has("limit") ? Math.max(1, args.get("limit").getAsInt()) : 50;
+
+        List<ConfigEntry> entries = storage.findAllConfigEntries();
+        List<ConfigBinding> bindings = storage.findAllConfigBindings();
+
+        // ---------- 1) 未被消费的配置键 ----------
+        List<String> bindingKeys = new ArrayList<>();
+        List<ConfigBinding> cpBindings = new ArrayList<>();
+        for (ConfigBinding b : bindings) {
+            String bKey = ConfigBindingExtractor.canonicalPropertyName(b.configKey() == null ? "" : b.configKey());
+            if ("ConfigurationProperties".equals(b.bindingType())) {
+                cpBindings.add(b);
+                if (!bKey.isEmpty()) {
+                    bindingKeys.add(bKey);
+                    if (b.fieldName() != null && !b.fieldName().isBlank()) {
+                        bindingKeys.add(ConfigBindingExtractor.canonicalPropertyName(
+                            bKey + "." + ConfigBindingExtractor.toKebabCase(b.fieldName())));
+                    }
+                }
+            } else if (!bKey.isEmpty()) {
+                bindingKeys.add(bKey);
+            }
+        }
+        // 按规范化键分组（.env 下划线键近似转换；同一键可能在多份 profile 配置里重复出现）
+        Map<String, List<ConfigEntry>> entriesByNorm = new LinkedHashMap<>();
+        for (ConfigEntry e : entries) {
+            if (e.key() == null || e.key().isBlank()) continue;
+            String nk;
+            if (e.configType() == ConfigEntry.ConfigType.ENV) {
+                nk = ConfigBindingExtractor.canonicalPropertyName(e.key().toLowerCase(Locale.ROOT).replace('_', '.'));
+            } else {
+                nk = ConfigBindingExtractor.canonicalPropertyName(e.key());
+            }
+            entriesByNorm.computeIfAbsent(nk, k -> new ArrayList<>()).add(e);
+        }
+
+        List<Map<String, Object>> unbound = new ArrayList<>();
+        int unboundTotal = 0;
+        for (Map.Entry<String, List<ConfigEntry>> en : entriesByNorm.entrySet()) {
+            String nk = en.getKey();
+            boolean consumed = false;
+            for (String bk : bindingKeys) {
+                // 方向性前缀：键本身被绑定，或该键是某个已绑定子键的父容器（如 app.jwt 是 app.jwt.enabled 的父键）
+                if (bk.equals(nk) || bk.startsWith(nk + ".")) {
+                    consumed = true;
+                    break;
+                }
+            }
+            if (consumed) continue;
+            unboundTotal++;
+            if (unbound.size() >= limit) continue;
+            ConfigEntry first = en.getValue().get(0);
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("key", first.key());
+            item.put("normalized_key", nk);
+            item.put("value", first.value());
+            item.put("config_type", first.configType().name());
+            item.put("file", first.filePath());
+            item.put("line", first.line());
+            List<String> locations = new ArrayList<>();
+            for (ConfigEntry e : en.getValue()) {
+                if (locations.size() >= 10) break;
+                locations.add(e.filePath() + ":" + e.line());
+            }
+            item.put("occurrences", en.getValue().size());
+            item.put("locations", locations);
+            item.put("confidence", "medium");
+            item.put("reason", "no_static_binding_consumer");
+            item.put("confidence_reason", "该键存在于配置源中，但没有任何 @ConfigurationProperties 字段、@Value 或 Environment 字面量读取匹配它；"
+                + "可能由 Binder、@ConfigurationPropertiesScan、第三方自动配置、Map/List 整体绑定或自定义 Properties 读取消费，需人工复核。");
+            item.put("verify_commands", List.of(
+                "git grep -n -F '" + shellQuoteEscape(first.key()) + "'",
+                "git grep -n -F '" + shellQuoteEscape(nk) + "' -- '*.java'"));
+            unbound.add(item);
+        }
+
+        // ---------- 2) 已绑定但无人读取的字段 ----------
+        List<Map<String, Object>> unread = new ArrayList<>();
+        int unreadTotal = 0;
+        if (!cpBindings.isEmpty()) {
+            List<Symbol> allSymbols = storage.listAllSymbols(Integer.MAX_VALUE);
+            List<com.sodlinken.jindexer.model.SymbolUsage> allUsages = storage.findAllSymbolUsages();
+            UsageResolver.Result resolved = new UsageResolver(allSymbols, allUsages).resolveAll();
+            Map<Long, Symbol> byId = new HashMap<>();
+            for (Symbol s : allSymbols) byId.put(s.id(), s);
+
+            for (ConfigBinding b : cpBindings) {
+                if (b.fieldName() == null || b.fieldName().isBlank()) continue;
+                Symbol owner = b.symbolId() > 0 ? byId.get(b.symbolId()) : null;
+                if (owner == null) {
+                    // symbolId 未命中时按 文件+行号+字段名 回退
+                    for (Symbol s : allSymbols) {
+                        if (s.kind() == Symbol.SymbolKind.FIELD && s.name().equals(b.fieldName())
+                                && s.filePath() != null && s.filePath().equals(b.filePath())
+                                && Math.abs(s.startLine() - b.startLine()) <= 2) { owner = s; break; }
+                    }
+                }
+                String ownerSimple = owner != null ? owner.name() : null;
+                String cap = b.fieldName().substring(0, 1).toUpperCase(Locale.ROOT) + b.fieldName().substring(1);
+                Set<String> getterNames = new LinkedHashSet<>();
+                getterNames.add("get" + cap);
+                getterNames.add("is" + cap);
+                getterNames.add(b.fieldName());
+                String setterName = "set" + cap;
+                String ownerClassSimple = ownerSimple;
+                if (owner != null && owner.qualifiedName() != null && owner.qualifiedName().contains(".")) {
+                    String q = owner.qualifiedName();
+                    ownerClassSimple = q.substring(q.lastIndexOf('.') + 1);
+                }
+
+                int fieldProdReads = 0;
+                if (owner != null) {
+                    for (UsageResolver.Resolved res : resolved.forSymbol(owner.id())) {
+                        if (res.kind() != UsageResolver.ResolutionKind.EXACT) continue;
+                        com.sodlinken.jindexer.model.SymbolUsage u = res.usage();
+                        if (!u.isFieldUsage()) continue;
+                        if (com.sodlinken.jindexer.analysis.ReadWriteAsymmetryAnalyzer.isTestPath(u.fromFile())) continue;
+                        String caller = u.callerSymbol();
+                        // 排除 getter/setter/构造器自身对字段的访问：setter 写入与绑定赋值不算“读取点”
+                        if (caller != null && (getterNames.stream().anyMatch(g -> caller.equals(g) || caller.endsWith("." + g))
+                                || caller.equals(setterName) || caller.endsWith("." + setterName)
+                                || caller.equals("<init>") || caller.endsWith(".<init>")
+                                || (ownerClassSimple != null && (caller.equals(ownerClassSimple) || caller.endsWith("." + ownerClassSimple))))) continue;
+                        fieldProdReads++;
+                    }
+                }
+                int getterProdCalls = 0;
+                for (com.sodlinken.jindexer.model.SymbolUsage u : allUsages) {
+                    if (!u.isMethodUsage()) continue;
+                    if (!getterNames.contains(u.refName())) continue;
+                    if (com.sodlinken.jindexer.analysis.ReadWriteAsymmetryAnalyzer.isTestPath(u.fromFile())) continue;
+                    getterProdCalls++;
+                }
+                if (fieldProdReads + getterProdCalls > 0) continue;
+                unreadTotal++;
+                if (unread.size() >= limit) continue;
+                Map<String, Object> item = new LinkedHashMap<>();
+                item.put("config_key", b.configKey());
+                item.put("normalized_key", ConfigBindingExtractor.canonicalPropertyName(b.configKey() == null ? "" : b.configKey()));
+                item.put("field_name", b.fieldName());
+                item.put("binding_type", b.bindingType());
+                item.put("owner_class", ownerSimple);
+                item.put("owner_qualified_name", owner != null && owner.qualifiedName() != null ? owner.qualifiedName() : ownerSimple);
+                item.put("file", b.filePath());
+                item.put("line", b.startLine());
+                item.put("getter_names", getterNames);
+                item.put("field_prod_reads", fieldProdReads);
+                item.put("getter_prod_calls", getterProdCalls);
+                item.put("confidence", "medium");
+                item.put("reason", "bound_but_no_getter_or_field_read");
+                item.put("confidence_reason", "该字段由 @ConfigurationProperties 绑定，但已索引生产源码中既没有字段读取，也没有 getter/record 访问器调用；"
+                    + "可能被反射、SpEL、模板、Lombok @Data 生成的 equals/hashCode/toString、MapStruct 或未索引模块读取，需人工复核。");
+                item.put("verify_commands", List.of(
+                    "git grep -n -w -F '" + shellQuoteEscape(b.fieldName()) + "' -- '*.java'",
+                    "git grep -n -E '" + shellQuoteEscape("(get|is)" + cap.substring(1) + "\\s*\\(") + "' -- '*.java'"));
+                unread.add(item);
+            }
+        }
+
+        Map<String, Object> summary = new LinkedHashMap<>();
+        summary.put("distinct_config_keys", entriesByNorm.size());
+        summary.put("bindings_total", bindings.size());
+        summary.put("configuration_properties_fields", cpBindings.size());
+        summary.put("unbound_config_keys_total", unboundTotal);
+        summary.put("unbound_config_keys_returned", unbound.size());
+        summary.put("bound_but_unread_fields_total", unreadTotal);
+        summary.put("bound_but_unread_fields_returned", unread.size());
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("project", projectName);
+        out.put("summary", summary);
+        out.put("unbound_config_keys", unbound);
+        out.put("bound_but_unread_fields", unread);
+        out.put("coverage", "静态审计：unbound 依据索引内配置条目与静态绑定表（@ConfigurationProperties 字段、@Value(\"${key}\")、Environment 字面量读取），"
+            + "不感知 Binder/Map 整体绑定、@ConfigurationPropertiesScan、第三方自动配置与常量拼接的键；bound_but_unread 只统计已索引生产源码的精确字段读取与 getter/访问器按名调用，"
+            + "不能覆盖反射、SpEL、模板、Lombok 生成方法内部使用或未索引模块。所有条目为 medium 置信候选，请先确认索引新鲜度并用 verify_commands 复核。");
+        out.put("notice", "配置审计结果是静态候选而非证明：无绑定消费的键可能被框架/自定义代码消费；已绑定但零读取的字段可能是刻意保留的回显/元数据或由自动生成方法使用。");
+        return out;
+    }
+
     private Map<String, Object> callComplexityReport(JsonObject args) throws Exception {
         ProjectContext ctx = resolveProject(args);
         StorageService storage = ctx.storage();
@@ -2405,6 +2607,8 @@ public class McpServer {
             && args.get("include_fields").getAsBoolean();
         boolean includeUncertain = args.has("include_uncertain") && !args.get("include_uncertain").isJsonNull()
             && args.get("include_uncertain").getAsBoolean();
+        boolean export = args.has("export") && !args.get("export").isJsonNull()
+            && args.get("export").getAsBoolean();
 
         var detector = new com.sodlinken.jindexer.analysis.DeadCodeDetector(storage, ctx.config().getProjectRoot());
         boolean indexing = isProjectIndexing(projectName, ctx);
@@ -2420,6 +2624,14 @@ public class McpServer {
         int highCount = (int) candidates.stream().filter(d -> DeadCodeDetector.CONFIDENCE_HIGH.equals(d.confidence())).count();
         int mediumCount = candidates.size() - highCount;
         int uncertainTotal = report.uncertain() == null ? 0 : report.uncertain().size();
+        List<com.sodlinken.jindexer.analysis.DeadCodeDetector.DeadCodeInfo> frameworkUsage =
+            report.frameworkUsage() == null ? List.of() : report.frameworkUsage();
+
+        // 读写不对称：按类统计生产调用中读取型方法与写入型方法的调用情况（只计 AST 精确解析到方法的调用）
+        List<Symbol> allSymbolsForAsymmetry = storage.listAllSymbols(Integer.MAX_VALUE);
+        UsageResolver.Result usageForAsymmetry = new UsageResolver(allSymbolsForAsymmetry, storage.findAllSymbolUsages()).resolveAll();
+        List<com.sodlinken.jindexer.analysis.ReadWriteAsymmetryAnalyzer.Component> asymmetry =
+            com.sodlinken.jindexer.analysis.ReadWriteAsymmetryAnalyzer.analyze(allSymbolsForAsymmetry, usageForAsymmetry);
 
         Map<String, Object> summary = new LinkedHashMap<>();
         summary.put("total_candidates", report.candidateCount());
@@ -2432,6 +2644,11 @@ public class McpServer {
         summary.put("uncertain_total", uncertainTotal);
         summary.put("uncertain_expanded", includeUncertain);
         summary.put("uncertain_by_reason", report.uncertainByReason() == null ? Map.of() : report.uncertainByReason());
+        summary.put("framework_usage_total", frameworkUsage.size());
+        summary.put("framework_usage_by_reason", frameworkUsage.stream().collect(java.util.stream.Collectors.groupingBy(
+            com.sodlinken.jindexer.analysis.DeadCodeDetector.DeadCodeInfo::reason,
+            LinkedHashMap::new, java.util.stream.Collectors.counting())));
+        summary.put("read_write_asymmetry_total", asymmetry.size());
         summary.put("scanned_symbols", report.scannedSymbols());
         summary.put("java_unreferenced_symbols", report.javaUnreferencedSymbols());
         summary.put("usages_indexed", report.usagesIndexed());
@@ -2451,9 +2668,12 @@ public class McpServer {
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("project", projectName);
+        out.put("evidence_mode", report.usagesIndexed() > 0 ? "symbol_usages" : "legacy_fallback");
         out.put("summary", summary);
         out.put("dead_code", candidates.stream().map(this::deadCodeItem).toList());
         if (includeUncertain) out.put("uncertain", report.uncertain().stream().map(this::deadCodeItem).toList());
+        out.put("framework_usage", frameworkUsage.stream().map(this::deadCodeItem).toList());
+        out.put("read_write_asymmetry", asymmetry.stream().map(this::asymmetryItem).toList());
         out.put("total", report.candidateCount());
         out.put("excluded_by", report.excludedBy());
         out.put("text_scan", textScan);
@@ -2474,8 +2694,110 @@ public class McpServer {
                 + "请先查看 index_status 并完成 reindex/修复解析错误后再重新评估。");
         }
         out.put("notice", "detect_dead_code 返回的是启发式候选，不是确定性结论：high/medium 仅表示在已索引源码中没有找到足以证明仍在使用的证据；"
-            + "证据不足的符号单列在 uncertain（默认折叠，include_uncertain=true 展开）；注解字符串（SpEL/EL/类名等）中的同名标识符只作为低置信线索 annotation_string_mention，不计入 text_occurrences。反射求值、动态代理、模板、跨模块未索引调用方无法覆盖，删除前必须人工复核。");
+            + "证据不足的符号单列在 uncertain（默认折叠，include_uncertain=true 展开）；被 Logback XML 反射 setter、@Autowired 字段、record/Lombok 访问器、Jackson 访问器、@ConfigurationProperties 绑定 setter 等框架机制使用的成员单列为 framework_usage（category=framework_or_reflective_usage，不计入 dead_code/medium）；"
+            + "read_write_asymmetry 列出“读取型方法有生产调用、写入型方法生产调用为 0”的半接线组件。dead_code/uncertain/framework_usage 的每一项在 evidence 内附 prod_refs/test_refs/last_test，并附 confidence_reason 与 verify_commands（git grep 核实命令）。"
+            + "注解字符串（SpEL/EL/类名等）中的同名标识符只作为低置信线索 annotation_string_mention，不计入 text_occurrences。反射求值、动态代理、模板、跨模块未索引调用方无法覆盖，删除前必须人工复核。");
+        if (export) {
+            Map<String, Object> exportResult = writeDeadCodeExport(projectName, ctx, report, asymmetry, frameworkUsage, includeFields);
+            if (exportResult != null) out.put("export", exportResult);
+        }
         return out;
+    }
+
+    /** 把 detect_dead_code 的完整未截断结果写到 <projectRoot>/.jindexer/exports/ 下。 */
+    private Map<String, Object> writeDeadCodeExport(String projectName, ProjectContext ctx,
+                                                    com.sodlinken.jindexer.analysis.DeadCodeDetector.Report report,
+                                                    List<com.sodlinken.jindexer.analysis.ReadWriteAsymmetryAnalyzer.Component> asymmetry,
+                                                    List<com.sodlinken.jindexer.analysis.DeadCodeDetector.DeadCodeInfo> frameworkUsage,
+                                                    boolean includeFields) {
+        try {
+            Path root = ctx.config().getProjectRoot();
+            Path dir = root.resolve(".jindexer").resolve("exports");
+            Files.createDirectories(dir);
+            String ts = java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss-SSS"));
+            Path file = dir.resolve("dead-code-" + ts + ".json");
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("project", projectName);
+            payload.put("project_root", root.toString());
+            payload.put("exported_at", java.time.OffsetDateTime.now().toString());
+            payload.put("include_fields", includeFields);
+            payload.put("summary", Map.of(
+                "scanned_symbols", report.scannedSymbols(),
+                "java_unreferenced_symbols", report.javaUnreferencedSymbols(),
+                "usage_status", report.usageStatus(),
+                "usage_evidence_complete", report.usageEvidenceComplete(),
+                "dead_code_total", report.candidateCount(),
+                "uncertain_total", report.uncertain() == null ? 0 : report.uncertain().size(),
+                "framework_usage_total", frameworkUsage.size(),
+                "read_write_asymmetry_total", asymmetry.size()));
+            payload.put("usage_status", report.usageStatus());
+            payload.put("totals", Map.of(
+                "dead_code", report.candidateCount(),
+                "uncertain", report.uncertain() == null ? 0 : report.uncertain().size(),
+                "framework_usage", frameworkUsage.size(),
+                "read_write_asymmetry", asymmetry.size()));
+            payload.put("dead_code", (report.candidates() == null ? List.<com.sodlinken.jindexer.analysis.DeadCodeDetector.DeadCodeInfo>of() : report.candidates())
+                .stream().map(this::deadCodeItem).toList());
+            payload.put("uncertain", (report.uncertain() == null ? List.<com.sodlinken.jindexer.analysis.DeadCodeDetector.DeadCodeInfo>of() : report.uncertain())
+                .stream().map(this::deadCodeItem).toList());
+            payload.put("framework_usage", frameworkUsage.stream().map(this::deadCodeItem).toList());
+            payload.put("read_write_asymmetry", asymmetry.stream().map(this::asymmetryItem).toList());
+            payload.put("excluded_by", report.excludedBy());
+            byte[] bytes = gson.toJson(payload).getBytes(StandardCharsets.UTF_8);
+            Files.write(file, bytes);
+            Map<String, Object> meta = new LinkedHashMap<>();
+            meta.put("file", file.toString());
+            meta.put("relative_path", ".jindexer/exports/" + file.getFileName());
+            meta.put("bytes", bytes.length);
+            meta.put("lists", Map.of(
+                "dead_code", report.candidateCount(),
+                "uncertain", report.uncertain() == null ? 0 : report.uncertain().size(),
+                "framework_usage", frameworkUsage.size(),
+                "read_write_asymmetry", asymmetry.size()));
+            meta.put("hint", "完整清单已写入文件（不受 max_result_bytes 与分页限制）；可用 jq/python 读取对应数组，或分页 offset/next_offset 继续取。");
+            return meta;
+        } catch (Exception e) {
+            log.warn("导出完整候选清单失败", e);
+            return Map.of("error", "export_failed: " + e.getMessage());
+        }
+    }
+
+    private Map<String, Object> asymmetryItem(com.sodlinken.jindexer.analysis.ReadWriteAsymmetryAnalyzer.Component c) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("class_name", c.className());
+        m.put("qualified_name", c.qualifiedName());
+        m.put("file", c.filePath());
+        m.put("line", c.startLine());
+        m.put("category", "read_write_asymmetry");
+        m.put("confidence", c.confidence());
+        m.put("confidence_reason", c.note());
+        m.put("reason", c.reason());
+        m.put("write_prod_calls", c.writeProdCalls());
+        m.put("read_prod_calls", c.readProdCalls());
+        m.put("write_test_calls", c.writeTestCalls());
+        m.put("read_test_calls", c.readTestCalls());
+        m.put("write_methods", c.writeMethods().stream().map(s -> methodStatItem(s)).toList());
+        m.put("read_methods", c.readMethods().stream().map(s -> methodStatItem(s)).toList());
+        m.put("verify_commands", List.of(
+            "git grep -n -F '" + shellQuoteEscape(c.className()) + "'",
+            "git grep -n -F '" + shellQuoteEscape(c.className()) + "' -- '*Test.java'"));
+        return m;
+    }
+
+    private Map<String, Object> methodStatItem(com.sodlinken.jindexer.analysis.ReadWriteAsymmetryAnalyzer.MethodStat s) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("name", s.name());
+        m.put("qualified_name", s.qualifiedName());
+        m.put("line", s.line());
+        m.put("method_kind", s.methodKind());
+        m.put("prod_calls", s.prodCalls());
+        m.put("test_calls", s.testCalls());
+        m.put("prod_call_locations", s.prodLocations());
+        return m;
+    }
+
+    private static String shellQuoteEscape(String s) {
+        return s == null ? "" : s.replace("'", "'\\''");
     }
 
     private Map<String, Object> deadCodeItem(com.sodlinken.jindexer.analysis.DeadCodeDetector.DeadCodeInfo d) {
@@ -2494,6 +2816,18 @@ public class McpServer {
         evidence.put("exact_usages", d.exactUsages());
         evidence.put("ambiguous_usages", d.ambiguousUsages());
         evidence.put("test_usages", d.testUsages());
+        evidence.put("prod_refs", d.exactUsages() + d.ambiguousUsages());
+        evidence.put("test_refs", d.testUsages());
+        String lastTest = null;
+        if (d.sampleLocations() != null) {
+            for (String loc : d.sampleLocations()) {
+                String p = loc == null ? "" : loc;
+                int idx = p.indexOf(':');
+                String file = idx > 0 ? p.substring(0, idx) : p;
+                if (com.sodlinken.jindexer.analysis.ReadWriteAsymmetryAnalyzer.isTestPath(file)) { lastTest = p; break; }
+            }
+        }
+        evidence.put("last_test", lastTest);
         evidence.put("self_usages", d.selfUsages());
         evidence.put("annotation_string_mentions", d.annotationStringMentions());
         evidence.put("unresolved_same_name_usages", d.unresolvedSameNameUsages());
@@ -2501,7 +2835,48 @@ public class McpServer {
         evidence.put("sample_locations", d.sampleLocations() == null ? List.of() : d.sampleLocations());
         m.put("evidence", evidence);
         m.put("resolution_bases", d.resolutionBases() == null ? List.of() : d.resolutionBases());
+        m.put("confidence_reason", confidenceReason(d.reason(), d.confidence()));
+        m.put("verify_commands", List.of(
+            "git grep -n -F '" + shellQuoteEscape(d.name()) + "'",
+            "git grep -n -F '" + shellQuoteEscape(d.name()) + "' -- '*.java'"));
         return m;
+    }
+
+    private static String confidenceReason(String reason, String confidence) {
+        String r = reason == null ? "" : reason;
+        return switch (r) {
+            case "public_api_no_internal_usage" ->
+                "符号为 public/protected，可能是对外 API、跨模块调用方或反射入口；仅在已索引生产源码内没有找到精确或歧义证据，因此最高只能给 medium。";
+            case "no_usage_evidence" ->
+                "非对外可见的 private/包级成员，且文本扫描完整、零结构化引用/测试引用/词法提及；仍不覆盖反射、动态代理与未索引模块，因此是候选而非证明。";
+            case "ambiguous_usage" ->
+                "存在名称级或 receiver 类型不明确的 AST 用法，无法确认目标就是本符号；按“不把歧义当使用证明”降为低置信不确定。";
+            case "used_only_by_tests" ->
+                "只有测试源码中的精确用法，生产代码零引用；可能是测试专用 helper，也可能是生产接线缺失。";
+            case "text_mention_only" ->
+                "生产源码中除注释/字符串/声明外仍出现同名标识符，但无可解析的结构化用法；可能是日志、反射或模板中的动态使用。";
+            case "self_reference_only" ->
+                "只被自身（同符号递归/同类内部）引用，没有外部生产调用方。";
+            case "usage_index_incomplete" ->
+                "AST 用法证据不完整（索引更新中、版本不匹配或解析待重试），因此所有零证据候选都降级为 uncertain，不能给出确定性结论。";
+            case "annotation_string_mention" ->
+                "仅在注解实参字符串（SpEL/EL/类名等）中出现同名标识符，无可解析的结构化用法；可能是动态求值入口。";
+            case "injected_field" -> "字段带 @Autowired/@Value/@Resource 等注入注解，由框架运行时注入，不是死代码。";
+            case "record_accessor" -> "record 组件由编译器生成/按名反射访问的访问器，属于 record/Jackson 框架使用面。";
+            case "record_method" -> "record 组件方法，可能被序列化/记录式访问使用。";
+            case "lombok_generated_accessor" -> "Lombok 类上的 JavaBean 访问器由注解处理器生成或被框架/Jackson 反射调用。";
+            case "lombok_class_method" -> "Lombok 注解类的方法，可能由生成的 builder/日志/委托调用。";
+            case "configuration_binding_accessor" -> "@ConfigurationProperties 类的 setter 由 Spring Boot 配置绑定反射调用。";
+            case "configuration_bound_class_method" -> "@ConfigurationProperties 类的方法，可能被绑定/元数据/验证框架使用。";
+            case "persistence_accessor" -> "@Entity/@Document 等持久化类的访问器由 JPA/Jackson 等反射调用。";
+            case "logback_reflection_setter" -> "类出现在 logback*.xml 中，其 set* 方法由 Logback 通过反射注入配置，不是死代码。";
+            case "jackson_accessor" -> "类带 Jackson 注解，其 JavaBean 访问器由 Jackson 序列化/反序列化反射调用。";
+            case "framework_entrypoint" -> "带 @Bean/@Scheduled/@EventListener/@RequestMapping 等框架入口注解，由框架回调。";
+            case "explicit_used_by_annotation_attribute" -> "被其它符号的注解属性按名字引用。";
+            case "implicit_stream_or_optional_method_reference" -> "作为方法引用在源码中出现。";
+            case "used_by_config_or_route_metadata" -> "被配置/路由等元数据引用。";
+            default -> "置信度=" + confidence + "，原因=" + r + "；基于已索引生产源码的静态证据，需结合 verify_commands 人工复核。";
+        };
     }
 
     private Map<String, Object> callFindCircularDeps(JsonObject args) throws Exception {
@@ -2615,12 +2990,17 @@ public class McpServer {
                     log.warn("后台索引项目 '{}' 报告错误: {}", projectName, message);
                 }
             });
+            // 先让健康度缓存失效，再把任务标记为 succeeded，避免状态轮询在成功瞬间读到索引中的旧缓存快照。
+            IndexHealthAssessor successAssessor = healthAssessors.get(projectName);
+            if (successAssessor != null) successAssessor.invalidate();
             job.succeed(result);
             log.info("后台索引任务完成 job_id={} project={} files={} symbols={} duration_ms={}",
                 job.jobId(), projectName, result.totalFiles(), result.symbolCount(), System.currentTimeMillis() - job.startedAt());
         } catch (Throwable e) {
             String message = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
             log.error("后台索引任务失败 job_id={} project={}: {}", job.jobId(), projectName, message, e);
+            IndexHealthAssessor failureAssessor = healthAssessors.get(projectName);
+            if (failureAssessor != null) failureAssessor.invalidate();
             job.markFailed(message);
         } finally {
             activeJobsByProject.remove(projectName, job);
@@ -2650,13 +3030,13 @@ public class McpServer {
         try {
             boolean indexing = isProjectIndexing(projectName, ctx);
             Map<String, Object> health = assessor.assess(indexing);
-            if (!assessor.needsNotice(health)) return result;
-
             Map<String, Object> copy = new LinkedHashMap<>();
             for (var entry : raw.entrySet()) {
                 copy.put(String.valueOf(entry.getKey()), entry.getValue());
             }
-            copy.put("index_notice", buildIndexNotice(health, indexing));
+            // 无论是否新鲜，都附上一行“索引对应提交 vs 当前 HEAD”，让调用方在结果里一眼识别过期风险。
+            copy.put("index_commit_line", indexCommitLine(health));
+            if (assessor.needsNotice(health)) copy.put("index_notice", buildIndexNotice(health, indexing));
             return copy;
         } catch (Exception e) {
             // 健康度评估失败不能影响查询结果本身
@@ -2680,8 +3060,42 @@ public class McpServer {
         notice.put("ast_usage_version", health.get("ast_usage_version"));
         notice.put("ast_usage_complete", health.get("ast_usage_complete"));
         notice.put("ast_usage_pending_files", health.get("ast_usage_pending_files"));
+        notice.put("index_worktree_digest", health.get("index_worktree_digest"));
+        notice.put("current_worktree_digest", health.get("current_worktree_digest"));
+        notice.put("indexed_worktree_dirty_files", health.get("indexed_worktree_dirty_files"));
+        notice.put("current_worktree_dirty_files", health.get("current_worktree_dirty_files"));
+        notice.put("index_commit_line", indexCommitLine(health));
         notice.put("message", noticeMessage(health, indexing));
         return notice;
+    }
+
+    /**
+     * 单行索引新鲜度摘要：索引对应提交/脏文件摘要 vs 当前 HEAD/工作区摘要。
+     * 始终可用于工具结果，不依赖索引是否 stale。
+     */
+    private static String indexCommitLine(Map<String, Object> health) {
+        String indexed = shortShaOf(health.get("last_indexed_commit"));
+        String head = shortShaOf(health.get("head_commit"));
+        String indexedDigest = health.get("index_worktree_digest") == null ? null : String.valueOf(health.get("index_worktree_digest"));
+        String currentDigest = health.get("current_worktree_digest") == null ? null : String.valueOf(health.get("current_worktree_digest"));
+        Object indexedDirty = health.get("indexed_worktree_dirty_files");
+        Object currentDirty = health.get("current_worktree_dirty_files");
+        String indexedPart = indexedDigest == null ? "脏摘要未知" : "脏文件 " + (indexedDirty == null ? "?" : indexedDirty) + " 个/摘要 " + indexedDigest;
+        String currentPart = currentDigest == null ? "脏摘要未知" : "脏文件 " + (currentDirty == null ? "?" : currentDirty) + " 个/摘要 " + currentDigest;
+        String line = "索引对应提交 " + (indexed == null ? "未知" : indexed) + "（" + indexedPart + "） vs 当前 HEAD "
+            + (head == null ? "未知" : head) + "（" + currentPart + "）";
+        String state = String.valueOf(health.get("state"));
+        boolean indexing = Boolean.TRUE.equals(health.get("indexing"));
+        if (indexing) line += " —— 后台索引中";
+        else if (!"fresh".equals(state)) line += " —— 索引状态 " + state + "，请先调用 reindex 重建索引";
+        return line;
+    }
+
+    private static String shortShaOf(Object sha) {
+        if (sha == null) return null;
+        String s = String.valueOf(sha);
+        if (s.isBlank()) return null;
+        return s.length() > 8 ? s.substring(0, 8) : s;
     }
 
     private String noticeMessage(Map<String, Object> health, boolean indexing) {
@@ -2717,6 +3131,11 @@ public class McpServer {
         target.put("ast_usage_version", health.get("ast_usage_version"));
         target.put("ast_usage_complete", health.get("ast_usage_complete"));
         target.put("ast_usage_pending_files", health.get("ast_usage_pending_files"));
+        target.put("index_worktree_digest", health.get("index_worktree_digest"));
+        target.put("current_worktree_digest", health.get("current_worktree_digest"));
+        target.put("indexed_worktree_dirty_files", health.get("indexed_worktree_dirty_files"));
+        target.put("current_worktree_dirty_files", health.get("current_worktree_dirty_files"));
+        target.put("index_commit_line", indexCommitLine(health));
         target.put("notice", noticeMessage(health, indexing));
         if (assessor.needsNotice(health)) {
             target.put("index_notice", buildIndexNotice(health, indexing));
@@ -2782,6 +3201,11 @@ public class McpServer {
         out.put("ast_usage_complete", health.get("ast_usage_complete"));
         out.put("ast_usage_pending_files", health.get("ast_usage_pending_files"));
         out.put("ast_usage_pending_sample", health.get("ast_usage_pending_sample"));
+        out.put("index_worktree_digest", health.get("index_worktree_digest"));
+        out.put("current_worktree_digest", health.get("current_worktree_digest"));
+        out.put("indexed_worktree_dirty_files", health.get("indexed_worktree_dirty_files"));
+        out.put("current_worktree_dirty_files", health.get("current_worktree_dirty_files"));
+        out.put("index_commit_line", indexCommitLine(health));
         out.put("notice", health.get("message"));
         out.put("health", health);
 

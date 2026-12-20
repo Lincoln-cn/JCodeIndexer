@@ -102,6 +102,10 @@ public final class IndexHealthAssessor {
             error.put("ast_usage_complete", false);
             error.put("ast_usage_pending_files", null);
             error.put("ast_usage_pending_sample", List.of());
+            error.put("index_worktree_digest", null);
+            error.put("current_worktree_digest", null);
+            error.put("indexed_worktree_dirty_files", null);
+            error.put("current_worktree_dirty_files", null);
             error.put("detection", "error");
             error.put("message", "无法评估索引新鲜度: " + e.getMessage());
             return error;
@@ -136,6 +140,10 @@ public final class IndexHealthAssessor {
             out.put("ast_usage_complete", false);
             out.put("ast_usage_pending_files", null);
             out.put("ast_usage_pending_sample", List.of());
+            out.put("index_worktree_digest", null);
+            out.put("current_worktree_digest", null);
+            out.put("indexed_worktree_dirty_files", null);
+            out.put("current_worktree_dirty_files", null);
             out.put("detection", "config_error");
             out.put("message", "扫描范围配置非法：" + e.getMessage()
                 + "。当前沿用上一次有效配置；修正配置后再重建索引，此期间索引结果可能不可信。");
@@ -164,11 +172,21 @@ public final class IndexHealthAssessor {
             }
         }
         boolean astUsageComplete = Indexer.AST_USAGE_VERSION.equals(astUsageVersion) && astUsagePending.isEmpty();
+        String storedDirtyDigest = storage.getIndexMetadata(Indexer.META_WORKTREE_DIGEST).orElse(null);
+        if (storedDirtyDigest != null && storedDirtyDigest.isBlank()) storedDirtyDigest = null;
+        Long storedDirtyCount = parseLong(storage.getIndexMetadata(Indexer.META_WORKTREE_DIRTY_FILES).orElse(null));
 
         ProjectScope scope = ProjectScope.forIndex(root, config);
         String currentScopeFingerprint = scope.fingerprint();
 
         String head = GitInfo.headCommit(root).orElse(null);
+        // 非 git 项目或空索引不做 git status 全量扫描：控制面 /status 轮询有 5s 超时，
+        // 首轮索引进行中数据库连接被写线程占用，额外启动一次 git status 会把状态请求推到超时边缘；
+        // 空索引本就没有可用的脏摘要，等索引完成后（缓存失效重算）再记录即可。
+        List<String> currentDirtyEntries = (head == null || (symbols == 0 && files == 0))
+            ? null : GitInfo.worktreeDirtyEntries(root);
+        String currentDirtyDigest = GitInfo.worktreeDigest(currentDirtyEntries);
+        Integer currentDirtyCount = currentDirtyEntries == null ? null : currentDirtyEntries.size();
 
         out.put("state", "fresh");
         out.put("symbols", symbols);
@@ -190,6 +208,10 @@ public final class IndexHealthAssessor {
         out.put("ast_usage_pending_files", astUsagePending.size());
         out.put("ast_usage_pending_sample", astUsagePending.size() > MAX_CHANGED_SAMPLE
             ? new ArrayList<>(astUsagePending.subList(0, MAX_CHANGED_SAMPLE)) : astUsagePending);
+        out.put("index_worktree_digest", storedDirtyDigest);
+        out.put("current_worktree_digest", currentDirtyDigest);
+        out.put("indexed_worktree_dirty_files", storedDirtyCount);
+        out.put("current_worktree_dirty_files", currentDirtyCount);
         out.put("detection", "mtime");
         out.put("message", "");
 
@@ -264,6 +286,8 @@ public final class IndexHealthAssessor {
 
         // 4. git HEAD 与记录的提交不同 → 落后于 HEAD
         boolean behindHead = lastCommit != null && head != null && !lastCommit.equals(head);
+        boolean dirtyDigestChanged = storedDirtyDigest != null && currentDirtyDigest != null
+            && !storedDirtyDigest.equals(currentDirtyDigest);
         boolean gitDiffUnavailable = false;
         LinkedHashSet<String> changed = new LinkedHashSet<>();
         if (behindHead) {
@@ -277,7 +301,7 @@ public final class IndexHealthAssessor {
                 }
             }
         }
-        out.put("detection", lastCommit != null ? "git_commit_and_mtime" : "mtime");
+        out.put("detection", behindHead || dirtyDigestChanged ? "git_commit_and_mtime" : (lastCommit != null ? "git_commit_and_mtime" : "mtime"));
 
         // 5. 工作区：上次索引完成之后修改过的、被索引支持的文件（mtime 比较）
         List<String> newer = recentlyModified(root, lastAtIndexedMs, scope);
@@ -297,11 +321,17 @@ public final class IndexHealthAssessor {
         out.put("changed_paths_sample", allChanged.size() > MAX_CHANGED_SAMPLE
             ? new ArrayList<>(allChanged.subList(0, MAX_CHANGED_SAMPLE)) : allChanged);
 
-        if (behindHead && !allChanged.isEmpty()) {
+        if (behindHead) {
             out.put("state", "stale");
             out.put("message", "索引落后于 git HEAD：已记录的提交 " + shortSha(lastCommit) + " 与当前 HEAD "
                 + shortSha(head) + " 不同，共有 " + allChanged.size()
-                + " 个索引相关文件发生变化。结果可能不完整或已过期，请调用 reindex 更新。");
+                + " 个索引相关文件发生变化（切分支/合并后常见）。结果可能不完整或已过期，请调用 reindex 重建索引。");
+        } else if (dirtyDigestChanged) {
+            out.put("state", "stale");
+            out.put("detection", "worktree_changed");
+            out.put("message", "索引记录的工作区脏文件摘要（" + storedDirtyDigest + "，建索引时 " + storedDirtyCount
+                + " 个脏文件）与当前（" + currentDirtyDigest + "，" + currentDirtyCount
+                + " 个脏文件）不同：未提交、暂存或切换分支产生的工作区改动可能尚未进入索引。结果可能不完整，请调用 reindex 重建。");
         } else if (!allChanged.isEmpty()) {
             out.put("state", "stale");
             out.put("message", "上次索引完成（" + Instant.ofEpochMilli(lastAtIndexedMs) + "）之后，有 "

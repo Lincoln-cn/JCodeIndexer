@@ -33,6 +33,7 @@ class McpScalaIntegrationTest {
         Config config = new Config();
         config.setProjectRoot(tempDir);
         config.setDataDir(tempDir.resolve(".jindexer"));
+        config.setIndexNonJavaSources(true);
 
         db = new DatabaseManager(config.getDbPath());
         db.initialize();

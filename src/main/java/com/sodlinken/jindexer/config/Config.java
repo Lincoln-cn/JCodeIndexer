@@ -69,6 +69,9 @@ public class Config {
     private boolean autoIndexOnStart = true;
     // 单次列表型工具响应的默认字节预算（可用调用参数 max_result_bytes 覆盖；范围 1024..524288）
     private int maxResultBytes = 32768;
+    // 是否索引 Java 之外的源码语言（Kotlin/Scala/Shell）。默认 false：只索引 Java 与配置/构建文件，
+    // 避免脚本解析噪声干扰 AST 证据与索引就绪度；显式设为 true 可恢复多语言源码索引。
+    private boolean indexNonJavaSources = false;
 
     // === Getters / Setters ===
 
@@ -163,6 +166,8 @@ public class Config {
 
     public int getMaxResultBytes() { return maxResultBytes; }
     public void setMaxResultBytes(int maxResultBytes) { this.maxResultBytes = maxResultBytes; }
+    public boolean isIndexNonJavaSources() { return indexNonJavaSources; }
+    public void setIndexNonJavaSources(boolean indexNonJavaSources) { this.indexNonJavaSources = indexNonJavaSources; }
 
     /**
      * 获取数据库文件的完整路径

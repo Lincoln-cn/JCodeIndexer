@@ -1,10 +1,13 @@
 package com.sodlinken.jindexer.util;
 
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
@@ -103,6 +106,40 @@ public final class GitInfo {
             if (!trimmed.isEmpty()) paths.add(trimmed.replace('\\', '/'));
         }
         return paths;
+    }
+
+    /**
+     * 工作区脏文件条目（git status --porcelain=v1，含未跟踪文件），已排序；git 不可用返回 null。
+     * 用于记录建索引时的工作区状态并在后续查询中判断未提交改动是否已进入索引。
+     */
+    public static List<String> worktreeDirtyEntries(Path projectRoot) {
+        if (projectRoot == null) return null;
+        String out = runGit(projectRoot, 5, "status", "--porcelain=v1", "--untracked-files=all");
+        if (out == null) return null;
+        List<String> entries = new ArrayList<>();
+        for (String line : out.split("\\R")) {
+            String trimmed = line.strip();
+            if (!trimmed.isEmpty()) entries.add(trimmed.replace('\\', '/'));
+        }
+        Collections.sort(entries);
+        return entries;
+    }
+
+    /** 脏文件清单摘要：对排序后的条目做 SHA-256 并取前 16 个十六进制字符。 */
+    public static String worktreeDigest(List<String> entries) {
+        if (entries == null) return null;
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            List<String> sorted = new ArrayList<>(entries);
+            Collections.sort(sorted);
+            for (String e : sorted) {
+                md.update(e.getBytes(StandardCharsets.UTF_8));
+                md.update((byte) '\n');
+            }
+            return HexFormat.of().formatHex(md.digest()).substring(0, 16);
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     /**
