@@ -10,8 +10,10 @@
   `<build>` 插件依赖、`<profiles>` 中的依赖不再出现在结果里；重复的 `artifactId` 按出现顺序各自对应真实行号；
   子模块没有自身 `<version>` 时 `${project.version}` 回退到 `<parent>` 的版本（PR #1）。
 - **Gradle**：支持旧式命名参数/闭包（`group = '…' name = '…' version = '…'`，可带括号、逗号分号、跨行）；
-  作用域映射为 `api → compile`、`implementation → implementation`、`compileOnly / providedCompile / kapt /
-  annotationProcessor → provided`、`runtimeOnly → runtime`、`test* → test`；支持 `gradle.properties` 点号键
+  作用域映射为 `api → compile`、`implementation → compile`（未列出的写法默认也是 `compile`）、
+  `compileOnly / providedCompile / kapt / annotationProcessor → provided`、`runtimeOnly → runtime`、
+  `testImplementation / testRuntimeOnly / testCompileOnly / testAnnotationProcessor / testCompile → test`；
+  支持 `gradle.properties` 点号键
   （`${gson.version}`）与整词变量；注释行、普通字符串中的配置不再被当作依赖。`*.gradle.kts` 只由 Gradle
   解析器处理，不再进入 Kotlin 解析器。
 - **多模块发现**：Maven 忽略 `.` 开头目录、`parent` 与重复 `<module>`；Gradle 忽略注释/字符串中的 `include`、
