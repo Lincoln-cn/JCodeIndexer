@@ -124,48 +124,45 @@ public class PomParser {
     }
 
     private String extractProjectVersion(Document doc) {
-        NodeList projectChildren = doc.getDocumentElement().getChildNodes();
-        for (int i = 0; i < projectChildren.getLength(); i++) {
-            Node node = projectChildren.item(i);
-            if (!(node instanceof Element element) || !"version".equals(element.getTagName())) {
-                continue;
-            }
-            String val = element.getTextContent().trim();
-            if (!val.isEmpty()) return val;
-        }
-        return null;
+        return directChildText(doc.getDocumentElement(), "version");
     }
 
     private String extractProjectGroupId(Document doc) {
-        // 优先取 <groupId>（非 parent 内的）
-        NodeList groupNodes = doc.getElementsByTagName("groupId");
-        for (int i = 0; i < groupNodes.getLength(); i++) {
-            Node node = groupNodes.item(i);
-            // 排除 <parent> 内的 groupId
-            Node parent = node.getParentNode();
-            if (parent != null && parent.getParentNode() != null
-                && "parent".equals(parent.getParentNode().getNodeName())) {
-                continue;
-            }
-            String val = node.getTextContent().trim();
-            if (!val.isEmpty()) return val;
+        Element project = doc.getDocumentElement();
+        // 只认 <project> 的直接子元素；不能遍历全部后代，否则文档序在前的 <parent> 坐标会冒充项目坐标
+        String groupId = directChildText(project, "groupId");
+        if (groupId != null) return groupId;
+        // Maven 允许子 POM 省略 <groupId>，此时继承 <parent> 的 groupId
+        Element parent = directChild(project, "parent");
+        if (parent != null) {
+            return directChildText(parent, "groupId");
         }
         return null;
     }
 
     private String extractProjectArtifactId(Document doc) {
-        NodeList artifactNodes = doc.getElementsByTagName("artifactId");
-        for (int i = 0; i < artifactNodes.getLength(); i++) {
-            Node node = artifactNodes.item(i);
-            Node parent = node.getParentNode();
-            if (parent != null && parent.getParentNode() != null
-                && "parent".equals(parent.getParentNode().getNodeName())) {
-                continue;
+        // artifactId 不从父 POM 继承：只取 <project> 直接声明的值，绝不回退到 <parent> 的 artifactId
+        return directChildText(doc.getDocumentElement(), "artifactId");
+    }
+
+    /** 返回 parent 的直接子元素中第一个指定标签的元素；只匹配直接子元素，不进入后代。 */
+    private Element directChild(Element parent, String tag) {
+        if (parent == null) return null;
+        NodeList children = parent.getChildNodes();
+        for (int i = 0; i < children.getLength(); i++) {
+            if (children.item(i) instanceof Element element && tag.equals(element.getTagName())) {
+                return element;
             }
-            String val = node.getTextContent().trim();
-            if (!val.isEmpty()) return val;
         }
         return null;
+    }
+
+    /** 返回 parent 的直接子元素 tag 的文本（trim 后非空才返回，否则 null）。 */
+    private String directChildText(Element parent, String tag) {
+        Element child = directChild(parent, tag);
+        if (child == null) return null;
+        String val = child.getTextContent().trim();
+        return val.isEmpty() ? null : val;
     }
 
     private String resolveVariable(String value, Map<String, String> properties,

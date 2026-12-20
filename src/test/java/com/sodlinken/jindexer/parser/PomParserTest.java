@@ -173,6 +173,73 @@ class PomParserTest {
     }
 
     @Test
+    void resolveProjectCoordinatesWhenPomHasParent(@TempDir Path tempDir) throws Exception {
+        Path pom = tempDir.resolve("pom.xml");
+        Files.writeString(pom, """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <project>
+                <modelVersion>4.0.0</modelVersion>
+                <parent>
+                    <groupId>com.parent</groupId>
+                    <artifactId>parent</artifactId>
+                    <version>1.0.0</version>
+                </parent>
+                <groupId>com.child</groupId>
+                <artifactId>child-app</artifactId>
+                <version>2.0.0</version>
+                <dependencies>
+                    <dependency>
+                        <groupId>com.example</groupId>
+                        <artifactId>child-group</artifactId>
+                        <version>${project.groupId}</version>
+                    </dependency>
+                    <dependency>
+                        <groupId>com.example</groupId>
+                        <artifactId>child-bom</artifactId>
+                        <version>${project.artifactId}</version>
+                    </dependency>
+                </dependencies>
+            </project>
+            """);
+
+        List<Dependency> deps = parser.parse("pom.xml", pom);
+        assertEquals(2, deps.size());
+        assertEquals("com.child", deps.get(0).version(),
+            "${project.groupId} 应解析为项目自身声明的 groupId，而不是 <parent> 中的 groupId");
+        assertEquals("child-app", deps.get(1).version(),
+            "${project.artifactId} 应解析为项目自身的 artifactId，而不是 <parent> 的 artifactId");
+    }
+
+    @Test
+    void resolveProjectGroupIdInheritedFromParent(@TempDir Path tempDir) throws Exception {
+        Path pom = tempDir.resolve("pom.xml");
+        Files.writeString(pom, """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <project>
+                <modelVersion>4.0.0</modelVersion>
+                <parent>
+                    <groupId>com.parent</groupId>
+                    <artifactId>parent</artifactId>
+                    <version>1.0.0</version>
+                </parent>
+                <artifactId>child-app</artifactId>
+                <dependencies>
+                    <dependency>
+                        <groupId>com.example</groupId>
+                        <artifactId>child-group</artifactId>
+                        <version>${project.groupId}</version>
+                    </dependency>
+                </dependencies>
+            </project>
+            """);
+
+        List<Dependency> deps = parser.parse("pom.xml", pom);
+        assertEquals(1, deps.size());
+        assertEquals("com.parent", deps.get(0).version(),
+            "项目省略 groupId 时应按 Maven 继承语义取 <parent> 的 groupId");
+    }
+
+    @Test
     void isPomFile() {
         assertTrue(PomParser.isPomFile("pom.xml"));
         assertTrue(PomParser.isPomFile("POM.XML"));
