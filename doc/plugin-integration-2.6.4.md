@@ -7,7 +7,7 @@
 | 项 | 值 |
 |---|---|
 | 版本 | `2.6.4`（`pom.xml`、`--version`、manifest） |
-| 核心产物 | `java-code-indexer-2.6.4.jar`（GitHub Release 资产，同时发布 `checksums.txt` / Docker 镜像） |
+| 核心产物 | `java-code-indexer-2.6.4.jar`（GitHub Release 资产，SHA-256 `b8f0982ce6ad72fc621987e79469d29d06042ffc7ae314f57e4f8e5a7f21f602`；校验文件 `checksums-2.6.4.sha256`；另有 Docker 镜像与原生镜像资产） |
 | 升级动作 | 只需替换 vendored JAR；**不需要**完整 `reindex`，现有索引格式 4 数据库原地可用，启动时自动补建 `idx_symbols_name` |
 | 全量测试 | `mvn -o -q test`：84 个测试类、633 个用例，0 失败 / 0 错误 / 0 跳过 |
 
@@ -32,7 +32,7 @@
 
 ## 4. 插件侧适配清单
 
-1. 将 vendored `java-code-indexer-2.6.4.jar` 替换进插件 `vendor/`，同步更新 `package.json` 版本（建议 `0.7.4`）与 README/CHANGELOG 中的核心版本号。
+1. 将 vendored `java-code-indexer-2.6.4.jar` 替换进插件 `vendor/`（建议用 `gh release download v2.6.4 --repo Lincoln-cn/JCodeIndexer --pattern java-code-indexer-2.6.4.jar` 获取，并核对 SHA-256），同步更新 `package.json` 版本（建议 `0.7.3`）与 README/CHANGELOG 中的核心版本号。
 2. 运行 `node scripts/check-package.mjs`、`node scripts/smoke.mjs`（或仓库既有校验脚本）与测试；确认 MCP 握手 `serverInfo.version = 2.6.4`、33 个工具齐全。
 3. 不需要改任何工具 schema、响应解析或索引迁移逻辑；已有索引直接可用。
-4. 插件发布/打包时随附新 JAR 校验和（见 Release 资产 `checksums.txt` 或 Release 正文中的 SHA-256）。
+4. 插件发布/打包时随附新 JAR 校验和（见 Release 资产 `checksums-2.6.4.sha256` 或 Release 正文中的 SHA-256）。

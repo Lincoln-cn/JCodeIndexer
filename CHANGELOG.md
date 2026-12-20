@@ -21,7 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - 版本升至 `2.6.4`；新增回归与性能测试 `IndexLookupPerformanceTest`（4 个：索引排序优先级、精确匹配非通配、`idx_symbols_name` 存在且被查询计划使用、引用经批量解析后正确落库）。全量 `mvn -o test`：84 个测试类、633 个用例全部通过（0 失败/错误/跳过）。
 - **性能实测（本机，Windows 10/11 类桌面环境，JVM 单进程，SQLite WAL）**：`D:\IdeaProjects\model-router` 1967 个文件（Java 1837 / Shell 40 / Config 89 / POM 1）全新 data-dir 完整索引：旧代码带诊断运行首个 50 文件详情写入约 63s（约 1.26s/文件，推算全程 >40 分钟；另一次运行 8.5 分钟仅到 300/1974）。优化后 **全量 113412ms**（扫描 7914、哈希 640、解析 14480、符号写入 11187、详情写入 79141、收尾 50），无错误/告警/AST 待重试；同库空变更增量 **4595ms**（进程墙钟 8.7s）。说明：优化前后模型仓库文件数 1974→1967 有变化，旧值为带诊断推断而非同一轮完整计时，仅作数量级对照；测试阈值不依赖机器速度。
-- 文档同步：`README.md`、`README.zh-CN.md` 的索引策略章节补充精确查找/缓存/批量写入与阶段耗时日志说明；新增 `doc/plugin-integration-2.6.4.md`（纯性能版本，插件侧只需替换 JAR，契约不变）。
+- 文档同步：`README.md`、`README.zh-CN.md` 的索引策略章节补充精确查找/缓存/批量写入与阶段耗时日志说明；新增 `doc/plugin-integration-2.6.4.md`（纯性能版本，插件侧只需替换 JAR，契约不变）。Release 资产 `java-code-indexer-2.6.4.jar` 的 SHA-256 为 `b8f0982ce6ad72fc621987e79469d29d06042ffc7ae314f57e4f8e5a7f21f602`，校验文件为 `checksums-2.6.4.sha256`。
 
 ## [2.6.3] - 2026-12-20
 
