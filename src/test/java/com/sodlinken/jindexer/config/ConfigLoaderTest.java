@@ -140,4 +140,123 @@ class ConfigLoaderTest {
         Config config = ConfigLoader.load(tempDir, tempDir.resolve(".jindexer"));
         assertFalse(config.isAutoDiscover());
     }
+
+    @Test
+    void legacyFlatKeysAreAcceptedAsNestedAliases(@TempDir Path tempDir) throws IOException {
+        Path jindexer = tempDir.resolve(".jindexer");
+        Files.createDirectories(jindexer);
+        Files.writeString(jindexer.resolve("config.yaml"),
+            """
+            indexing_threads: 6
+            verbose: false
+            watch_enabled: false
+            watch_interval_seconds: 12
+            watch_debounce_ms: 250
+            max_file_size_kb: 1024
+            """);
+
+        Config config = ConfigLoader.load(tempDir, jindexer);
+        assertEquals(6, config.getIndexingThreads());
+        assertFalse(config.isVerbose());
+        assertFalse(config.isWatchEnabled());
+        assertEquals(12, config.getWatchIntervalSeconds());
+        assertEquals(250, config.getWatchDebounceMs());
+        assertEquals(1024, config.getMaxFileSizeKB());
+    }
+
+    @Test
+    void nestedKeyTakesPrecedenceOverLegacyFlatAlias(@TempDir Path tempDir) throws IOException {
+        Path jindexer = tempDir.resolve(".jindexer");
+        Files.createDirectories(jindexer);
+        Files.writeString(jindexer.resolve("config.yaml"),
+            """
+            indexing_threads: 6
+            indexing:
+              threads: 3
+            db_name: legacy.db
+            storage:
+              db_name: nested.db
+            """);
+
+        Config config = ConfigLoader.load(tempDir, jindexer);
+        assertEquals(3, config.getIndexingThreads());
+        assertEquals("nested.db", config.getDbName());
+    }
+
+    @Test
+    void unknownKeysAreWarnedButNotFatal(@TempDir Path tempDir) throws IOException {
+        Path jindexer = tempDir.resolve(".jindexer");
+        Files.createDirectories(jindexer);
+        Files.writeString(jindexer.resolve("config.yaml"),
+            """
+            typo_top_key: 1
+            indexing:
+              threads: 2
+              unknown_child: true
+            """);
+
+        Config config = assertDoesNotThrow(() -> ConfigLoader.load(tempDir, jindexer));
+        assertEquals(2, config.getIndexingThreads());
+    }
+
+    @Test
+    void invalidBooleanValuesAreRejected(@TempDir Path tempDir) throws IOException {
+        Path jindexer = tempDir.resolve(".jindexer");
+        Files.createDirectories(jindexer);
+        for (String snippet : new String[]{
+            "indexing:\n  extract_javadoc: maybe\n",
+            "indexing:\n  follow_symlinks: \"2\"\n",
+            "watch:\n  enabled: 2\n",
+            "auto_discover: truthy\n",
+            "index_non_java_sources: enabled\n"
+        }) {
+            Files.writeString(jindexer.resolve("config.yaml"), snippet);
+            assertThrows(ConfigException.class, () -> ConfigLoader.load(tempDir, jindexer),
+                "非法布尔值必须报配置错误: " + snippet);
+        }
+        Files.writeString(jindexer.resolve("config.yaml"), "indexing:\n  extract_javadoc: yes\nindex_non_java_sources: true\n");
+        Config config = ConfigLoader.load(tempDir, jindexer);
+        assertTrue(config.isExtractJavadoc());
+        assertTrue(config.isIndexNonJavaSources());
+    }
+
+    @Test
+    void invalidIntegersAndRangesAreRejected(@TempDir Path tempDir) throws IOException {
+        Path jindexer = tempDir.resolve(".jindexer");
+        Files.createDirectories(jindexer);
+        for (String snippet : new String[]{
+            "indexing:\n  threads: 0\n",
+            "indexing:\n  threads: -1\n",
+            "indexing:\n  threads: abc\n",
+            "indexing:\n  max_file_size_kb: 0\n",
+            "watch:\n  interval: -5\n",
+            "watch:\n  interval: 1.5\n",
+            "watch:\n  debounce_ms: -1\n"
+        }) {
+            Files.writeString(jindexer.resolve("config.yaml"), snippet);
+            assertThrows(ConfigException.class, () -> ConfigLoader.load(tempDir, jindexer),
+                "非法整数或越界值必须报配置错误: " + snippet);
+        }
+        Files.writeString(jindexer.resolve("config.yaml"), "indexing:\n  threads: 1\n  max_file_size_kb: 4096\nwatch:\n  debounce_ms: 0\n  interval: 1\n");
+        Config config = ConfigLoader.load(tempDir, jindexer);
+        assertEquals(1, config.getIndexingThreads());
+        assertEquals(4096, config.getMaxFileSizeKB());
+        assertEquals(0, config.getWatchDebounceMs());
+        assertEquals(1, config.getWatchIntervalSeconds());
+    }
+
+    @Test
+    void nonStringValuesForStringKeysAreRejected(@TempDir Path tempDir) throws IOException {
+        Path jindexer = tempDir.resolve(".jindexer");
+        Files.createDirectories(jindexer);
+        for (String snippet : new String[]{
+            "watch:\n  mode: 123\n",
+            "log:\n  level: false\n",
+            "storage:\n  db_name: true\n"
+        }) {
+            Files.writeString(jindexer.resolve("config.yaml"), snippet);
+            assertThrows(ConfigException.class, () -> ConfigLoader.load(tempDir, jindexer),
+                "非字符串值必须报配置错误: " + snippet);
+        }
+    }
 }

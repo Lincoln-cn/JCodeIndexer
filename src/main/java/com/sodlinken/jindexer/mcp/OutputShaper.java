@@ -191,12 +191,20 @@ final class OutputShaper {
             List<?> full = fullLists.get(key);
             List<Map<String, Object>> items = new ArrayList<>();
             int total = full.size();
+            // 单列表工具若 handler 另给了真实 COUNT(*) 总数（如 search_config / find_dependencies），
+            // 以真实总数为准，使 has_more / next_offset 不被本次取回的行数截断。
+            if (spec.listKeys().size() == 1 && raw.get("total") instanceof Number rawTotal
+                    && rawTotal.longValue() > total && rawTotal.longValue() <= Integer.MAX_VALUE) {
+                total = rawTotal.intValue();
+            }
             int start = Math.min(p.offset(), total);
             int end = Math.min(start + p.limit(), total);
             int budgetUsed = 0;
             String stopReason = null;
             int returned = 0;
-            for (int i = start; i < end; i++) {
+            // handler 的 COUNT(*) 可能大于本次取回的行数（比如超过单次取回上限），
+            // 分页元数据仍以 total 为准，但切片不能越过实际取回列表的长度。
+            for (int i = start; i < end && i < full.size(); i++) {
                 Map<String, Object> shaped = projectItem(full.get(i), p, tool);
                 int bytes = utf8Bytes(GSON.toJson(shaped));
                 // 至少返回一条，保证 next_offset 一定前进（续取不死循环）；单条超过预算时截断本次列表

@@ -9,6 +9,8 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
@@ -28,34 +30,69 @@ public class PomParser {
         DocumentBuilder builder = factory.newDocumentBuilder();
         Document doc = builder.parse(filePath.toFile());
 
-        Map<String, String> properties = extractProperties(doc);
-        String parentVersion = extractParentVersion(doc);
-        String projectVersion = extractProjectVersion(doc);
-        String projectGroupId = extractProjectGroupId(doc);
-        String projectArtifactId = extractProjectArtifactId(doc);
+        Element project = doc.getDocumentElement();
+        Map<String, String> properties = extractProperties(project);
+        Element parent = directChild(project, "parent");
+        String parentVersion = parent == null ? null : directChildText(parent, "version");
+        String parentGroupId = parent == null ? null : directChildText(parent, "groupId");
+        String parentArtifactId = parent == null ? null : directChildText(parent, "artifactId");
+        String projectVersion = directChildText(project, "version");
+        String projectGroupId = directChildText(project, "groupId");
+        if (projectGroupId == null) projectGroupId = parentGroupId;
+        String projectArtifactId = directChildText(project, "artifactId");
+
+        Map<String, String> vars = new LinkedHashMap<>(properties);
+        if (projectVersion != null) {
+            vars.put("project.version", projectVersion);
+            vars.put("pom.version", projectVersion);
+        }
+        if (parentVersion != null) {
+            vars.putIfAbsent("project.version", parentVersion);
+            vars.putIfAbsent("pom.version", parentVersion);
+            vars.put("parent.version", parentVersion);
+            vars.put("project.parent.version", parentVersion);
+        }
+        if (projectGroupId != null) vars.put("project.groupId", projectGroupId);
+        if (projectArtifactId != null) vars.put("project.artifactId", projectArtifactId);
+        if (parentGroupId != null) {
+            vars.put("parent.groupId", parentGroupId);
+            vars.put("project.parent.groupId", parentGroupId);
+        }
+        if (parentArtifactId != null) {
+            vars.put("parent.artifactId", parentArtifactId);
+            vars.put("project.parent.artifactId", parentArtifactId);
+        }
+
+        NodeList allDepNodes = doc.getElementsByTagName("dependency");
+        List<Integer> depStartLines = dependencyStartLines(filePath);
+        List<String> depBlocks = dependencyBlocks(filePath);
+        int dependencyOrdinal = 0;
 
         List<Dependency> deps = new ArrayList<>();
 
-        // 解析 <dependencies> 下的 <dependency>
-        NodeList depNodes = doc.getElementsByTagName("dependency");
-        for (int i = 0; i < depNodes.getLength(); i++) {
-            Element dep = (Element) depNodes.item(i);
+        // 只解析 <project> 直接子元素 <dependencies> 的直接 <dependency>：
+        // dependencyManagement、profiles、plugins/pluginManagement 中的依赖都不属于本项目实际依赖。
+        Element dependencies = directChild(project, "dependencies");
+        if (dependencies != null) {
+            NodeList children = dependencies.getChildNodes();
+            for (int i = 0; i < children.getLength(); i++) {
+                if (!(children.item(i) instanceof Element dep) || !"dependency".equals(dep.getTagName())) continue;
 
-            // 跳过 <dependencyManagement> 中的 dependency（只取实际声明的）
-            if (isInsideDependencyManagement(dep)) continue;
+                String groupId = directChildText(dep, "groupId");
+                String artifactId = directChildText(dep, "artifactId");
+                String version = directChildText(dep, "version");
+                String scope = directChildText(dep, "scope");
+                String classifier = directChildText(dep, "classifier");
+                if (artifactId == null) continue;
 
-            String groupId = getChildText(dep, "groupId");
-            String artifactId = getChildText(dep, "artifactId");
-            String version = getChildText(dep, "version");
-            String scope = getChildText(dep, "scope");
-            String classifier = getChildText(dep, "classifier");
-
-            // 解析变量引用
-            version = resolveVariable(version, properties, parentVersion, projectVersion, projectGroupId, projectArtifactId);
+                version = resolveVariable(version, vars, new LinkedHashSet<>());
+                if (groupId != null) groupId = resolveVariable(groupId, vars, new LinkedHashSet<>());
+                if (scope != null) scope = resolveVariable(scope, vars, new LinkedHashSet<>());
+                if (classifier != null) classifier = resolveVariable(classifier, vars, new LinkedHashSet<>());
             if (scope == null || scope.isEmpty()) scope = "compile";
 
-            if (artifactId != null && !artifactId.isEmpty()) {
-                int line = findLineNumber(filePath, artifactId);
+                int ordinal = indexOfIdentity(allDepNodes, dep);
+                int line = lineForDependency(ordinal, filePath, artifactId, depStartLines, depBlocks);
                 deps.add(new Dependency(
                     0, relativePath, line,
                     groupId, artifactId, version, scope,
@@ -71,7 +108,7 @@ public class PomParser {
      * 判断是否为 pom.xml
      */
     public static boolean isPomFile(String fileName) {
-        return "pom.xml".equals(fileName.toLowerCase());
+        return "pom.xml".equals(fileName.toLowerCase(Locale.ROOT));
     }
 
     /**
@@ -87,21 +124,23 @@ public class PomParser {
         DocumentBuilder builder = factory.newDocumentBuilder();
         Document doc = builder.parse(pomPath.toFile());
 
-        NodeList moduleNodes = doc.getElementsByTagName("module");
-        for (int i = 0; i < moduleNodes.getLength(); i++) {
-            String moduleName = moduleNodes.item(i).getTextContent().trim();
-            if (!moduleName.isEmpty()) {
-                modules.add(moduleName);
+        Element modulesElem = directChild(doc.getDocumentElement(), "modules");
+        if (modulesElem != null) {
+            NodeList children = modulesElem.getChildNodes();
+            for (int i = 0; i < children.getLength(); i++) {
+                if (children.item(i) instanceof Element child && "module".equals(child.getTagName())) {
+                    String moduleName = child.getTextContent().trim();
+                    if (!moduleName.isEmpty()) modules.add(moduleName);
+                }
             }
         }
         return modules;
     }
 
-    private Map<String, String> extractProperties(Document doc) {
+    private Map<String, String> extractProperties(Element project) {
         Map<String, String> props = new LinkedHashMap<>();
-        NodeList propNodes = doc.getElementsByTagName("properties");
-        if (propNodes.getLength() > 0) {
-            Element propsElem = (Element) propNodes.item(0);
+        Element propsElem = directChild(project, "properties");
+        if (propsElem != null) {
             NodeList children = propsElem.getChildNodes();
             for (int i = 0; i < children.getLength(); i++) {
                 if (children.item(i) instanceof Element child) {
@@ -112,37 +151,6 @@ public class PomParser {
             }
         }
         return props;
-    }
-
-    private String extractParentVersion(Document doc) {
-        NodeList parentNodes = doc.getElementsByTagName("parent");
-        if (parentNodes.getLength() > 0) {
-            Element parent = (Element) parentNodes.item(0);
-            return getChildText(parent, "version");
-        }
-        return null;
-    }
-
-    private String extractProjectVersion(Document doc) {
-        return directChildText(doc.getDocumentElement(), "version");
-    }
-
-    private String extractProjectGroupId(Document doc) {
-        Element project = doc.getDocumentElement();
-        // 只认 <project> 的直接子元素；不能遍历全部后代，否则文档序在前的 <parent> 坐标会冒充项目坐标
-        String groupId = directChildText(project, "groupId");
-        if (groupId != null) return groupId;
-        // Maven 允许子 POM 省略 <groupId>，此时继承 <parent> 的 groupId
-        Element parent = directChild(project, "parent");
-        if (parent != null) {
-            return directChildText(parent, "groupId");
-        }
-        return null;
-    }
-
-    private String extractProjectArtifactId(Document doc) {
-        // artifactId 不从父 POM 继承：只取 <project> 直接声明的值，绝不回退到 <parent> 的 artifactId
-        return directChildText(doc.getDocumentElement(), "artifactId");
     }
 
     /** 返回 parent 的直接子元素中第一个指定标签的元素；只匹配直接子元素，不进入后代。 */
@@ -165,59 +173,106 @@ public class PomParser {
         return val.isEmpty() ? null : val;
     }
 
-    private String resolveVariable(String value, Map<String, String> properties,
-                                   String parentVersion, String projectVersion,
-                                   String projectGroupId, String projectArtifactId) {
+    /**
+     * 递归替换字符串中任意位置的 ${...} 占位符（支持复合版本如 {@code 1.0-${revision}}）。
+     * 未定义的占位符保持原样；循环引用在 set 命中时停止展开，不会无限递归。
+     */
+    private String resolveVariable(String value, Map<String, String> vars, Set<String> resolving) {
         if (value == null) return null;
-
-        // 处理 ${project.version} - 优先使用项目自身版本
-        if ("${project.version}".equals(value) || "${pom.version}".equals(value)) {
-            return projectVersion != null ? projectVersion : parentVersion;
-        }
-
-        // 处理 ${project.groupId}
-        if ("${project.groupId}".equals(value)) {
-            return projectGroupId != null ? projectGroupId : value;
-        }
-
-        // 处理 ${project.artifactId}
-        if ("${project.artifactId}".equals(value)) {
-            return projectArtifactId != null ? projectArtifactId : value;
-        }
-
-        // 处理 ${env.VAR_NAME}
-        if (value.startsWith("${env.") && value.endsWith("}")) {
-            String envKey = value.substring(6, value.length() - 1);
-            String envVal = System.getenv(envKey);
-            return envVal != null ? envVal : value;
-        }
-
-        // 处理 ${xxx.version} 等 properties 引用
-        if (value.startsWith("${") && value.endsWith("}")) {
-            String propKey = value.substring(2, value.length() - 1);
-            return properties.getOrDefault(propKey, value);
-        }
-
-        return value;
-    }
-
-    private boolean isInsideDependencyManagement(Element dep) {
-        Node parent = dep.getParentNode();
-        while (parent != null) {
-            if (parent instanceof Element elem && "dependencyManagement".equals(elem.getTagName())) {
-                return true;
+        String current = value;
+        Pattern placeholder = Pattern.compile("\\$\\{([^}]+)}");
+        for (int pass = 0; pass < 8; pass++) {
+            Matcher m = placeholder.matcher(current);
+            StringBuffer sb = new StringBuffer();
+            boolean[] replaced = {false};
+            while (m.find()) {
+                String key = m.group(1).trim();
+                String replacement = null;
+                if (key.startsWith("env.")) {
+                    replacement = System.getenv(key.substring(4));
+                } else if (vars.containsKey(key)) {
+                    replacement = vars.get(key);
+                }
+                if (replacement == null || !resolving.add(key)) {
+                    m.appendReplacement(sb, Matcher.quoteReplacement(m.group()));
+                    continue;
+                }
+                String expanded = resolveVariable(replacement, vars, new LinkedHashSet<>(resolving));
+                resolving.remove(key);
+                m.appendReplacement(sb, Matcher.quoteReplacement(expanded));
+                replaced[0] = true;
             }
-            parent = parent.getParentNode();
+            m.appendTail(sb);
+            current = sb.toString();
+            if (!replaced[0]) break;
         }
-        return false;
+        return current;
     }
 
-    private String getChildText(Element parent, String tag) {
-        NodeList nodes = parent.getElementsByTagName(tag);
-        if (nodes.getLength() > 0) {
-            return nodes.item(0).getTextContent().trim();
+    private int indexOfIdentity(NodeList nodes, Node target) {
+        for (int i = 0; i < nodes.getLength(); i++) {
+            if (nodes.item(i) == target) return i;
         }
-        return null;
+        return -1;
+    }
+
+    private static final Pattern DEPENDENCY_BLOCK = Pattern.compile("<dependency(?=[\\s>])[^>]*>.*?</dependency>", Pattern.DOTALL);
+    private static final Pattern XML_COMMENT = Pattern.compile("<!--.*?-->", Pattern.DOTALL);
+    private static final Pattern CDATA_BLOCK = Pattern.compile("<!\\[CDATA\\[.*?]]>", Pattern.DOTALL);
+
+    private List<String> dependencyBlocks(Path filePath) {
+        List<String> blocks = new ArrayList<>();
+        if (filePath == null) return blocks;
+        try {
+            String xml = maskXmlNoise(Files.readString(filePath));
+            Matcher m = DEPENDENCY_BLOCK.matcher(xml);
+            while (m.find()) blocks.add(m.group());
+        } catch (IOException | RuntimeException e) {
+            // 读不到或编码异常时退化为按 artifactId 首次出现的行号
+        }
+        return blocks;
+    }
+
+    private List<Integer> dependencyStartLines(Path filePath) {
+        List<Integer> lines = new ArrayList<>();
+        if (filePath == null) return lines;
+        try {
+            String xml = maskXmlNoise(Files.readString(filePath));
+            Matcher m = DEPENDENCY_BLOCK.matcher(xml);
+            while (m.find()) lines.add(lineAt(xml, m.start()));
+        } catch (IOException | RuntimeException e) {
+            // ignore
+        }
+        return lines;
+    }
+
+    private static String maskXmlNoise(String xml) {
+        String masked = XML_COMMENT.matcher(xml).replaceAll(m -> " ".repeat(m.group().length()));
+        return CDATA_BLOCK.matcher(masked).replaceAll(m -> m.group().replaceAll("[^\\r\\n]", " "));
+    }
+
+    private int lineForDependency(int ordinal, Path filePath, String artifactId,
+                                  List<Integer> startLines, List<String> blocks) {
+        if (ordinal >= 0 && ordinal < blocks.size() && ordinal < startLines.size()) {
+            String block = blocks.get(ordinal);
+            Matcher m = Pattern.compile("<artifactId>\\s*" + Pattern.quote(artifactId) + "\\s*</artifactId>").matcher(block);
+            if (m.find()) {
+                return startLines.get(ordinal) + newlines(block, m.start());
+            }
+        }
+        return findLineNumber(filePath, artifactId);
+    }
+
+    private static int newlines(String s, int upToExclusive) {
+        int count = 0;
+        for (int i = 0; i < upToExclusive && i < s.length(); i++) {
+            if (s.charAt(i) == '\n') count++;
+        }
+        return count;
+    }
+
+    private static int lineAt(String s, int index) {
+        return 1 + newlines(s, index);
     }
 
     private int findLineNumber(Path filePath, String artifactId) {
@@ -225,7 +280,8 @@ public class PomParser {
         try {
             List<String> lines = Files.readAllLines(filePath);
             for (int i = 0; i < lines.size(); i++) {
-                if (lines.get(i).contains("<artifactId>" + artifactId + "</artifactId>")) {
+                String line = lines.get(i);
+                if (line.matches(".*<artifactId>\\s*" + Pattern.quote(artifactId) + "\\s*</artifactId>.*")) {
                     return i + 1;
                 }
             }

@@ -391,4 +391,41 @@ class OutputShaperTest {
         assertEquals(true, expanded.get("has_more"));
         assertEquals(2, intOf(expanded, "next_offset"));
     }
+
+    @Test
+    void singleListToolUsesHandlerCountTotalForPagination() {
+        List<Map<String, Object>> entries = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            Map<String, Object> e = new LinkedHashMap<>();
+            e.put("id", i + 1);
+            e.put("file", "src/main/resources/application.yml");
+            e.put("line", 10 + i);
+            e.put("key", "app.key" + i);
+            e.put("value", "v" + i);
+            e.put("type", "YAML");
+            e.put("content", "app.key" + i + ": v" + i);
+            entries.add(e);
+        }
+        Map<String, Object> raw = new LinkedHashMap<>();
+        raw.put("project", "demo");
+        raw.put("config_entries", entries);
+        raw.put("total", 25); // 模拟 handler 用独立 COUNT(*) 返回的真实总数
+
+        Map<String, Object> p1 = OutputShaper.shape("search_config", raw, args("limit", 2), 32768);
+        assertEquals(25, intOf(p1, "total"));
+        assertEquals(2, intOf(p1, "returned"));
+        assertEquals(true, p1.get("has_more"));
+        assertEquals(2, intOf(p1, "next_offset"));
+        assertEquals("limit", p1.get("stop_reason"));
+
+        Map<String, Object> p2 = OutputShaper.shape("search_config", raw, args("limit", 2, "offset", 2), 32768);
+        assertEquals(25, intOf(p2, "total"));
+        assertEquals(1, intOf(p2, "returned"), "本次取回只剩 1 条，不应把 total 压低到 3");
+        assertEquals(true, p2.get("has_more"));
+        assertEquals(3, intOf(p2, "next_offset"));
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> page = (List<Map<String, Object>>) p2.get("config_entries");
+        assertEquals(1, page.size());
+        assertEquals("app.key2", page.get(0).get("key"));
+    }
 }

@@ -202,19 +202,22 @@ public class ConfigLoader {
 
     @SuppressWarnings("unchecked")
     private static void applyMapValues(Config config, Map<String, Object> map, Path configPath) {
+        map = normalizeFlatKeys(map, configPath);
+        warnUnknownKeys(map, configPath);
+
         if (map.containsKey("indexing")) {
             Map<String, Object> indexing = nestedMap(map, "indexing", configPath);
             if (indexing.containsKey("threads")) {
-                config.setIndexingThreads(toInt(indexing.get("threads"), 4));
+                config.setIndexingThreads(requireInt(configPath, "indexing.threads", indexing.get("threads"), 4, 1, Integer.MAX_VALUE));
             }
             if (indexing.containsKey("extract_javadoc")) {
-                config.setExtractJavadoc(toBool(indexing.get("extract_javadoc"), false));
+                config.setExtractJavadoc(requireBoolean(configPath, "indexing.extract_javadoc", indexing.get("extract_javadoc"), false));
             }
             if (indexing.containsKey("follow_symlinks")) {
-                config.setFollowSymlinks(toBool(indexing.get("follow_symlinks"), false));
+                config.setFollowSymlinks(requireBoolean(configPath, "indexing.follow_symlinks", indexing.get("follow_symlinks"), false));
             }
             if (indexing.containsKey("max_file_size_kb")) {
-                config.setMaxFileSizeKB(toInt(indexing.get("max_file_size_kb"), 512));
+                config.setMaxFileSizeKB(requireInt(configPath, "indexing.max_file_size_kb", indexing.get("max_file_size_kb"), 512, 1, Integer.MAX_VALUE));
             }
         }
 
@@ -236,17 +239,17 @@ public class ConfigLoader {
         if (map.containsKey("storage")) {
             Map<String, Object> storage = nestedMap(map, "storage", configPath);
             if (storage.containsKey("db_name")) {
-                config.setDbName((String) storage.get("db_name"));
+                config.setDbName(requireString(configPath, "storage.db_name", storage.get("db_name")));
             }
         }
 
         if (map.containsKey("log")) {
             Map<String, Object> logMap = nestedMap(map, "log", configPath);
             if (logMap.containsKey("level")) {
-                config.setLogLevel((String) logMap.get("level"));
+                config.setLogLevel(requireString(configPath, "log.level", logMap.get("level")));
             }
             if (logMap.containsKey("verbose")) {
-                config.setVerbose((Boolean) logMap.get("verbose"));
+                config.setVerbose(requireBoolean(configPath, "log.verbose", logMap.get("verbose"), false));
             }
         }
 
@@ -254,16 +257,16 @@ public class ConfigLoader {
         if (map.containsKey("watch")) {
             Map<String, Object> watchMap = nestedMap(map, "watch", configPath);
             if (watchMap.containsKey("enabled")) {
-                config.setWatchEnabled(toBool(watchMap.get("enabled"), true));
+                config.setWatchEnabled(requireBoolean(configPath, "watch.enabled", watchMap.get("enabled"), true));
             }
             if (watchMap.containsKey("mode")) {
-                config.setWatchMode((String) watchMap.get("mode"));
+                config.setWatchMode(requireString(configPath, "watch.mode", watchMap.get("mode")));
             }
             if (watchMap.containsKey("interval")) {
-                config.setWatchIntervalSeconds(toInt(watchMap.get("interval"), 5));
+                config.setWatchIntervalSeconds(requireInt(configPath, "watch.interval", watchMap.get("interval"), 5, 1, Integer.MAX_VALUE));
             }
             if (watchMap.containsKey("debounce_ms")) {
-                config.setWatchDebounceMs(toInt(watchMap.get("debounce_ms"), 500));
+                config.setWatchDebounceMs(requireInt(configPath, "watch.debounce_ms", watchMap.get("debounce_ms"), 500, 0, Integer.MAX_VALUE));
             }
             if (watchMap.containsKey("exclude")) {
                 Object exclude = watchMap.get("exclude");
@@ -303,15 +306,15 @@ public class ConfigLoader {
 
         // 自动发现多模块
         if (map.containsKey("auto_discover")) {
-            config.setAutoDiscover(toBool(map.get("auto_discover"), false));
+            config.setAutoDiscover(requireBoolean(configPath, "auto_discover", map.get("auto_discover"), false));
         }
 
         // 启动时对空索引自动触发后台索引
         if (map.containsKey("auto_index_on_start")) {
-            config.setAutoIndexOnStart(toBool(map.get("auto_index_on_start"), true));
+            config.setAutoIndexOnStart(requireBoolean(configPath, "auto_index_on_start", map.get("auto_index_on_start"), true));
         }
         if (map.containsKey("index_non_java_sources")) {
-            config.setIndexNonJavaSources(toBool(map.get("index_non_java_sources"), false));
+            config.setIndexNonJavaSources(requireBoolean(configPath, "index_non_java_sources", map.get("index_non_java_sources"), false));
         }
 
         // 列表型工具响应的默认字节预算（调用参数 max_result_bytes 可单次覆盖）
@@ -330,6 +333,86 @@ public class ConfigLoader {
                 throw new ConfigException(configPath.toString(), "max_result_bytes 必须是整数，实际为: " + describe(raw));
             }
             config.setMaxResultBytes(Math.max(1024, Math.min(524288, value)));
+        }
+    }
+
+    /**
+     * 旧版平铺键 → 嵌套规范键。嵌套写法优先；平铺键仍被接受并打印弃用告警，避免按旧文档配置静默失效。
+     */
+    private static final Map<String, String[]> LEGACY_FLAT_KEYS = Map.ofEntries(
+        Map.entry("indexing_threads", new String[]{"indexing", "threads"}),
+        Map.entry("extract_javadoc", new String[]{"indexing", "extract_javadoc"}),
+        Map.entry("follow_symlinks", new String[]{"indexing", "follow_symlinks"}),
+        Map.entry("max_file_size_kb", new String[]{"indexing", "max_file_size_kb"}),
+        Map.entry("db_name", new String[]{"storage", "db_name"}),
+        Map.entry("log_level", new String[]{"log", "level"}),
+        Map.entry("verbose", new String[]{"log", "verbose"}),
+        Map.entry("watch_enabled", new String[]{"watch", "enabled"}),
+        Map.entry("watch_mode", new String[]{"watch", "mode"}),
+        Map.entry("watch_interval_seconds", new String[]{"watch", "interval"}),
+        Map.entry("watch_debounce_ms", new String[]{"watch", "debounce_ms"}),
+        Map.entry("watch_exclude", new String[]{"watch", "exclude"})
+    );
+
+    private static final Map<String, List<String>> KNOWN_NESTED_KEYS = Map.of(
+        "indexing", List.of("threads", "extract_javadoc", "follow_symlinks", "max_file_size_kb"),
+        "storage", List.of("db_name"),
+        "log", List.of("level", "verbose"),
+        "watch", List.of("enabled", "mode", "interval", "debounce_ms", "exclude")
+    );
+
+    private static final List<String> KNOWN_TOP_KEYS = List.of(
+        "indexing", "storage", "log", "watch", "include_patterns", "exclude_patterns", "respect_gitignore",
+        "data_dir", "projects", "auto_discover", "auto_index_on_start", "index_non_java_sources", "max_result_bytes"
+    );
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> normalizeFlatKeys(Map<String, Object> raw, Path configPath) {
+        Map<String, Object> map = new LinkedHashMap<>(raw);
+        for (Map.Entry<String, String[]> legacy : LEGACY_FLAT_KEYS.entrySet()) {
+            String flat = legacy.getKey();
+            if (!raw.containsKey(flat)) continue;
+            String section = legacy.getValue()[0];
+            String nested = legacy.getValue()[1];
+            String canonical = section + "." + nested;
+            // 注意必须从已累积的 map 取 section：同一小节可能有多个平铺别名
+            // （如 indexing_threads 与 max_file_size_kb），若每次都从 raw 重建会互相覆盖丢键。
+            Object sectionRaw = map.get(section);
+            if (sectionRaw != null && !(sectionRaw instanceof Map<?, ?>)) {
+                // 让后续 nestedMap 统一报“必须是键值映射”，避免用平铺值掩盖结构性错误
+                continue;
+            }
+            Map<String, Object> sectionMap = sectionRaw == null
+                ? new LinkedHashMap<>()
+                : new LinkedHashMap<>((Map<String, Object>) sectionRaw);
+            if (sectionMap.containsKey(nested)) {
+                log.warn("配置项 '{}' 是旧版平铺写法，且 '{}' 已存在；以嵌套写法为准（{}）", flat, canonical, configPath);
+                continue;
+            }
+            sectionMap.put(nested, raw.get(flat));
+            map.put(section, sectionMap);
+            log.warn("配置项 '{}' 是旧版平铺写法，已映射为 '{}'；请改用嵌套写法（{}）", flat, canonical, configPath);
+        }
+        return map;
+    }
+
+    private static void warnUnknownKeys(Map<String, Object> map, Path configPath) {
+        for (String key : map.keySet()) {
+            // 旧版平铺别名已映射到嵌套规范键并单独告警，不再重复报“未知配置项”
+            if (LEGACY_FLAT_KEYS.containsKey(key)) continue;
+            if (!KNOWN_TOP_KEYS.contains(key)) {
+                log.warn("未知配置项 '{}'（位于 {}），已忽略；请检查拼写或缩进", key, configPath);
+            }
+        }
+        for (Map.Entry<String, List<String>> section : KNOWN_NESTED_KEYS.entrySet()) {
+            Object raw = map.get(section.getKey());
+            if (!(raw instanceof Map<?, ?> nested)) continue;
+            for (Object key : nested.keySet()) {
+                String name = String.valueOf(key);
+                if (!section.getValue().contains(name)) {
+                    log.warn("未知配置项 '{}.{}'（位于 {}），已忽略；请检查拼写或缩进", section.getKey(), name, configPath);
+                }
+            }
         }
     }
 
@@ -370,20 +453,38 @@ public class ConfigLoader {
         }
     }
 
-    private static int toInt(Object value, int defaultValue) {
-        if (value instanceof Number n) return n.intValue();
-        if (value instanceof String s) {
-            try { return Integer.parseInt(s); } catch (NumberFormatException e) { /* ignore */ }
+    private static int requireInt(Path configPath, String key, Object value, int defaultValue, int min, int max) {
+        if (value == null) {
+            throw new ConfigException(configPath.toString(), key + " 必须是整数，实际为: null");
         }
-        return defaultValue;
+        long parsed;
+        if (value instanceof Integer || value instanceof Long || value instanceof Short || value instanceof Byte) {
+            parsed = ((Number) value).longValue();
+        } else if (value instanceof Number n) {
+            double d = n.doubleValue();
+            if (Double.isNaN(d) || Double.isInfinite(d) || d != Math.rint(d)) {
+                throw new ConfigException(configPath.toString(), key + " 必须是整数，实际为: " + describe(value));
+            }
+            parsed = (long) d;
+        } else if (value instanceof String s) {
+            try {
+                parsed = Long.parseLong(s.trim());
+            } catch (NumberFormatException e) {
+                throw new ConfigException(configPath.toString(), key + " 必须是整数，实际为: " + describe(value));
+            }
+        } else {
+            throw new ConfigException(configPath.toString(), key + " 必须是整数，实际为: " + describe(value));
+        }
+        if (parsed < min || parsed > max) {
+            throw new ConfigException(configPath.toString(),
+                key + " 超出允许范围 [" + min + ", " + max + "]，实际为: " + parsed);
+        }
+        return (int) parsed;
     }
 
-    private static boolean toBool(Object value, boolean defaultValue) {
-        if (value instanceof Boolean b) return b;
-        if (value instanceof String s) {
-            return Boolean.parseBoolean(s);
-        }
-        return defaultValue;
+    private static String requireString(Path configPath, String key, Object value) {
+        if (value instanceof String s) return s;
+        throw new ConfigException(configPath.toString(), key + " 必须是字符串，实际为: " + describe(value));
     }
 
     /**

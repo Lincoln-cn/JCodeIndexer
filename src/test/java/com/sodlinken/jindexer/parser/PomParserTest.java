@@ -290,4 +290,135 @@ class PomParserTest {
         List<String> modules = parser.parseModules(tempDir.resolve("nonexistent.xml"));
         assertTrue(modules.isEmpty());
     }
+
+    @Test
+    void directDependenciesOnlyIgnoreExclusionsProfilesAndPlugins(@TempDir Path tempDir) throws Exception {
+        Path pom = tempDir.resolve("pom.xml");
+        Files.writeString(pom, """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <project>
+                <modelVersion>4.0.0</modelVersion>
+                <groupId>com.example</groupId>
+                <artifactId>app</artifactId>
+                <version>1.0.0</version>
+                <profiles>
+                    <profile>
+                        <id>dev</id>
+                        <dependencies>
+                            <dependency>
+                                <groupId>com.example</groupId>
+                                <artifactId>profile-only</artifactId>
+                                <version>9.9.9</version>
+                            </dependency>
+                        </dependencies>
+                    </profile>
+                </profiles>
+                <build>
+                    <plugins>
+                        <plugin>
+                            <groupId>org.example</groupId>
+                            <artifactId>my-plugin</artifactId>
+                            <version>1.0.0</version>
+                            <dependencies>
+                                <dependency>
+                                    <groupId>org.example</groupId>
+                                    <artifactId>plugin-dep</artifactId>
+                                    <version>2.0.0</version>
+                                </dependency>
+                            </dependencies>
+                        </plugin>
+                    </plugins>
+                </build>
+                <dependencies>
+                    <dependency>
+                        <groupId>org.junit.jupiter</groupId>
+                        <artifactId>junit-jupiter</artifactId>
+                        <version>5.10.3</version>
+                        <exclusions>
+                            <exclusion>
+                                <groupId>excluded.group</groupId>
+                                <artifactId>excluded-artifact</artifactId>
+                            </exclusion>
+                        </exclusions>
+                    </dependency>
+                </dependencies>
+            </project>
+            """);
+
+        List<Dependency> deps = parser.parse("pom.xml", pom);
+        assertEquals(1, deps.size(), deps.toString());
+        Dependency d = deps.get(0);
+        assertEquals("org.junit.jupiter", d.groupId());
+        assertEquals("junit-jupiter", d.artifactId());
+        assertEquals(38, d.line());
+    }
+
+    @Test
+    void resolveCompositeVersionAndInheritedParentVersion(@TempDir Path tempDir) throws Exception {
+        Path pom = tempDir.resolve("pom.xml");
+        Files.writeString(pom, """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <project>
+                <modelVersion>4.0.0</modelVersion>
+                <parent>
+                    <groupId>com.example</groupId>
+                    <artifactId>parent</artifactId>
+                    <version>1.5.0</version>
+                </parent>
+                <artifactId>app</artifactId>
+                <properties>
+                    <revision>2.3.0</revision>
+                </properties>
+                <dependencies>
+                    <dependency>
+                        <groupId>com.example</groupId>
+                        <artifactId>suffix-version</artifactId>
+                        <version>1.0-${revision}</version>
+                    </dependency>
+                    <dependency>
+                        <groupId>com.example</groupId>
+                        <artifactId>inherited</artifactId>
+                        <version>${project.version}</version>
+                    </dependency>
+                </dependencies>
+            </project>
+            """);
+
+        List<Dependency> deps = parser.parse("pom.xml", pom);
+        assertEquals(2, deps.size(), deps.toString());
+        assertEquals("1.0-2.3.0", deps.get(0).version());
+        assertEquals("1.5.0", deps.get(1).version(), "子 POM 未声明 version 时应回退 parent.version");
+    }
+
+    @Test
+    void lineNumbersMatchRepeatedArtifactIdsInOrder(@TempDir Path tempDir) throws Exception {
+        Path pom = tempDir.resolve("pom.xml");
+        Files.writeString(pom, """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <project>
+                <dependencies>
+                    <!-- <dependency><artifactId>ghost</artifactId></dependency> -->
+                    <dependency>
+                        <artifactId>shared</artifactId>
+                        <version>1.0</version>
+                        <scope>test</scope>
+                    </dependency>
+                    <dependency>
+                        <artifactId>shared</artifactId>
+                        <classifier>sources</classifier>
+                    </dependency>
+                </dependencies>
+            </project>
+            """);
+
+        List<Dependency> deps = parser.parse("pom.xml", pom);
+        assertEquals(2, deps.size(), deps.toString());
+        assertEquals("shared", deps.get(0).artifactId());
+        assertEquals("1.0", deps.get(0).version());
+        assertEquals("test", deps.get(0).scope());
+        assertEquals(6, deps.get(0).line());
+        assertEquals("sources", deps.get(1).classifier());
+        assertEquals(11, deps.get(1).line());
+        assertNull(deps.get(1).groupId(), "缺少 groupId 的依赖不应继承上一条或 exclusions 的值");
+    }
 }

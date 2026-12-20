@@ -10,6 +10,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - 文档勘误：`detect_dead_code` 的 `framework_usage[]` 与 `read_write_asymmetry[]` 实际始终返回（随 `offset`/`limit` 分页），并不存在 `include_framework_usage` / `include_read_write_asymmetry` 参数；仅 `uncertain[]` 由 `include_uncertain` 控制折叠。已修正 README（中英）、CHANGELOG 与插件对接说明中的错误描述，实现与已发布的 v2.7.0 资产不变。
 
+## [2.8.0] - 2026-12-20
+
+### Fixed
+- **Gradle 依赖解析（#2/#3/#7）**：`GradleParser` 支持旧式命名参数/闭包写法（`group = '…' name = '…' version = '…'`，可跨行、可带括号与逗号分号）；修正各类配置的作用域归类（如 `runtimeOnly` 归 `runtime`）；版本变量解析支持 `gradle.properties` 点号键（`${gson.version}`）与旧测试中的整词变量；由构建脚本目录向上查找 `gradle.properties`，不再因行号或子串误匹配而错配版本；被注释或普通字符串里的配置不会被当成依赖。
+- **Maven POM 依赖解析**：只读取项目自身 `<dependencies>` 下的直接依赖，`<exclusions>`、`<dependencyManagement>`、`<build>` 插件依赖与 `<profiles>` 不再混入；重复 `artifactId` 的行号按出现顺序一一对应；`${project.version}`/继承自 `<parent>` 的版本在子模块未声明自身版本时正确回退；同时修正了读取 `<project>` 直接子 `<version>` 的逻辑（PR #1，避免误取 `<parent>` 的版本）。
+- **多模块发现**：Maven 忽略以 `.` 开头的目录、`parent` 与重复 `<module>`；Gradle 忽略注释/普通字符串中的 `include`、跳过缺失或越出根目录的模块目录、忽略未以 `:` 开头的条目。
+- **旧版平铺配置别名互相覆盖**：`config_loader.normalizeFlatKeys` 此前每次从原始 map 重建小节，导致同一小节下的多个平铺键（如 `indexing_threads` 与 `max_file_size_kb`）只有最后一个生效；现从已累积的小节继续合并，嵌套写法仍优先；旧版平铺键不再重复报“未知配置项”。严格类型校验：YAML 布尔位写整数 `1`/`0` 会被拒绝并给出 `config_error`，请写 `true`/`false`（或带引号的 `"yes"`/`"on"` 等可识别字符串布尔）。
+- **`search_config` / `find_dependencies` 分页与字面量匹配**：`limit`/`offset` 现由 `OutputShaper` 统一切片，handler 以放大后的 `limit` 取回整页数据并以独立 `COUNT(*)` 返回真实 `total`；`query` 中的 `%`、`_`、`\` 通过 `LIKE … ESCAPE '\'` 按字面量匹配，不再当通配符；非法 `limit`（≤0）或 `config_type`/`dep_type` 给出可读错误。`find_dependencies` 的 `query="*"` 仍表示全部。
+- **`OutputShaper` 单列表分页越界**：当 handler 给出的 `total` 大于本次取回行数时，切片严格限制在实际列表长度内，不再 `IndexOutOfBounds`，`has_more`/`next_offset` 仍按真实 `total` 计算。
+- **`*.gradle.kts` 被 Kotlin 解析器重复处理**：`Indexer` 在扫描与解析分派时先判为 Gradle 文件，不再交给 Kotlin AST 解析器。
+
+### Changed
+- 版本升至 `2.8.0`；索引格式、MCP 工具数量与已发布的 2.7.0 输出契约保持兼容（无破坏性变更）。
+- 测试：`GradleParserTest` 新增 4 个用例、`PomParserTest` 新增 3 个、`ModuleDiscoveryTest` 新增 4 个、`ConfigLoaderTest` 新增 6 个、`OutputShaperTest` 新增单列表 handler 总数分页用例，并新增 `McpSearchDependencyPagingTest`（3 个场景：`search_config` 字面量 `%`/`_` 与真实 `total` 翻页、非法参数错误响应、`find_dependencies` 字面量 `_` 与分页）。
+
 ## [2.7.0] - 2026-12-20
 
 ### Added

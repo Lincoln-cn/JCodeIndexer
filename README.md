@@ -662,6 +662,19 @@ failed parse items that mark AST evidence as incomplete. Set `index_non_java_sou
 restore Kotlin/Scala/Shell indexing. Existing indexes keep previously indexed files until a full `reindex` cleans
 them up. `search_code` text scanning still covers any in-scope workspace file regardless of source type.
 
+**Build manifest parsing and list paging (2.8.0).** `find_dependencies` now reads only the project's own direct
+Maven `<dependencies>` (ignoring `<exclusions>`, `<dependencyManagement>`, plugins and profiles), resolves
+`${project.version}` from a parent when a module declares no version of its own, and maps repeated artifact
+occurrences to their own line numbers. Gradle parsing accepts legacy named-argument/closures
+(`group = '…' name = '…' version = '…'`), maps scopes to their real Gradle semantics (`api`→`compile`,
+`runtimeOnly`→`runtime`, `compileOnly`/`kapt`/`annotationProcessor`→`provided`, `test*`→`test`), resolves
+dot-separated `gradle.properties` keys such as `${gson.version}`, and no longer treats commented or string-literal
+lines as dependencies. Maven/Gradle module discovery skips parent/dot/duplicate entries and non-code `include`
+texts. `search_config` and `find_dependencies` treat `%`, `_` and `\` in `query` literally, validate
+`limit`/`config_type`/`dep_type`, and page with `limit`/`offset`/`next_offset` while reporting the real
+`COUNT(*)` total. Legacy flat config aliases coexist within the same section again (nested keys still win);
+invalid YAML booleans such as an unquoted integer `1` are rejected with `config_error` — use `true`/`false`.
+
 - After changing `.gitignore`, run `reindex`: files that became ignored are removed from the index, and incremental
   indexing skips newly added out-of-scope files.
 - `find_references`, `get_call_graph`, `detect_dead_code` and other structural tools only see files that are

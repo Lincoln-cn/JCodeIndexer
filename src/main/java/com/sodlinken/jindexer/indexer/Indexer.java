@@ -422,7 +422,7 @@ public class Indexer {
                 parsed.annotations(), parsed.apiRoutes(), parsed.beanDependencies(),
                 parsed.testMappings(), parsed.annotationRefs(), parsed.beanSources(),
                 configBindings, parsed.symbolUsages(), parsed.errors());
-        } else if (KotlinParserAdapter.isKotlinFile(fileName)) {
+        } else if (KotlinParserAdapter.isKotlinFile(fileName) && !GradleParser.isGradleFile(fileName)) {
             ParseResult parsed = kotlinParser.parse(relativePath, filePath);
             String packageName = "";
             for (Symbol s : parsed.symbols()) {
@@ -1032,7 +1032,7 @@ public class Indexer {
                     } else if (GradleParser.isGradleFile(fileName)) {
                         gradleFiles.add(file);
                     }
-                } else if (KotlinParserAdapter.isKotlinFile(fileName)) {
+                } else if (KotlinParserAdapter.isKotlinFile(fileName) && !GradleParser.isGradleFile(fileName)) {
                     kotlinFiles.add(file);
                 } else if (ScalaParserAdapter.isScalaFile(fileName)) {
                     scalaFiles.add(file);

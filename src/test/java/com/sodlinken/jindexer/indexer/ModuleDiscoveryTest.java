@@ -189,4 +189,74 @@ class ModuleDiscoveryTest {
         assertEquals(1, modules.size());
         assertEquals(tempDir, modules.get(0));
     }
+
+    @Test
+    void mavenIgnoresDotParentAndDuplicateModules() throws Exception {
+        Files.writeString(tempDir.resolve("pom.xml"), """
+            <project>
+                <modules>
+                    <module>.</module>
+                    <module>..</module>
+                    <module>module-a</module>
+                    <module>module-a</module>
+                    <module>../outside</module>
+                </modules>
+            </project>
+            """);
+        Files.createDirectories(tempDir.resolve("module-a"));
+        Files.writeString(tempDir.resolve("module-a/pom.xml"), "<project><artifactId>a</artifactId></project>");
+
+        List<Path> modules = ModuleDiscovery.discover(config);
+        assertEquals(2, modules.size(), modules.toString());
+        assertTrue(modules.contains(tempDir));
+        assertTrue(modules.contains(tempDir.resolve("module-a")));
+    }
+
+    @Test
+    void gradleIgnoresCommentedAndPlainStringIncludes() throws Exception {
+        Files.writeString(tempDir.resolve("settings.gradle"), """
+            rootProject.name = 'app'
+            // include ':ghost-line'
+            /* include ':ghost-block' */
+            def sample = "include ':ghost-string', ':ghost-two'"
+            includeBuild 'some-plugin-build'
+            include ':module-a', ':module-b'
+            include ':module-a'
+            """);
+        Files.createDirectories(tempDir.resolve("module-a"));
+        Files.createDirectories(tempDir.resolve("module-b"));
+
+        List<String> includes = ModuleDiscovery.parseGradleIncludes(Files.readString(tempDir.resolve("settings.gradle")));
+        assertEquals(List.of(":module-a", ":module-b"), includes);
+
+        List<Path> modules = ModuleDiscovery.discover(config);
+        assertEquals(3, modules.size(), modules.toString());
+        assertTrue(modules.contains(tempDir.resolve("module-a")));
+        assertTrue(modules.contains(tempDir.resolve("module-b")));
+    }
+
+    @Test
+    void gradleSkipsMissingAndEscapingModuleDirectories() throws Exception {
+        Files.writeString(tempDir.resolve("settings.gradle.kts"), """
+            include(":../outside")
+            include(":missing")
+            include(":ok")
+            """);
+        Files.createDirectories(tempDir.resolve("ok"));
+
+        List<Path> modules = ModuleDiscovery.discover(config);
+        assertEquals(2, modules.size(), modules.toString());
+        assertTrue(modules.contains(tempDir));
+        assertTrue(modules.contains(tempDir.resolve("ok")));
+    }
+
+    @Test
+    void gradleIncludeWithoutColonIsIgnored() {
+        List<String> includes = ModuleDiscovery.parseGradleIncludes("""
+            include 'flat-module'
+            include(":real")
+            rootProject.name = 'include ":fake"'
+            """);
+        assertEquals(List.of(":real"), includes);
+    }
 }

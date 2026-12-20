@@ -10,6 +10,7 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -964,26 +965,34 @@ public class StorageService implements AutoCloseable {
     }
 
     public List<ConfigEntry> searchConfigEntries(String query, String configType, int limit) throws SQLException {
+        return searchConfigEntries(query, configType, limit, 0);
+    }
+
+    /**
+     * 配置条目搜索：query 按字面子串匹配（% 与 _ 不当通配符），total 由 {@link #countConfigEntries} 独立统计。
+     */
+    public List<ConfigEntry> searchConfigEntries(String query, String configType, int limit, int offset) throws SQLException {
         StringBuilder sql = new StringBuilder("""
             SELECT id, file_path, line, key, value, config_type, content
             FROM config_entries
-            WHERE (key LIKE ? OR value LIKE ? OR content LIKE ?)
+            WHERE (key LIKE ? ESCAPE '\\' OR value LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\')
             """);
         if (configType != null && !configType.isEmpty()) {
             sql.append(" AND config_type = ?");
         }
-        sql.append(" ORDER BY file_path, line LIMIT ?");
+        sql.append(" ORDER BY file_path, line LIMIT ? OFFSET ?");
 
         try (PreparedStatement ps = db.getConnection().prepareStatement(sql.toString())) {
-            String pattern = "%" + query + "%";
+            String pattern = likeContainsPattern(query);
             int idx = 1;
             ps.setString(idx++, pattern);
             ps.setString(idx++, pattern);
             ps.setString(idx++, pattern);
             if (configType != null && !configType.isEmpty()) {
-                ps.setString(idx++, configType.toUpperCase());
+                ps.setString(idx++, configType.toUpperCase(Locale.ROOT));
             }
-            ps.setInt(idx, limit);
+            ps.setInt(idx++, limit);
+            ps.setInt(idx, Math.max(0, offset));
 
             List<ConfigEntry> list = new ArrayList<>();
             try (ResultSet rs = ps.executeQuery()) {
@@ -1000,6 +1009,27 @@ public class StorageService implements AutoCloseable {
                 }
             }
             return list;
+        }
+    }
+
+    /** 统计匹配的配置条目总数（与 searchConfigEntries 使用完全相同的过滤条件）。 */
+    public int countConfigEntries(String query, String configType) throws SQLException {
+        StringBuilder sql = new StringBuilder("""
+            SELECT COUNT(*) FROM config_entries
+            WHERE (key LIKE ? ESCAPE '\\' OR value LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\')
+            """);
+        if (configType != null && !configType.isEmpty()) sql.append(" AND config_type = ?");
+        try (PreparedStatement ps = db.getConnection().prepareStatement(sql.toString())) {
+            String pattern = likeContainsPattern(query);
+            ps.setString(1, pattern);
+            ps.setString(2, pattern);
+            ps.setString(3, pattern);
+            if (configType != null && !configType.isEmpty()) {
+                ps.setString(4, configType.toUpperCase(Locale.ROOT));
+            }
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getInt(1) : 0;
+            }
         }
     }
 
@@ -1087,27 +1117,35 @@ public class StorageService implements AutoCloseable {
     }
 
     public List<Dependency> searchDependencies(String query, String depType, int limit) throws SQLException {
+        return searchDependencies(query, depType, limit, 0);
+    }
+
+    /**
+     * 依赖搜索：query 按字面子串匹配（% 与 _ 不当通配符）；query 为 "*" 表示全部，仅此一个特殊值。
+     */
+    public List<Dependency> searchDependencies(String query, String depType, int limit, int offset) throws SQLException {
         StringBuilder sql = new StringBuilder("""
             SELECT id, file_path, line, group_id, artifact_id, version, scope, dep_type, classifier
             FROM dependencies
-            WHERE (? = '*' OR artifact_id LIKE ? OR group_id LIKE ? OR version LIKE ?)
+            WHERE (? = '*' OR artifact_id LIKE ? ESCAPE '\\' OR group_id LIKE ? ESCAPE '\\' OR version LIKE ? ESCAPE '\\')
             """);
         if (depType != null && !depType.isEmpty()) {
             sql.append(" AND dep_type = ?");
         }
-        sql.append(" ORDER BY file_path, line LIMIT ?");
+        sql.append(" ORDER BY file_path, line LIMIT ? OFFSET ?");
 
         try (PreparedStatement ps = db.getConnection().prepareStatement(sql.toString())) {
-            String pattern = "%" + query + "%";
+            String pattern = likeContainsPattern(query);
             int idx = 1;
             ps.setString(idx++, query);
             ps.setString(idx++, pattern);
             ps.setString(idx++, pattern);
             ps.setString(idx++, pattern);
             if (depType != null && !depType.isEmpty()) {
-                ps.setString(idx++, depType.toUpperCase());
+                ps.setString(idx++, depType.toUpperCase(Locale.ROOT));
             }
-            ps.setInt(idx, limit);
+            ps.setInt(idx++, limit);
+            ps.setInt(idx, Math.max(0, offset));
 
             List<Dependency> list = new ArrayList<>();
             try (ResultSet rs = ps.executeQuery()) {
@@ -1127,6 +1165,35 @@ public class StorageService implements AutoCloseable {
             }
             return list;
         }
+    }
+
+    /** 统计匹配的依赖总数（与 searchDependencies 使用完全相同的过滤条件）。 */
+    public int countDependencies(String query, String depType) throws SQLException {
+        StringBuilder sql = new StringBuilder("""
+            SELECT COUNT(*) FROM dependencies
+            WHERE (? = '*' OR artifact_id LIKE ? ESCAPE '\\' OR group_id LIKE ? ESCAPE '\\' OR version LIKE ? ESCAPE '\\')
+            """);
+        if (depType != null && !depType.isEmpty()) sql.append(" AND dep_type = ?");
+        try (PreparedStatement ps = db.getConnection().prepareStatement(sql.toString())) {
+            String pattern = likeContainsPattern(query);
+            ps.setString(1, query);
+            ps.setString(2, pattern);
+            ps.setString(3, pattern);
+            ps.setString(4, pattern);
+            if (depType != null && !depType.isEmpty()) {
+                ps.setString(5, depType.toUpperCase(Locale.ROOT));
+            }
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getInt(1) : 0;
+            }
+        }
+    }
+
+    /** 构造字面量包含匹配的 LIKE 模式：转义 \、% 与 _，调用方需在 SQL 中使用 ESCAPE '\'。 */
+    private static String likeContainsPattern(String query) {
+        String q = query == null ? "" : query;
+        String escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
+        return "%" + escaped + "%";
     }
 
     public List<Dependency> findDependenciesByFile(String filePath) throws SQLException {

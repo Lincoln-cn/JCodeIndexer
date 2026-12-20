@@ -1594,11 +1594,25 @@ public class McpServer {
     private Map<String, Object> callSearchConfig(JsonObject args) throws Exception {
         ProjectContext ctx = resolveProject(args);
         StorageService storage = ctx.storage();
+        if (!args.has("query") || args.get("query").isJsonNull()) {
+            throw new IllegalArgumentException("缺少必填参数: query（按字面子串匹配配置键/值/原文；匹配全部可传空字符串）");
+        }
         String query = args.get("query").getAsString();
-        String configType = args.has("config_type") ? args.get("config_type").getAsString() : null;
+        String configType = null;
+        if (args.has("config_type") && !args.get("config_type").isJsonNull()) {
+            configType = args.get("config_type").getAsString().trim().toUpperCase(java.util.Locale.ROOT);
+            if (!java.util.Set.of("YAML", "PROPERTIES", "ENV").contains(configType)) {
+                throw new IllegalArgumentException("参数无效: config_type 必须是 YAML、PROPERTIES 或 ENV，实际为: " + configType);
+            }
+        }
         int limit = args.has("limit") ? args.get("limit").getAsInt() : 20;
+        if (limit <= 0) {
+            throw new IllegalArgumentException("参数无效: limit 必须为正整数，实际为: " + limit);
+        }
 
-        var entries = storage.searchConfigEntries(query, configType, limit);
+        // OutputShaper 会把 limit 放大后再按请求的页大小切片；这里返回完整匹配集，total 用独立 COUNT(*)。
+        var entries = storage.searchConfigEntries(query, configType, limit, 0);
+        int total = storage.countConfigEntries(query, configType);
         return Map.of(
             "project", resolveProjectName(args),
             "config_entries", entries.stream().map(e -> Map.of(
@@ -1610,18 +1624,28 @@ public class McpServer {
                 "type", e.configType().name(),
                 "content", e.content() != null ? e.content() : ""
             )).toList(),
-            "total", entries.size()
+            "total", total
         );
     }
 
     private Map<String, Object> callFindDependencies(JsonObject args) throws Exception {
         ProjectContext ctx = resolveProject(args);
         StorageService storage = ctx.storage();
-        String query = args.has("query") ? args.get("query").getAsString() : "*";
-        String depType = args.has("dep_type") ? args.get("dep_type").getAsString() : null;
+        String query = args.has("query") && !args.get("query").isJsonNull() ? args.get("query").getAsString() : "*";
+        String depType = null;
+        if (args.has("dep_type") && !args.get("dep_type").isJsonNull()) {
+            depType = args.get("dep_type").getAsString().trim().toUpperCase(java.util.Locale.ROOT);
+            if (!java.util.Set.of("POM", "GRADLE").contains(depType)) {
+                throw new IllegalArgumentException("参数无效: dep_type 必须是 POM 或 GRADLE，实际为: " + depType);
+            }
+        }
         int limit = args.has("limit") ? args.get("limit").getAsInt() : 20;
+        if (limit <= 0) {
+            throw new IllegalArgumentException("参数无效: limit 必须为正整数，实际为: " + limit);
+        }
 
-        var deps = storage.searchDependencies(query, depType, limit);
+        var deps = storage.searchDependencies(query, depType, limit, 0);
+        int total = storage.countDependencies(query, depType);
         return Map.of(
             "project", resolveProjectName(args),
             "dependencies", deps.stream().map(d -> Map.of(
@@ -1635,7 +1659,7 @@ public class McpServer {
                 "type", d.depType().name(),
                 "classifier", d.classifier() != null ? d.classifier() : ""
             )).toList(),
-            "total", deps.size()
+            "total", total
         );
     }
 
