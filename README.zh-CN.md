@@ -450,6 +450,14 @@ auto_discover: true
 7. 所有数据 upsert 到嵌入式 SQLite（WAL 模式）
 8. FTS5 全文搜索索引通过触发器自动同步
 
+### 写入性能与调优（2.6.4）
+
+- **先分清瓶颈**：每次 `Indexer.index()` 都会输出一行汇总日志 `阶段耗时(ms): 扫描=… 哈希=… 解析=… 符号写入=… 详情写入=… 收尾=… 合计=…`。解析慢还是写入慢看这一行即可，逐文件诊断日志默认不再输出。
+- **引用解析走索引 + 精确匹配**：引用名先按全限定名 `findSymbolIdByQualifiedName` 查，再走 `StorageService.findSymbolIdBySimpleName`（依赖新增索引 `idx_symbols_name ON symbols(name)`；`name = ?` 精确匹配，按 `CLASS → METHOD → FIELD → 其他`、限定名排序取首个，与旧回退首个命中语义一致）。旧实现对匹配不到的引用调用 `searchSymbolsByName` 的 `LIKE '%query%'` 全表扫描并排序，是详情写入慢的根因；该搜索方法仍服务于搜索工具，但索引写入不再使用。
+- **文件级缓存 + 批量写入**：`writeParsedFile` 每文件缓存 `refName → symbolId` 后经 `insertReferences(List)` 批量落库；被调方查找结果按文件缓存后经 `insertCalls(List)` 批量写入；`findSymbolsByFile` 每文件只查一次并供注解、配置绑定、路由、Bean 依赖、测试映射复用（原为每项循环各查一次）。已有数据库启动时由 `allDDL()` 自动补建 `idx_symbols_name`。
+- **实测（1967 文件的 Spring 工程，单机）**：全新 data-dir 完整索引 113.4 s（扫描 7.9 s、哈希 0.6 s、解析 14.5 s、符号写入 11.2 s、详情写入 79.1 s、收尾 0.05 s，错误/告警/AST 待重试均为 0）；同库无变更增量 4.6 s（含 JVM 启动墙钟 8.7 s）。优化前带诊断运行首个 50 文件详情写入约 63 s（≈1.26 s/文件；1974 文件推算 >40 分钟，另一轮 8.5 分钟仅到 300/1974），可见瓶颈在写入而非解析。以上为单机数量级对照（前后模型仓库文件数 1974→1967 略有变化），不构成 SLA。
+- 回归测试 `IndexLookupPerformanceTest` 校验索引排序优先级、精确匹配不通配、`idx_symbols_name` 存在且被查询计划采用，以及重构后引用仍正确批量落库。
+
 ### 数据库 Schema
 
 十三张核心表：

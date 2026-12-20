@@ -108,6 +108,10 @@ public final class Schema {
     public static final String CREATE_INDEX_SYMBOLS_FILE =
         "CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_path)";
 
+    /** 精确简单名查找（索引写入时解析引用目标用，避免全表 LIKE 扫描） */
+    public static final String CREATE_INDEX_SYMBOLS_NAME =
+        "CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name)";
+
     public static final String CREATE_INDEX_CODE_REFERENCES_SYMBOL =
         "CREATE INDEX IF NOT EXISTS idx_code_references_symbol ON code_references(symbol_id)";
 
@@ -241,6 +245,7 @@ public final class Schema {
             CREATE_INDEX_SYMBOLS_QUALIFIED,
             CREATE_INDEX_SYMBOLS_KIND,
             CREATE_INDEX_SYMBOLS_FILE,
+            CREATE_INDEX_SYMBOLS_NAME,
             CREATE_INDEX_CODE_REFERENCES_SYMBOL,
             CREATE_INDEX_CODE_REFERENCES_FILE,
             CREATE_INDEX_CALLS_CALLER,

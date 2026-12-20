@@ -7,8 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.6.4] - 2026-12-20
+
 ### Fixed
-- **release 流水线 Docker 离线镜像资产**: 修复 `docker-image-*.tar.gz` 始终为空(20 字节)的问题 —— 构建输出改用 buildx `type=docker` 直接导出离线 tar(原 `docker save` 在 `docker-container` driver 下无法访问 buildkit 内的镜像)
+- **完整/大幅增量索引过慢：引用写入退化为逐条 `LIKE` 全表扫描与逐条 INSERT**。模型仓库（1967 个文件）带诊断的实测表明解析只占约 14.5s，真正瓶颈是详情写入（每文件引用解析 0.3–4.7s）：`Indexer` 对每个引用先查全限定名，失败后调用 `StorageService.searchSymbolsByName(refName, 10)`（`LIKE '%query%'` 全表扫描 + 排序），且每个引用、调用各执行一次单行 INSERT/预编译。优化：
+  - `Schema` 新增 `idx_symbols_name ON symbols(name)`（放入 `allDDL()`，既有索引库启动自动补建）；
+  - `StorageService` 新增 `findSymbolIdBySimpleName(String)`：仅精确等值匹配 `name`，按 `CLASS → METHOD → FIELD → 其他` 与限定名排序取第一个，语义与旧回退首个命中一致但走索引；
+  - `Indexer.writeParsedFile` 引用段按文件缓存 `refName → symbolId`（先 `findSymbolIdByQualifiedName`，再 `findSymbolIdBySimpleName`），改为收集后用 `insertReferences(List)` 批量写入；调用段按文件缓存被调方查找结果，改为收集后 `insertCalls(List)` 批量写入（被调方仍按全限定名 `findSymbolByQualifiedName` 解析，不改变调用边语义）；
+  - 每文件只调用一次 `findSymbolsByFile` 并在注解、配置绑定、API 路由、Bean 依赖、测试映射各段复用，消除 N+1 查询；路由/Bean 的“类符号”ID 预计算一次。
+  - `Indexer.index()` 保留汇总 `阶段耗时(ms): 扫描=… 哈希=… 解析=… 符号写入=… 详情写入=… 收尾=… 合计=…` 日志（仅逐文件诊断埋点被移除），便于后续区分解析与写入瓶颈。
+- **release 流水线 Docker 离线镜像资产**: 修复 `docker-image-*.tar.gz` 始终为空(20 字节)的问题 —— 构建输出改用 buildx `type=docker` 直接导出离线 tar(原 `docker save` 在 `docker-container` driver 下无法访问 buildkit 内的镜像)。此项沿 [Unreleased] 带入本版。
+
+### Changed
+- 版本升至 `2.6.4`；新增回归与性能测试 `IndexLookupPerformanceTest`（4 个：索引排序优先级、精确匹配非通配、`idx_symbols_name` 存在且被查询计划使用、引用经批量解析后正确落库）。全量 `mvn -o test`：84 个测试类、633 个用例全部通过（0 失败/错误/跳过）。
+- **性能实测（本机，Windows 10/11 类桌面环境，JVM 单进程，SQLite WAL）**：`D:\IdeaProjects\model-router` 1967 个文件（Java 1837 / Shell 40 / Config 89 / POM 1）全新 data-dir 完整索引：旧代码带诊断运行首个 50 文件详情写入约 63s（约 1.26s/文件，推算全程 >40 分钟；另一次运行 8.5 分钟仅到 300/1974）。优化后 **全量 113412ms**（扫描 7914、哈希 640、解析 14480、符号写入 11187、详情写入 79141、收尾 50），无错误/告警/AST 待重试；同库空变更增量 **4595ms**（进程墙钟 8.7s）。说明：优化前后模型仓库文件数 1974→1967 有变化，旧值为带诊断推断而非同一轮完整计时，仅作数量级对照；测试阈值不依赖机器速度。
+- 文档同步：`README.md`、`README.zh-CN.md` 的索引策略章节补充精确查找/缓存/批量写入与阶段耗时日志说明；新增 `doc/plugin-integration-2.6.4.md`（纯性能版本，插件侧只需替换 JAR，契约不变）。
 
 ## [2.6.3] - 2026-12-20
 

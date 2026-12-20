@@ -330,6 +330,30 @@ public class StorageService implements AutoCloseable {
     }
 
     /**
+     * 按简单名精确查找符号 ID（走 idx_symbols_name 索引，不走 LIKE 全表扫描）。
+     * 与旧回退逻辑 searchSymbolsByName(name, 10) 的首个精确匹配排序一致：
+     * 先按 kind（CLASS → METHOD → FIELD），再按 qualified_name。
+     */
+    public long findSymbolIdBySimpleName(String name) throws SQLException {
+        String sql = """
+            SELECT id FROM symbols
+            WHERE name = ?
+            ORDER BY CASE kind WHEN 'CLASS' THEN 0
+                               WHEN 'METHOD' THEN 1
+                               WHEN 'FIELD' THEN 2
+                               ELSE 3 END,
+                     qualified_name
+            LIMIT 1
+            """;
+        try (PreparedStatement ps = db.getConnection().prepareStatement(sql)) {
+            ps.setString(1, name);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getLong("id") : -1;
+            }
+        }
+    }
+
+    /**
      * 批量按限定名查找符号 ID
      */
     public Map<String, Long> findSymbolIdsByQualifiedNames(List<String> qualifiedNames) throws SQLException {

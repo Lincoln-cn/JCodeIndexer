@@ -135,6 +135,7 @@ public class Indexer {
 
             int totalFiles = javaFiles.size() + kotlinFiles.size() + scalaFiles.size() + shellFiles.size() + configFileFiles.size() + pomFiles.size() + gradleFiles.size();
             progress.onPhaseEnd("扫描文件");
+            long tScanEnd = System.currentTimeMillis();
             log.info("扫描到 {} 个文件 (Java={}, Kotlin={}, Scala={}, Shell={}, Config={}, POM={}, Gradle={})",
                 totalFiles, javaFiles.size(), kotlinFiles.size(), scalaFiles.size(), shellFiles.size(), configFileFiles.size(), pomFiles.size(), gradleFiles.size());
 
@@ -203,6 +204,7 @@ public class Indexer {
                 }
             }
             progress.onPhaseEnd("比对哈希");
+            long tHashEnd = System.currentTimeMillis();
 
             // 3. 删除已不存在的文件
             dbManager.executeInTransactionVoid(conn -> {
@@ -284,6 +286,7 @@ public class Indexer {
                 }
             }
             progress.onPhaseEnd("解析文件");
+            long tParseEnd = System.currentTimeMillis();
 
             // 5b. 两阶段写入数据库：先写所有符号，再写引用/调用/注解
             //     这样处理文件 B 时，文件 A 的符号已入库，引用可正确解析
@@ -302,6 +305,7 @@ public class Indexer {
                 });
                 progress.onProgress("写入索引", Math.min(end, parseResults.size()), parseResults.size());
             }
+            long tSymbolWriteEnd = System.currentTimeMillis();
             // Phase 2: 写入引用、调用、注解等
             for (int i = 0; i < parseResults.size(); i += batchSize) {
                 int end = Math.min(i + batchSize, parseResults.size());
@@ -315,6 +319,7 @@ public class Indexer {
                 progress.onProgress("写入索引", Math.min(end, parseResults.size()), parseResults.size());
             }
             progress.onPhaseEnd("写入索引");
+            long tDetailWriteEnd = System.currentTimeMillis();
 
             // 6. 重新统计
             int[] stats = storage.getProjectStats();
@@ -345,6 +350,7 @@ public class Indexer {
             progress.onPhaseStart("清理 WAL", 0);
             Map<String, Object> maintenance = maintenanceCoordinator.checkpointTruncateInternal("auto_reindex");
             progress.onPhaseEnd("清理 WAL");
+            long tEnd = System.currentTimeMillis();
 
             long durationMs = System.currentTimeMillis() - startTime;
             IndexResult result = new IndexResult(
@@ -357,6 +363,10 @@ public class Indexer {
             log.info("索引完成: 更新={} 删除={} 耗时={}ms 错误={} 告警={} AST用法待重试={} WAL清理={}",
                 toUpdate.size(), toDelete.size(), durationMs, errors.size(), warnings.size(),
                 astUsagePendingFiles.size(), maintenance.get("status"));
+            log.info("阶段耗时(ms): 扫描={} 哈希={} 解析={} 符号写入={} 详情写入={} 收尾={} 合计={}",
+                tScanEnd - startTime, tHashEnd - tScanEnd, tParseEnd - tHashEnd,
+                tSymbolWriteEnd - tParseEnd, tDetailWriteEnd - tSymbolWriteEnd, tEnd - tDetailWriteEnd,
+                tEnd - startTime);
 
             return result;
         } finally {
@@ -523,44 +533,53 @@ public class Indexer {
         // --- 符号 diff ---
         writeFileSymbols(result);
 
-        // --- 引用：先删旧的，再解析 symbol_id 后插入 ---
+        // --- 引用：先删旧的，再解析 symbol_id 后批量插入 ---
+        // 解析阶段已写入所有文件的符号，本阶段 symbols 表保持稳定；同一文件内同名引用只查一次。
+        // 旧实现每次未命中都调用 searchSymbolsByName（LIKE '%name%' 全表扫描 + 排序），
+        // 是 1000+ 文件仓库详情写入的主要瓶颈；这里改为精确查找（走 idx_symbols_name）。
         storage.deleteReferencesByFile(relativePath);
-        int refCount = 0;
+        List<Reference> refsToInsert = new ArrayList<>();
+        Map<String, Long> refSymbolCache = new HashMap<>();
         for (Reference ref : result.references()) {
             String refName = extractReferenceName(ref.context());
-            if (refName != null) {
-                long symbolId = storage.findSymbolIdByQualifiedName(refName);
+            if (refName == null) continue;
+            Long cached = refSymbolCache.get(refName);
+            long symbolId;
+            if (cached != null) {
+                symbolId = cached;
+            } else {
+                symbolId = storage.findSymbolIdByQualifiedName(refName);
                 if (symbolId <= 0) {
-                    var symbols = storage.searchSymbolsByName(refName, 10);
-                    for (var s : symbols) {
-                        if (s.name().equals(refName) || s.qualifiedName().equals(refName)) {
-                            symbolId = s.id();
-                            break;
-                        }
-                    }
+                    symbolId = storage.findSymbolIdBySimpleName(refName);
                 }
-                if (symbolId > 0) {
-                    Reference resolvedRef = new Reference(0, symbolId, ref.fromFile(), ref.fromLine(), ref.context());
-                    storage.insertReference(resolvedRef);
-                    refCount++;
-                }
+                refSymbolCache.put(refName, symbolId);
+            }
+            if (symbolId > 0) {
+                refsToInsert.add(new Reference(0, symbolId, ref.fromFile(), ref.fromLine(), ref.context()));
             }
         }
+        if (!refsToInsert.isEmpty()) storage.insertReferences(refsToInsert);
 
-        // --- 调用：先删旧的，再插入 ---
+        // --- 调用：先删旧的，再解析后批量插入 ---
         storage.deleteCallsByFile(relativePath);
-        List<Symbol> callFileSymbols = storage.findSymbolsByFile(relativePath);
+        List<Symbol> fileSymbols = storage.findSymbolsByFile(relativePath);
+        List<Call> callsToInsert = new ArrayList<>(result.calls().size());
+        Map<String, Optional<Symbol>> calleeLookupCache = new HashMap<>();
         for (Call call : result.calls()) {
             String resolvedCallee = call.calleeMethod();
             String resolvedFile = call.calleeFile();
             if (call.calleeFile() == null || call.calleeFile().isEmpty()) {
                 try {
-                    var calleeSymbol = storage.findSymbolByQualifiedName(resolvedCallee);
+                    Optional<Symbol> calleeSymbol = calleeLookupCache.get(resolvedCallee);
+                    if (calleeSymbol == null) {
+                        calleeSymbol = storage.findSymbolByQualifiedName(resolvedCallee);
+                        calleeLookupCache.put(resolvedCallee, calleeSymbol);
+                    }
                     if (calleeSymbol.isPresent()) {
                         resolvedCallee = calleeSymbol.get().qualifiedName();
                         resolvedFile = calleeSymbol.get().filePath();
                     } else {
-                        Symbol sameFileCallee = resolveSameFileCallee(call.callerMethod(), resolvedCallee, callFileSymbols);
+                        Symbol sameFileCallee = resolveSameFileCallee(call.callerMethod(), resolvedCallee, fileSymbols);
                         if (sameFileCallee != null) {
                             resolvedCallee = sameFileCallee.qualifiedName();
                             resolvedFile = sameFileCallee.filePath();
@@ -570,9 +589,10 @@ public class Indexer {
                     // 查找失败时保持原值
                 }
             }
-            storage.insertCall(new Call(call.id(), call.callerMethod(), call.callerFile(),
+            callsToInsert.add(new Call(call.id(), call.callerMethod(), call.callerFile(),
                 call.callerLine(), resolvedCallee, resolvedFile));
         }
+        if (!callsToInsert.isEmpty()) storage.insertCalls(callsToInsert);
 
         // --- 语法层用法（索引格式 4）：先删本文件的旧用法，再整批写入；目标在查询时解析 ---
         storage.deleteSymbolUsagesByFile(relativePath);
@@ -584,7 +604,7 @@ public class Indexer {
         storage.deleteAnnotationsByFile(relativePath);
         if (!result.annotations().isEmpty() && !result.annotationRefs().isEmpty()) {
             Map<String, Long> symbolIdMap = new LinkedHashMap<>();
-            for (Symbol s : storage.findSymbolsByFile(relativePath)) {
+            for (Symbol s : fileSymbols) {
                 symbolIdMap.put(s.qualifiedName() + "|" + s.kind(), s.id());
             }
             List<Annotation> annotationsToInsert = new ArrayList<>();
@@ -605,7 +625,6 @@ public class Indexer {
         // --- 配置绑定：先删旧的，再解析所属符号后插入 ---
         storage.deleteConfigBindingsByFile(relativePath);
         if (!result.configBindings().isEmpty()) {
-            List<Symbol> fileSymbols = storage.findSymbolsByFile(relativePath);
             List<ConfigBinding> bindingsToInsert = new ArrayList<>();
             for (ConfigBinding binding : result.configBindings()) {
                 long symbolId = resolveBindingSymbolId(binding, fileSymbols);
@@ -619,18 +638,19 @@ public class Indexer {
         storage.deleteApiRoutesByFile(relativePath);
         if (!result.apiRoutes().isEmpty()) {
             Map<String, Long> methodSymbolMap = new LinkedHashMap<>();
-            for (Symbol s : storage.findSymbolsByFile(relativePath)) {
+            for (Symbol s : fileSymbols) {
                 methodSymbolMap.put(s.qualifiedName(), s.id());
+            }
+            long classSymbolId = -1;
+            for (Symbol s : fileSymbols) {
+                if (s.kind() == Symbol.SymbolKind.CLASS) {
+                    classSymbolId = s.id();
+                    break;
+                }
             }
             List<ApiRoute> routesToInsert = new ArrayList<>();
             for (ApiRoute route : result.apiRoutes()) {
-                long symbolId = -1;
-                for (Symbol s : storage.findSymbolsByFile(relativePath)) {
-                    if (s.kind() == Symbol.SymbolKind.CLASS && route.httpMethod() != null) {
-                        symbolId = s.id();
-                        break;
-                    }
-                }
+                long symbolId = route.httpMethod() != null ? classSymbolId : -1;
                 if (symbolId > 0) {
                     routesToInsert.add(new ApiRoute(0, symbolId, route.httpMethod(), route.path(),
                         route.basePath(), route.methodPath(), relativePath, route.startLine()));
@@ -643,20 +663,21 @@ public class Indexer {
         storage.deleteBeanDependenciesByFile(relativePath);
         if (!result.beanDependencies().isEmpty()) {
             Map<String, Long> beanSymbolMap = new LinkedHashMap<>();
-            for (Symbol s : storage.findSymbolsByFile(relativePath)) {
+            for (Symbol s : fileSymbols) {
                 beanSymbolMap.put(s.qualifiedName(), s.id());
+            }
+            long classSymbolId = -1;
+            for (Symbol s : fileSymbols) {
+                if (s.kind() == Symbol.SymbolKind.CLASS) {
+                    classSymbolId = s.id();
+                    break;
+                }
             }
             List<BeanDependency> depsToInsert = new ArrayList<>();
             for (BeanDependency dep : result.beanDependencies()) {
-                long beanSymbolId = -1;
-                for (Symbol s : storage.findSymbolsByFile(relativePath)) {
-                    if (s.kind() == Symbol.SymbolKind.CLASS) {
-                        beanSymbolId = s.id();
-                        break;
-                    }
-                }
+                long beanSymbolId = classSymbolId;
                 Long dependsOnSymbolId = null;
-                for (Symbol s : storage.findSymbolsByFile(relativePath)) {
+                for (Symbol s : fileSymbols) {
                     if (s.name().equals(dep.dependsOnType()) || s.qualifiedName().equals(dep.dependsOnType())) {
                         dependsOnSymbolId = s.id();
                         break;
@@ -678,7 +699,7 @@ public class Indexer {
             for (TestMapping mapping : result.testMappings()) {
                 Long testSymbolId = null;
                 Long sourceSymbolId = null;
-                for (Symbol s : storage.findSymbolsByFile(relativePath)) {
+                for (Symbol s : fileSymbols) {
                     if (s.name().equals(mapping.testClassName())) {
                         testSymbolId = s.id();
                     }

@@ -950,6 +950,13 @@ Add to your MCP configuration:
    maintenance receipt is in `IndexResult.maintenance` and `index_status.maintenance.last`; explicit compaction is
    available via `POST /v1/maintenance` or `Indexer.runMaintenance("checkpoint_truncate")`
 
+### Write-path performance (2.6.4)
+
+- **Where the time goes**: `Indexer.index()` logs one aggregate line per run: `阶段耗时(ms): 扫描=… 哈希=… 解析=… 符号写入=… 详情写入=… 收尾=… 合计=…` (stage timings in milliseconds: scan / hash / parse / symbol write / detail write / finalize / total). Use it to tell a parse-bound run from a write-bound run before changing anything.
+- **Reference lookup is indexed and exact**: resolving a reference name tries `findSymbolIdByQualifiedName`, then `StorageService.findSymbolIdBySimpleName` (`idx_symbols_name ON symbols(name)`; exact `name = ?`, ordered `CLASS → METHOD → FIELD → other`, then qualified name). The old fallback went through `searchSymbolsByName`, whose `LIKE '%query%'` full scan dominated large repositories. `searchSymbolsByName` is still used by search tools, not by indexing.
+- **Per-file caches and batch inserts**: reference names are resolved once per file and inserted with `insertReferences(List)`; callee lookups are cached per file and calls inserted with `insertCalls(List)`; `findSymbolsByFile` is queried once per file and reused by annotations, config bindings, routes, bean dependencies and test mappings. `idx_symbols_name` is created automatically for existing databases on startup (`allDDL()`).
+- **Measured on a 1967-file Spring project**: fresh full index 113.4 s (scan 7.9 s, hash 0.6 s, parse 14.5 s, symbol write 11.2 s, detail write 79.1 s, finalize 0.05 s); no-change incremental index 4.6 s (wall clock 8.7 s including JVM start). Before the fix, instrumented runs spent about 1.26 s per file in detail writes (first 50 files ≈ 63 s; >40 min projected for 1974 files), so parsing was never the bottleneck. These are single-machine order-of-magnitude figures, not SLA numbers.
+
 ### Database Schema
 
 Thirteen core tables:
