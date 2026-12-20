@@ -13,6 +13,8 @@ import java.util.*;
 /**
  * 多模块项目自动发现
  * 支持 Maven (pom.xml {@code <modules>}) 和 Gradle (settings.gradle(.kts) {@code include})。
+ * Ant/Ivy 项目（build.xml/ivy.xml）不自动发现多模块：仅索引根目录（子目录中的 ivy.xml/build.xml
+ * 仍在全仓扫描范围内，会被解析为依赖）。
  *
  * <p>模块发现始终限制在项目根目录内：规范化后越界的模块（如 {@code ..}）会被跳过，
  * 已访问目录（如 {@code .} 或相互引用的 POM 环路）不会重复展开，并设置最大递归深度。</p>
@@ -38,6 +40,10 @@ public class ModuleDiscovery {
         } else if (Files.exists(root.resolve("settings.gradle"))
                 || Files.exists(root.resolve("settings.gradle.kts"))) {
             modules.addAll(discoverGradleModules(root));
+        } else if (Files.exists(root.resolve("build.xml"))
+                || Files.exists(root.resolve("ivy.xml"))) {
+            log.info("检测到 Ant/Ivy 构建（build.xml/ivy.xml）：当前不自动发现 Ant 多模块，仅索引根目录；"
+                + "子目录中的 ivy.xml/build.xml 仍会按扫描范围解析依赖");
         } else {
             log.info("未检测到 Maven/Gradle 多模块配置，仅索引根目录");
         }

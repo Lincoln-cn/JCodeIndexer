@@ -32,7 +32,8 @@ public class Config {
         "**/*.java", "**/*.kt", "**/*.kts", "**/*.scala", "**/*.sc",
         "**/*.sh", "**/*.bash", "**/*.zsh", "**/*.ksh", "**/*.fish",
         "**/*.yml", "**/*.yaml", "**/*.properties", "**/*.env",
-        "**/pom.xml", "**/build.gradle", "**/build.gradle.kts"
+        "**/pom.xml", "**/build.gradle", "**/build.gradle.kts",
+        "**/build.xml", "**/ivy.xml"
     };
     private volatile String[] excludePatterns = new String[]{
         "**/target/**", "**/build/**", "**/.git/**", "**/node_modules/**", "**/.jindexer/**"

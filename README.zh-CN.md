@@ -266,6 +266,8 @@ Options:
 
 **构建清单解析与列表分页（2.8.0）**：`find_dependencies` 只读取项目自身 `<dependencies>` 下的直接 Maven 依赖（不再混入 `<exclusions>`、`<dependencyManagement>`、插件与 profile），子模块未声明版本时正确回退到 `<parent>` 的版本，`${project.version}` 生效，同名 `artifactId` 多次出现各有准确行号。Gradle 解析支持旧式命名参数/闭包（`group = '…' name = '…' version = '…'`，可跨行），作用域按真实语义归类（`api`→`compile`、`runtimeOnly`→`runtime`、`compileOnly`/`kapt`/`annotationProcessor`→`provided`、`test*`→`test`），版本变量支持 `gradle.properties` 的点号键（如 `${gson.version}`），注释与普通字符串不再被当作依赖。多模块发现跳过父目录/`.` 目录/重复模块及非代码的 `include` 文本；`*.gradle.kts` 不再被 Kotlin 解析器重复处理。`search_config` 与 `find_dependencies` 的 `query` 把 `%`、`_`、`\` 按字面量匹配（`find_dependencies` 的 `query="*"` 仍表示全部），校验 `limit`/`config_type`/`dep_type`，并用 `limit`/`offset`/`next_offset` 翻页、`total` 返回真实 `COUNT(*)`。旧版平铺配置别名在同一小节下可共存（嵌套写法仍优先）；YAML 布尔位写未加引号的整数 `1`/`0` 会报 `config_error`，请写 `true`/`false`。
 
+**配置解析修复与 Ant/Ivy 依赖（2.9.0，#8/#10）**：YAML 配置条目的 `line` 改为取每个嵌套叶子键自身映射节点的行号（此前同名叶子键可能取到文件中另一处的位置）。`.properties` 解析支持空白分隔（`key value`、`key = value`）、`#`/`!` 注释、奇数个尾部反斜杠表示的逻辑行续行、`\uXXXX`/`\n`/`\t`/`\r`/`\f` 转义与 UTF-8 BOM；值后面的 `#` 属于值的一部分（Java properties 没有行内注释）。`.env` 解析剥离小写 `export ` 前缀与未加引号值里前有空白的 ` #` 行内注释，同时保留带引号值与 `https://host/#frag` 这类 URL 中的 `#`。`find_dependencies` 新增解析 `ivy.xml` 与 `build.xml` 内联 Ivy `<dependency>` 元素（`dep_type: "IVY"`，`scope` 按 `conf` 启发式推断：`compile->default(compile)`→`compile`、`test`→`test`、`provided`/`system`→`provided`、`runtime`→`runtime`）。这是静态属性解析，不执行 Ant，`fileset`/`pathelement`/`file` 依赖不计入；Ant 多模块构建不会被自动发现，仅解析扫描根目录内模块。结果带 `notice` 说明这些限制；已有数据库就地迁移（`dependencies` 的 CHECK 约束加入 `'IVY'`），默认 `include_patterns` 追加 `**/build.xml`、`**/ivy.xml`。`build.xml`/`ivy.xml` 中未写 `org` 的依赖回退 Ivy `<info organisation>`；同一依赖在 `ivy.xml` 与 `build.xml` 重复出现会各计一行。
+
 **扫描范围指纹（2.5.0）**：索引记录生效范围的 `scope_fingerprint`（`scope-v1:…`，包含 `include_patterns`、`exclude_patterns`、`respect_gitignore` 及实际生效的 `.gitignore` / `.git/info/exclude` 内容）；`index_status` / `health` 同时返回 `current_scope_fingerprint`。二者不一致时报告 `state:"stale"`、`detection:"scope_changed"` 并提示 `reindex` 全量重建——长驻进程也会重新读取配置并检测 `.gitignore` 变化。扫描范围配置非法（如 `include_patterns` 不是字符串列表）时报告 `state:"unknown"`、`detection:"config_error"`，沿用上一次有效范围直到修正。2.5.0 的索引格式为 `3`，缺少指纹的索引会被识别为 `legacy` / `stale`；**2.6.0 起索引格式版本升至 `4`**（新增 `symbol_usages` AST 用法表，旧库升级时自动 `CREATE TABLE IF NOT EXISTS` 建空表），所有 `index_format_version < 4` 的索引都识别为 `legacy`，需完整 `reindex` 一次才能补齐指纹与 AST 用法证据（增量索引不会回填；旧格式上 `find_references`/`detect_dead_code` 保持回退兼容并在 `notice` 说明）。
 
 **WAL 维护与存储指标（2.5.0）**：全量索引/重建完成后自动尽力执行 `PRAGMA wal_checkpoint(TRUNCATE)`，回执在 `IndexResult.maintenance` 与 `index_status.maintenance.last`；增量索引不执行阻塞式 TRUNCATE，仅依赖 `wal_autocheckpoint=1000`。`index_status` 与 `health.project_stats[]` 新增 `storage`（`dbBytes`/`walBytes`/`shmBytes`/`totalBytes`/`pageSize`/`pageCount`/`freelistPages`/`freeBytesEstimate`）和 `maintenance`（`state`/`last`）。空闲时可调用 `POST /v1/maintenance`（body `{"action":"checkpoint_truncate","project":"<可选>"}`）手动整理 WAL；忙时立即返回 `409 project_busy`，回执 `status` 为 `done`/`partial`/`failed`。完整契约见英文 [README.md](README.md) 的 *Local Index Control Plane* 与 *Maintenance and storage metrics*。
@@ -322,6 +324,8 @@ include_patterns:
   - "**/pom.xml"
   - "**/build.gradle"
   - "**/build.gradle.kts"
+  - "**/build.xml"
+  - "**/ivy.xml"
 
 # 排除的文件模式
 exclude_patterns:
@@ -394,7 +398,7 @@ auto_discover: true
 | `auto_index_on_start` | bool | `true` | MCP 启动且索引为空时是否后台自动索引；可被环境变量/CLI 参数覆盖 |
 | `max_result_bytes` | int | `32768` | 整形后 MCP 列表响应的默认 UTF-8 字节预算（加载时钳制到 `1024..524288`；必须为整数，否则配置校验失败）。单次调用可用 `max_result_bytes` 参数在同一范围内覆盖 |
 | `index_non_java_sources` | bool | `false` | 是否额外索引 Kotlin/Scala/Shell 源文件。默认 `false` 避免解析噪声（如 `innerdoc/` 下 shell 脚本）把 AST 证据标为不完整；已有索引需完整 `reindex` 才应用变更 |
-| `include_patterns` | list | `["**/*.java", "**/*.kt", "**/*.kts", "**/*.scala", "**/*.sc", "**/*.sh", "**/*.bash", "**/*.zsh", "**/*.ksh", "**/*.fish", "**/*.yml", "**/*.yaml", "**/*.properties", "**/*.env", "**/pom.xml", "**/build.gradle", "**/build.gradle.kts"]` | 要索引的文件模式（只限制索引；`search_code` 文本扫描不受其限制） |
+| `include_patterns` | list | `["**/*.java", "**/*.kt", "**/*.kts", "**/*.scala", "**/*.sc", "**/*.sh", "**/*.bash", "**/*.zsh", "**/*.ksh", "**/*.fish", "**/*.yml", "**/*.yaml", "**/*.properties", "**/*.env", "**/pom.xml", "**/build.gradle", "**/build.gradle.kts", "**/build.xml", "**/ivy.xml"]` | 要索引的文件模式（只限制索引；`search_code` 文本扫描不受其限制） |
 | `exclude_patterns` | list | `["**/target/**", "**/build/**", "**/.git/**", "**/node_modules/**"]` | 索引与 `search_code` 工作区扫描都跳过的文件模式（在 `.gitignore` 之后生效） |
 | `db_name` | string | `index.db` | 数据库文件名 |
 | `log_level` | string | `INFO` | 日志级别（DEBUG/INFO/WARN/ERROR） |

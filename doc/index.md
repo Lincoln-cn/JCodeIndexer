@@ -8,7 +8,7 @@ Java 项目的 MCP 代码索引工具，基于 JavaParser + SQLite，为 AI 编�
 - **调用关系**：方法级调用图构建
 - **代码块提取**：按类/方法切分代码，支持内容搜索
 - **多项目支持**：独立数据库，互不干扰
-- **MCP 协议**：26 个工具，支持 Qwen Code / Claude 等 AI 助手
+- **MCP 协议**：34 个工具，支持 Qwen Code / Claude 等 AI 助手
 
 ## 快速开始
 

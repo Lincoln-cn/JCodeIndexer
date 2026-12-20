@@ -93,7 +93,7 @@ public final class Schema {
             artifact_id TEXT NOT NULL,
             version TEXT,
             scope TEXT,
-            dep_type TEXT NOT NULL CHECK(dep_type IN ('POM','GRADLE','PACKAGE_JSON')),
+            dep_type TEXT NOT NULL CHECK(dep_type IN ('POM','GRADLE','PACKAGE_JSON','IVY')),
             classifier TEXT
         )
         """;

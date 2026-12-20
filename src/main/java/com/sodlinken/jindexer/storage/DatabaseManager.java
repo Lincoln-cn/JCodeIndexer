@@ -5,6 +5,7 @@ import org.slf4j.LoggerFactory;
 
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.nio.file.Files;
@@ -224,9 +225,54 @@ public class DatabaseManager implements AutoCloseable {
                     }
                 }
             }
+            // v2.9.0: dependencies.dep_type 增加 IVY（Ant/Ivy 依赖）。SQLite 不支持修改 CHECK 约束，需重建表。
+            migrateDependencyTypes(stmt);
         } catch (SQLException e) {
             log.warn("迁移过程出错", e);
         }
+    }
+
+    /**
+     * 将旧版 dependencies 表的 dep_type CHECK 约束扩展为包含 IVY。
+     * 通过探测 sqlite_master 中的建表语句幂等执行；新库直接建表已包含 IVY，不受影响。
+     */
+    private void migrateDependencyTypes(Statement stmt) throws SQLException {
+        String createSql = null;
+        try (ResultSet rs = stmt.executeQuery(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='dependencies'")) {
+            if (rs.next()) {
+                createSql = rs.getString(1);
+            }
+        }
+        if (createSql == null || createSql.contains("'IVY'")) {
+            return;
+        }
+        log.info("迁移 dependencies.dep_type 约束以支持 IVY 依赖类型");
+        stmt.execute("""
+            CREATE TABLE dependencies__ivy_migration (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                file_path TEXT NOT NULL,
+                line INTEGER NOT NULL,
+                group_id TEXT,
+                artifact_id TEXT NOT NULL,
+                version TEXT,
+                scope TEXT,
+                dep_type TEXT NOT NULL CHECK(dep_type IN ('POM','GRADLE','PACKAGE_JSON','IVY')),
+                classifier TEXT
+            )
+            """);
+        stmt.execute("""
+            INSERT INTO dependencies__ivy_migration
+                (id, file_path, line, group_id, artifact_id, version, scope, dep_type, classifier)
+            SELECT id, file_path, line, group_id, artifact_id, version, scope, dep_type, classifier
+            FROM dependencies
+            """);
+        stmt.execute("DROP TABLE dependencies");
+        stmt.execute("ALTER TABLE dependencies__ivy_migration RENAME TO dependencies");
+        stmt.execute("CREATE INDEX IF NOT EXISTS idx_dependencies_artifact ON dependencies(artifact_id)");
+        stmt.execute("CREATE INDEX IF NOT EXISTS idx_dependencies_group ON dependencies(group_id)");
+        stmt.execute("CREATE INDEX IF NOT EXISTS idx_dependencies_file ON dependencies(file_path)");
+        stmt.execute("CREATE INDEX IF NOT EXISTS idx_dependencies_type ON dependencies(dep_type)");
     }
 
     /**

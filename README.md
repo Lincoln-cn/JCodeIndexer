@@ -153,7 +153,7 @@ When running as an MCP server, Java Code Indexer exposes these tools:
 | `search_code` | Search indexed symbols/chunks **and workspace text files** (default `source:"all"`): plain substring, `*`/`?` wildcard, or Java regex; path `include`/`exclude`, offset/limit paging, `file:line` + column for text matches, `production`/`test` labels, `by_scope`, `sources` and `workspace_scan` scan statistics |
 | `get_file_info` | File details: symbols (with qualified_name), code chunks, call relationships |
 | `search_config` | Search config files (YAML / Properties / .env) |
-| `find_dependencies` | Search project dependencies (Maven / Gradle) |
+| `find_dependencies` | Search project dependencies (Maven / Gradle / Ant Ivy) |
 | `health` | Server health check with status, per-project statistics + index readiness (`state`, `indexing`, `notice`, `index_notice`) and top-level `ready_projects` / `empty_projects` / `stale_projects` / `indexing_projects` |
 | `list_projects` | List projects with index readiness fields (`state`, `indexing`, `notice`, …) plus `ready` / `not_ready` counts (multi-project mode only) |
 | `search_all_projects` | Same engine and result structure as `search_code`, across projects (multi-project mode; same parameters, per-project `limit` default 10); unready projects carry `index_notice`, per-project failures appear in `errors` |
@@ -675,6 +675,21 @@ texts. `search_config` and `find_dependencies` treat `%`, `_` and `\` in `query`
 `COUNT(*)` total. Legacy flat config aliases coexist within the same section again (nested keys still win);
 invalid YAML booleans such as an unquoted integer `1` are rejected with `config_error` — use `true`/`false`.
 
+**Config parsers and Ant/Ivy dependencies (2.9.0).** YAML config entries now take their `line` from each nested
+leaf key's own mapping node (previously a duplicate leaf name anywhere in the file could report the wrong line).
+`.properties` parsing now supports whitespace separators (including `key value` and `key = value`), `#`/`!`
+comments, logical-line continuations with an odd trailing backslash, `\uXXXX`/`\n`/`\t`/`\r`/`\f` escapes and a
+UTF-8 BOM; a trailing comment after a value is part of the value (Java properties have no inline comments). `.env`
+parsing strips a lower-case `export ` prefix and unquoted ` #` inline comments while preserving `#` inside quoted
+values and URLs such as `https://host/#frag`. `find_dependencies` additionally parses Ant Ivy dependencies from
+`ivy.xml` and inline Ivy `<dependency>` elements in `build.xml` (`dep_type: "IVY"`, `scope` inferred
+heuristically from `conf`, e.g. `compile->default(compile)`→`compile`, `test`→`test`, `provided`/`system`→`provided`,
+`runtime`→`runtime`). This is static attribute parsing — Ant is never executed, and `fileset`/`pathelement`/`file`
+dependencies are not counted. Ant multi-module builds are not auto-discovered; only modules inside the scanned root
+are parsed. The result carries a `notice` explaining these limits. Existing databases are migrated in place
+(`dependencies` CHECK constraint gains `'IVY'`), and the default `include_patterns` now also contain
+`**/build.xml` and `**/ivy.xml`.
+
 - After changing `.gitignore`, run `reindex`: files that became ignored are removed from the index, and incremental
   indexing skips newly added out-of-scope files.
 - `find_references`, `get_call_graph`, `detect_dead_code` and other structural tools only see files that are
@@ -916,6 +931,8 @@ include_patterns:
   - "**/pom.xml"
   - "**/build.gradle"
   - "**/build.gradle.kts"
+  - "**/build.xml"
+  - "**/ivy.xml"
 
 # Exclude patterns (files to skip)
 exclude_patterns:
@@ -991,7 +1008,7 @@ the startup index for empty projects — explicit `reindex` calls and the HTTP c
 | `extract_javadoc` | bool | `false` | Extract Javadoc comments |
 | `follow_symlinks` | bool | `false` | Follow symbolic links |
 | `respect_gitignore` | bool | `true` | Honor `.gitignore` (root + nested, `!` negations, `.git/info/exclude`) for indexing, incremental indexing, cleanup and `search_code` workspace text scan. Set to `false` to include gitignored paths |
-| `include_patterns` | list | `["**/*.java", "**/*.kt", "**/*.kts", "**/*.scala", "**/*.sc", "**/*.sh", "**/*.bash", "**/*.zsh", "**/*.ksh", "**/*.fish", "**/*.yml", "**/*.yaml", "**/*.properties", "**/*.env", "**/pom.xml", "**/build.gradle", "**/build.gradle.kts"]` | File patterns to index (limits indexing only; `search_code` text scan is not limited by them) |
+| `include_patterns` | list | `["**/*.java", "**/*.kt", "**/*.kts", "**/*.scala", "**/*.sc", "**/*.sh", "**/*.bash", "**/*.zsh", "**/*.ksh", "**/*.fish", "**/*.yml", "**/*.yaml", "**/*.properties", "**/*.env", "**/pom.xml", "**/build.gradle", "**/build.gradle.kts", "**/build.xml", "**/ivy.xml"]` | File patterns to index (limits indexing only; `search_code` text scan is not limited by them) |
 | `exclude_patterns` | list | `["**/target/**", "**/build/**", "**/.git/**", "**/node_modules/**"]` | File patterns skipped by indexing and by `search_code` workspace text scan (applied after `.gitignore`) |
 | `db_name` | string | `index.db` | Database filename |
 | `log_level` | string | `INFO` | Log level (DEBUG/INFO/WARN/ERROR) |

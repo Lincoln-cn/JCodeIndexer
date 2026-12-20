@@ -77,6 +77,7 @@ public class Indexer {
     private final ConfigFileParser configFileParser;
     private final PomParser pomParser;
     private final GradleParser gradleParser;
+    private final AntParser antParser;
     private final Chunker chunker;
 
     private volatile boolean indexing = false;
@@ -96,6 +97,7 @@ public class Indexer {
         this.configFileParser = new ConfigFileParser();
         this.pomParser = new PomParser();
         this.gradleParser = new GradleParser();
+        this.antParser = new AntParser();
         this.chunker = new Chunker();
     }
 
@@ -134,14 +136,15 @@ public class Indexer {
             List<Path> configFileFiles = new ArrayList<>();
             List<Path> pomFiles = new ArrayList<>();
             List<Path> gradleFiles = new ArrayList<>();
+            List<Path> antFiles = new ArrayList<>();
 
-            scanFiles(projectRoot, scope, javaFiles, kotlinFiles, scalaFiles, shellFiles, configFileFiles, pomFiles, gradleFiles);
+            scanFiles(projectRoot, scope, javaFiles, kotlinFiles, scalaFiles, shellFiles, configFileFiles, pomFiles, gradleFiles, antFiles);
 
-            int totalFiles = javaFiles.size() + kotlinFiles.size() + scalaFiles.size() + shellFiles.size() + configFileFiles.size() + pomFiles.size() + gradleFiles.size();
+            int totalFiles = javaFiles.size() + kotlinFiles.size() + scalaFiles.size() + shellFiles.size() + configFileFiles.size() + pomFiles.size() + gradleFiles.size() + antFiles.size();
             progress.onPhaseEnd("扫描文件");
             long tScanEnd = System.currentTimeMillis();
-            log.info("扫描到 {} 个文件 (Java={}, Kotlin={}, Scala={}, Shell={}, Config={}, POM={}, Gradle={})",
-                totalFiles, javaFiles.size(), kotlinFiles.size(), scalaFiles.size(), shellFiles.size(), configFileFiles.size(), pomFiles.size(), gradleFiles.size());
+            log.info("扫描到 {} 个文件 (Java={}, Kotlin={}, Scala={}, Shell={}, Config={}, POM={}, Gradle={}, Ant={})",
+                totalFiles, javaFiles.size(), kotlinFiles.size(), scalaFiles.size(), shellFiles.size(), configFileFiles.size(), pomFiles.size(), gradleFiles.size(), antFiles.size());
 
             // 2. 并行对比 SHA-1，找出需要更新的文件
             progress.onPhaseStart("比对哈希", totalFiles);
@@ -175,6 +178,7 @@ public class Indexer {
             allFiles.addAll(configFileFiles);
             allFiles.addAll(pomFiles);
             allFiles.addAll(gradleFiles);
+            allFiles.addAll(antFiles);
 
             // 预取所有 fileMeta（一次 SQL）
             Map<String, FileMeta> existingMeta = storage.findAllFileMeta();
@@ -470,6 +474,12 @@ public class Indexer {
                 List.of(), List.of(), List.of());
         } else if (GradleParser.isGradleFile(fileName)) {
             List<Dependency> deps = gradleParser.parse(relativePath, filePath);
+            return new FileParseResult(relativePath, fileName, sha1,
+                List.of(), List.of(), List.of(), List.of(), List.of(), deps,
+                List.of(), List.of(), List.of(), List.of(), List.of(), List.of(),
+                List.of(), List.of(), List.of());
+        } else if (AntParser.isAntFile(fileName)) {
+            List<Dependency> deps = antParser.parse(relativePath, filePath);
             return new FileParseResult(relativePath, fileName, sha1,
                 List.of(), List.of(), List.of(), List.of(), List.of(), deps,
                 List.of(), List.of(), List.of(), List.of(), List.of(), List.of(),
@@ -990,7 +1000,8 @@ public class Indexer {
                            List<Path> shellFiles,
                            List<Path> configFileFiles,
                            List<Path> pomFiles,
-                           List<Path> gradleFiles) throws IOException {
+                           List<Path> gradleFiles,
+                           List<Path> antFiles) throws IOException {
         Files.walkFileTree(root, new SimpleFileVisitor<>() {
             @Override
             public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
@@ -1031,6 +1042,8 @@ public class Indexer {
                         pomFiles.add(file);
                     } else if (GradleParser.isGradleFile(fileName)) {
                         gradleFiles.add(file);
+                    } else if (AntParser.isAntFile(fileName)) {
+                        antFiles.add(file);
                     }
                 } else if (KotlinParserAdapter.isKotlinFile(fileName) && !GradleParser.isGradleFile(fileName)) {
                     kotlinFiles.add(file);
@@ -1044,6 +1057,8 @@ public class Indexer {
                     pomFiles.add(file);
                 } else if (GradleParser.isGradleFile(fileName)) {
                     gradleFiles.add(file);
+                } else if (AntParser.isAntFile(fileName)) {
+                    antFiles.add(file);
                 }
 
                 return FileVisitResult.CONTINUE;

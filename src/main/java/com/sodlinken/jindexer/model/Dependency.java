@@ -15,6 +15,6 @@ public record Dependency(
     String classifier
 ) {
     public enum DepType {
-        POM, GRADLE, PACKAGE_JSON
+        POM, GRADLE, PACKAGE_JSON, IVY
     }
 }

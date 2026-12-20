@@ -546,11 +546,11 @@ public class McpServer {
         // 9. find_dependencies
         Map<String, Object> findDepsParams = new LinkedHashMap<>();
         findDepsParams.put("query", Map.of("type", "string", "description", "搜索关键词（匹配 artifactId/groupId/version，如 spring, mybatis）。省略或传 * 返回所有依赖"));
-        findDepsParams.put("dep_type", Map.of("type", "string", "description", "依赖类型过滤: POM | GRADLE"));
+        findDepsParams.put("dep_type", Map.of("type", "string", "description", "依赖类型过滤: POM | GRADLE | IVY（Ant/Ivy）"));
         findDepsParams.put("limit", Map.of("type", "integer", "description", "最大返回数", "default", 20));
         if (multiProject) findDepsParams.put("project", projectParam);
         toolsArray.add(createTool("find_dependencies",
-            "【依赖分析】查找项目的 Maven/Gradle 依赖。使用场景：确认某个库是否已引入，查看依赖版本，分析依赖关系。",
+            "【依赖分析】查找项目的 Maven/Gradle/Ant(Ivy) 依赖。解析 pom.xml、build.gradle(.kts)、ivy.xml 以及 build.xml 内的 Ivy <dependency> 声明（静态启发式；不执行 Ant/Gradle）。使用场景：确认某个库是否已引入，查看依赖版本，分析依赖关系。",
             findDepsParams));
 
         // 10. health（健康检查）
@@ -1635,8 +1635,8 @@ public class McpServer {
         String depType = null;
         if (args.has("dep_type") && !args.get("dep_type").isJsonNull()) {
             depType = args.get("dep_type").getAsString().trim().toUpperCase(java.util.Locale.ROOT);
-            if (!java.util.Set.of("POM", "GRADLE").contains(depType)) {
-                throw new IllegalArgumentException("参数无效: dep_type 必须是 POM 或 GRADLE，实际为: " + depType);
+            if (!java.util.Set.of("POM", "GRADLE", "IVY").contains(depType)) {
+                throw new IllegalArgumentException("参数无效: dep_type 必须是 POM、GRADLE 或 IVY，实际为: " + depType);
             }
         }
         int limit = args.has("limit") ? args.get("limit").getAsInt() : 20;
@@ -1646,9 +1646,9 @@ public class McpServer {
 
         var deps = storage.searchDependencies(query, depType, limit, 0);
         int total = storage.countDependencies(query, depType);
-        return Map.of(
-            "project", resolveProjectName(args),
-            "dependencies", deps.stream().map(d -> Map.of(
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("project", resolveProjectName(args));
+        out.put("dependencies", deps.stream().map(d -> Map.of(
                 "id", d.id(),
                 "file", d.filePath(),
                 "line", d.line(),
@@ -1658,9 +1658,22 @@ public class McpServer {
                 "scope", d.scope(),
                 "type", d.depType().name(),
                 "classifier", d.classifier() != null ? d.classifier() : ""
-            )).toList(),
-            "total", total
-        );
+            )).toList());
+        out.put("total", total);
+        java.nio.file.Path root = ctx.config().getProjectRoot();
+        boolean antBuild = java.nio.file.Files.exists(root.resolve("build.xml"));
+        boolean ivyFile = java.nio.file.Files.exists(root.resolve("ivy.xml"));
+        boolean anyIvyDeps = !storage.searchDependencies("*", "IVY", 1, 0).isEmpty();
+        if (antBuild || ivyFile || anyIvyDeps) {
+            String source = ivyFile ? "ivy.xml" : (antBuild ? "build.xml" : "ivy.xml/build.xml");
+            String notice = "检测到 Ant 构建（" + source + "）：依赖仅通过 Ivy <dependency org/name/rev/conf> 静态启发式解析；"
+                + "不执行 Ant 任务、fileset/pathelement 等类路径声明不计入依赖，conf 到 scope 的映射为启发式。";
+            if (total == 0) {
+                notice += " 当前未解析到匹配依赖；请检查 ivy.xml/build.xml 中是否存在带 org/name/rev 属性的 <dependency> 声明。";
+            }
+            out.put("notice", notice);
+        }
+        return out;
     }
 
     private Map<String, Object> callFindImplementations(JsonObject args) throws Exception {

@@ -10,6 +10,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - 文档勘误：`detect_dead_code` 的 `framework_usage[]` 与 `read_write_asymmetry[]` 实际始终返回（随 `offset`/`limit` 分页），并不存在 `include_framework_usage` / `include_read_write_asymmetry` 参数；仅 `uncertain[]` 由 `include_uncertain` 控制折叠。已修正 README（中英）、CHANGELOG 与插件对接说明中的错误描述，实现与已发布的 v2.7.0 资产不变。
 
+## [2.9.0] - 2026-12-20
+
+### Fixed
+- **YAML 同名叶子键行号错位（#8）**：`ConfigFileParser` 改用 `Yaml.compose` 的 `MappingNode`/`SequenceNode` 位置标记，为每个完整点分路径叶子键记录自己的 1 基行号，同名叶子不再互相串行。
+- **`.properties` 解析不完整（#8）**：支持 `=`、`:` 与空白分隔（`key value`、`key = value`）；`#`/`!` 注释；奇数个尾部反斜杠续行（行号取逻辑行起始行）；`\uXXXX`/`\n`/`\t`/`\r`/`\f` 及转义分隔符；UTF-8 BOM。值后的 `#` 仍属于值（Java Properties 无行内注释）。
+- **`.env` 解析不完整（#8）**：剥离小写 `export ` 前缀；未加引号值的行内注释仅在前有空白的 `#` 开始，保留 `https://…/#frag`、`COLOR=#fff` 与带引号值中的 `#`；空值与未闭合引号有确定行为。
+
+### Added
+- **Ant / Ivy 依赖解析（#10）**：新增 `AntParser`，`find_dependencies` 支持 `dep_type: "IVY"`，解析 `ivy.xml` 与 `build.xml` 内联 Ivy `<dependency org/name/rev|revConstraint|version/conf/classifier>`（含命名空间前缀、单双引号、BOM、`conf="compile->default(compile)"` 这类含 `>` 的属性值）。`scope` 按 `conf` 启发式映射（`test`→`test`、`provided`/`system`→`provided`、`runtime`→`runtime`、其余→`compile`）。`ivy.xml` 缺失 `org` 时回退 `<info organisation>`。这是静态解析：不执行 Ant，不计 `fileset`/`pathelement`/`file` 依赖；Ant 多模块不自动发现。`find_dependencies` 结果在根目录存在 `build.xml`/`ivy.xml` 或索引内有 IVY 依赖时带 `notice` 说明限制。
+- `Dependency.DepType` 新增 `IVY`；旧库 `dependencies` 表 CHECK 约束通过 `migrateDependencyTypes` 就地迁移（保留已有 POM/GRADLE 行并重建索引），新库直接创建含 `'IVY'` 的表。
+- 默认 `Config.includePatterns` 追加 `**/build.xml`、`**/ivy.xml`；`ConfigFileParser` 会为它们产出 IVY 依赖行（`dependencies` 行号指向清单文件）。
+
+### Changed
+- 版本升至 `2.9.0`；MCP 工具数量、输出契约与索引格式保持兼容（`dep_type` 取值集合扩大，新增 `notice` 字段）。
+- 文档：[doc/index.md](doc/index.md) 工具数更正为 34；README 中英文补充 2.9.0 配置解析与 Ant/Ivy 说明及 `include_patterns` 默认值；新增[插件对接说明 2.9.0](doc/plugin-integration-2.9.0.md)。
+- 测试：`ConfigFileParserTest` 新增 6 个；新增 `AntParserTest`（4）、`AntDependencyIntegrationTest`（1）、`DependencyTypeMigrationTest`（2）。
+
 ## [2.8.0] - 2026-12-20
 
 ### Fixed

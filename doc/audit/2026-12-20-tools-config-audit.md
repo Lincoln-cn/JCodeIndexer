@@ -48,3 +48,11 @@
 - `doc/index.md:11` 仍写“26 个工具”，与 2.7.0 实际的 34 个不一致（文档陈旧）；`README.md` 的配置表问题已含在 #3。
 - `GradleParser` 类注释声称支持 `gradle.properties` 版本变量（`GradleParser.java:32`），实际 `parse` 只读传入的 `build.gradle(.kts)`；已在 #5 备注。
 - `audit_config_tree` 的 getter 调用按名称启发式、`ReadWriteAsymmetryAnalyzer` 的 `load*` 前缀重叠等为前一轮记录的低置信观察项，证据不足以列为缺陷，本轮未开 issue。
+
+## 修复记录（后续版本落地）
+
+- **2.8.0（2026-12-20）**：#2、#3、#4、#5、#6、#7、#9 已修复，详见 [CHANGELOG](../../CHANGELOG.md) 的 2.8.0 段；`doc/index.md` 工具数已更正为 34。
+- **2.9.0（2026-12-20）**：#8 与 #10 已修复。
+  - #8：`ConfigFileParser` YAML 行号改由 `Yaml.compose` 逐叶子键位置标记取得；`.properties` 支持空白分隔、`#`/`!` 注释、奇数尾部反斜杠续行、`\uXXXX` 等转义与 BOM；`.env` 支持小写 `export ` 前缀与未加引号值的行内注释（仅前有空白的 `#` 起始），保留引号内与 URL 中的 `#`。测试见 `ConfigFileParserTest`（新增 6 个用例）。
+  - #10：新增 `AntParser`，`Dependency.DepType.IVY`，`Schema`/`DatabaseManager.migrateDependencyTypes` 就地迁移 CHECK 约束；`Config.includePatterns` 与两个 README 默认值追加 `**/build.xml`、`**/ivy.xml`；`Indexer` 扫描/解析分派、`ModuleDiscovery` 识别根 Ant 构建、`McpServer.find_dependencies` 支持 `dep_type=IVY` 并附 `notice`。测试见 `AntParserTest`（4）、`AntDependencyIntegrationTest`（1）、`DependencyTypeMigrationTest`（2）。
+  - 2.9.0 全量验证：`JAVA_HOME=D:\Java\eclipse-jdk-21.0.7.6` 下 `mvn -o -q test` 退出码 0；Surefire 汇总 90 个测试类、680 个用例，0 失败 / 0 错误 / 0 跳过。
