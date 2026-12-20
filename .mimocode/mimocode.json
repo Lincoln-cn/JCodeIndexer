@@ -1,9 +1,0 @@
-{
-  "$schema": "https://mimo.xiaomi.com/mimocode/config.json",
-  "mcp": {
-    "java-code-indexer": {
-      "type": "local",
-      "command": ["C:\\Users\\Administrator\\scoop\\apps\\temurin-jdk\\current\\bin\\java.exe", "-jar", "D:\\Project\\java-code-indexer\\target\\java-code-indexer-2.0.0.jar", "--project-root", "D:\\Project\\java-code-indexer"]
-    }
-  }
-}
