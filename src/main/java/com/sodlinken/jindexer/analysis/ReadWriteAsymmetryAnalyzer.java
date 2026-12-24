@@ -9,6 +9,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * 读写不对称 / 半接线组件报告（2.7.0）。
@@ -75,8 +76,17 @@ public final class ReadWriteAsymmetryAnalyzer {
     }
 
     public static List<Component> analyze(List<Symbol> allSymbols, UsageResolver.Result usageResult) {
+        return analyze(allSymbols, usageResult, Set.of());
+    }
+
+    /**
+     * 3.2.0：skipOwnerNames 中的类型（按 qualifiedName 或简单名匹配）不参与半接线候选，用于跳过
+     * Lombok / Jackson / @ConfigurationProperties（含嵌套配置类）等由框架反射消费写入路径的类型。
+     */
+    public static List<Component> analyze(List<Symbol> allSymbols, UsageResolver.Result usageResult, Set<String> skipOwnerNames) {
         List<Component> out = new ArrayList<>();
         if (allSymbols == null || usageResult == null) return out;
+        Set<String> skip = skipOwnerNames == null ? Set.of() : skipOwnerNames;
 
         Map<String, List<Symbol>> methodsByFile = new LinkedHashMap<>();
         for (Symbol s : allSymbols) {
@@ -86,6 +96,8 @@ public final class ReadWriteAsymmetryAnalyzer {
 
         for (Symbol cls : allSymbols) {
             if (cls.kind() != Symbol.SymbolKind.CLASS) continue;
+            String clsQn = cls.qualifiedName() != null ? cls.qualifiedName() : cls.name();
+            if (skip.contains(clsQn) || skip.contains(cls.name())) continue;
             List<Symbol> methods = new ArrayList<>();
             for (Symbol m : methodsByFile.getOrDefault(normalize(cls.filePath()), List.of())) {
                 if (isOwnedBy(m, cls)) methods.add(m);
@@ -168,30 +180,31 @@ public final class ReadWriteAsymmetryAnalyzer {
         // 构造器/静态初始化
         if (lower.equals("<init>") || lower.equals("<clinit>")) return "OTHER";
 
-        String ret = m.returnType() == null ? "" : m.returnType().trim();
-        if (ret.isEmpty()) ret = returnTypeFromSignature(m.signature());
-        boolean isVoid = ret.equals("void") || ret.equals("Void");
-
-        if (isVoid) return "WRITE";
+        // 3.2.0：void 不再一律视为写入型——void render()/void validate() 等是读取/处理方法；
+        // 只有命中写入动词前缀的 void 方法（如 setState）才归 WRITE，否则按读取/处理方法归类，避免半接线误报。
         for (String p : WRITE_PREFIXES) {
-            if (startsWithWord(lower, p)) return "WRITE";
+            if (startsWithWord(name, p)) return "WRITE";
         }
         if (isRecordAccessor) return "READ";
         if (lower.startsWith("get") || lower.startsWith("is") || lower.startsWith("has")
                 || lower.startsWith("find") || lower.startsWith("query") || lower.startsWith("list")
                 || lower.startsWith("count")) return "READ";
         for (String p : READ_PREFIXES) {
-            if (startsWithWord(lower, p)) return "READ";
+            if (startsWithWord(name, p)) return "READ";
         }
         // 其余非 void 方法（服务方法、工厂方法等）默认视为读取型，但排除 static 工具/入口
         return "READ";
     }
 
-    private static boolean startsWithWord(String lower, String prefix) {
-        if (!lower.startsWith(prefix)) return false;
-        if (lower.length() == prefix.length()) return true;
-        char c = lower.charAt(prefix.length());
-        return !(c >= 'a' && c <= 'z') || prefix.length() <= 2;
+    /**
+     * 3.2.0：按原始驼峰方法名判断词首前缀——"setValue" 命中 "set"，"settings"/"settle" 不命中；
+     * 全小写的 "setvalue" 等无法区分边界的名字按保守原则不命中。
+     */
+    private static boolean startsWithWord(String name, String prefix) {
+        if (name == null || !name.startsWith(prefix)) return false;
+        if (name.length() == prefix.length()) return true;
+        char c = name.charAt(prefix.length());
+        return !(c >= 'a' && c <= 'z');
     }
 
     private static String returnTypeFromSignature(String signature) {

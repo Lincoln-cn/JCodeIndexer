@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<configuration>
+    <appender name="BENCH" class="bench.BenchAppender">
+        <pattern>%d %msg%n</pattern>
+    </appender>
+    <root level="INFO">
+        <appender-ref ref="BENCH"/>
+    </root>
+</configuration>

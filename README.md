@@ -139,12 +139,12 @@ Options:
 No flags → start MCP server over stdio.
 ```
 
-### Audit CLI (3.1.0)
+### Audit CLI (3.1.0, extended in 3.2.0)
 
 `audit` runs the static audits offline, without starting the MCP stdio server or depending on a model session. It reuses the same service layer and handlers as the MCP tools (`detect_dead_code`, `audit_config_tree`, `ReadWriteAsymmetryAnalyzer` via `jcode_audit`). It only reads an existing index database (`<data-dir>/index.db`) — it never creates or refreshes an index.
 
 ```
-java -jar java-code-indexer-3.1.0.jar audit <dead-code|config|half-wired|all> [options]
+java -jar java-code-indexer-3.2.0.jar audit <dead-code|config|half-wired|all> [options]
 
 Options:
   --project-root <dir>    Project root (default: current directory; must exist)
@@ -159,16 +159,16 @@ Examples:
 
 ```powershell
 # JSON dead-code report to the default directory (<project>/.jindexer/reports/<ts>-dead-code.json)
-java -jar java-code-indexer-3.1.0.jar audit dead-code --project-root D:\work\my-app
+java -jar java-code-indexer-3.2.0.jar audit dead-code --project-root D:\work\my-app
 
 # All three audits, Markdown + JSON, custom output directory
-java -jar java-code-indexer-3.1.0.jar audit all --project-root D:\work\my-app --data-dir D:\work\my-app\.jindexer --format both --out D:\work\reports
+java -jar java-code-indexer-3.2.0.jar audit all --project-root D:\work\my-app --data-dir D:\work\my-app\.jindexer --format both --out D:\work\reports
 
 # Configuration audit as Markdown only
-java -jar java-code-indexer-3.1.0.jar audit config --project-root D:\work\my-app --format md
+java -jar java-code-indexer-3.2.0.jar audit config --project-root D:\work\my-app --format md
 ```
 
-Kinds map to the MCP results as follows: `dead-code` = `dead_code` (certain candidates) + `dead_code_uncertain`; `half-wired` = `read_write_asymmetry` components; `config` = `config_unbound` + `config_bound_but_unread`; `all` = dead-code + half-wired + config. Uncertain entries are always expanded (like `include_uncertain=true`), and the dead-code summary follows `detect_dead_code` defaults unless `--include-fields` is passed.
+Kinds map to the MCP results as follows: `dead-code` = `dead_code` (certain candidates) + `dead_code_uncertain` + `framework_usage` (positive framework/reflective use findings, 3.2.0 — never dead-code candidates); `half-wired` = `read_write_asymmetry` components; `config` = `config_unbound` + `config_bound_but_unread`; `all` = dead-code + half-wired + config. Uncertain entries are always expanded (like `include_uncertain=true`), and the dead-code summary follows `detect_dead_code` defaults unless `--include-fields` is passed. All listed rows, including the positive `framework_usage` findings, are counted in `findings_total` and `by_type`; `framework_usage` is also counted separately in `summary.framework_usage_total` and is never part of the dead-code candidate set.
 
 Output files are named `<out>/<yyyyMMdd-HHmmss-SSS>-<kind>.{json,md}` (local timestamp; shared prefix when both formats are written). On success stdout prints one JSON receipt `{ok:true, exit_code:0, kind, format, report_schema_version, files:[...], findings_total, message:""}`, where `files` lists the absolute paths of every written report. For failures, stderr prints `[audit] <reason>` (plus usage for argument errors), and for non-Markdown output stdout also prints a failure receipt `{ok:false, exit_code, error:"index_unavailable"|"audit_failed", message}`.
 
@@ -178,17 +178,17 @@ Exit codes:
 |------|---------|
 | `0` | Reports generated successfully |
 | `2` | Argument error — unknown/missing audit kind, unknown flag, missing option value, invalid `--format`, non-existent `--project-root`, or invalid configuration (`ConfigException`) |
-| `3` | Index unavailable — database missing, index empty, legacy index format, incomplete AST usage evidence, or index state cannot be assessed. Nothing is generated; the message tells you to run `--index` first: `java -jar java-code-indexer-3.1.0.jar --project-root <dir> --data-dir <dir> --index` (or MCP `initialize`/`reindex`) |
+| `3` | Index unavailable — database missing, index empty, legacy index format, incomplete AST usage evidence, or index state cannot be assessed. Nothing is generated; the message tells you to run `--index` first: `java -jar java-code-indexer-3.2.0.jar --project-root <dir> --data-dir <dir> --index` (or MCP `initialize`/`reindex`) |
 | `1` | Other runtime error (for example a failure while writing reports) |
 
 Report schema (`report_schema_version: 1`, JSON):
 
 - `metadata` — `tool_version`, `generated_at` (ISO-8601 UTC), `project_root`, `data_dir`, `git {commit, dirty, dirty_digest, dirty_files}`, `index {state, detection, message, ...}` (health assessment without the changed-path list).
-- `summary` — `findings_total`, `by_type {dead_code, dead_code_uncertain, read_write_asymmetry, config_unbound, config_bound_but_unread}` (only the types in scope are populated), plus per-audit details: `dead_code` (the MCP `detect_dead_code` summary), `half_wired {components_total}`, `config` (the MCP `audit_config_tree` summary).
+- `summary` — `findings_total`, `by_type {dead_code, dead_code_uncertain, framework_usage, read_write_asymmetry, config_unbound, config_bound_but_unread}` (only the types in scope are populated; `findings_total` is the number of listed findings including positive `framework_usage` findings — they are never dead-code candidates), plus per-audit details: `dead_code` (the MCP `detect_dead_code` summary), `framework_usage_total` (3.2.0), `half_wired {components_total}`, `config` (the MCP `audit_config_tree` summary).
 - `findings[]` — `{id, type, name, qualified_name, file, line, confidence, reason, verify_commands[], evidence[], details}`; one entry per candidate/target, with the raw MCP item preserved under `details`.
 - `evidence[]` — flattened `{finding_id, type, file, line, role, location}` with `location` formatted as `file:line` (`role` is e.g. `definition`, `usage_sample`, `write_method`, `read_method`, `prod_call`, `occurrence`).
 - `verify_commands[]` — de-duplicated commands collected from all findings, in order.
-- `coverage` — `dead_code {statement, include_fields, include_uncertain, usage_evidence_complete, usages_indexed, ast_usage_version, usage_status}`, `half_wired {statement}`, `config {statement}` for the audits in scope.
+- `coverage` — `dead_code {statement, include_fields, include_uncertain, usage_evidence_complete, usages_indexed, ast_usage_version, usage_status}`, `half_wired {statement}`, `config {statement}` for the audits in scope (3.2.0 adds the calibrated-rule notes to the `dead_code`/`half_wired` statements).
 - `limits[]` — human-readable coverage limits and caveats (always includes a "static candidates are not proof" note; flags a stale index when applicable). Audits are static: reflection, dynamic proxies, SpEL/EL, templates, generated code and unindexed external callers are out of scope, so verify every candidate before deleting or changing code.
 
 The Markdown report contains the same data as headings `摘要`, `发现`, `证据表（file:line）`, `核实命令（全部去重）`, `coverage（覆盖范围）` and `limits（限制）`. A stale index is still audited; `limits` then notes the state, and re-running `reindex` first is recommended.
@@ -869,9 +869,11 @@ candidates:
      `excluded_by`).
     - **Ambiguous** — a production ambiguous usage (`ambiguous_usage`: several same-name candidates could receive the
       usage, or receiver type is unknown and the name is not unique), only test-source references/usage
-      (`used_only_by_tests`), only an identifier inside an annotation string literal (`annotation_string_mention`,
-      e.g. `@Value("#{vault.refresh()}")`, `@PreAuthorize("@auth.check()")`; expression evaluation is not performed
-      and the claim is name-level only), only a lexical text mention (`text_mention_only`), or only self-usage
+       (`used_only_by_tests`), only an identifier inside an annotation string literal (`annotation_string_mention`,
+       e.g. `@Value("#{vault.refresh()}")`, `@PreAuthorize("@auth.check()")`; expression evaluation is not performed
+       and the claim is name-level only), only an identifier inside a plain string literal or text block
+       (`string_literal_mention`, 3.2.0 — e.g. a log message or documentation string naming the symbol; text blocks are
+       covered, comments/imports are not), only a lexical text mention (`text_mention_only`), or only self-usage
       (`self_reference_only`): listed in `uncertain[]` with `confidence: "low"`, never in `dead_code[]`.
       `summary.uncertain_total` / `uncertain_by_reason` always report the full counts; `uncertain[]` is folded to absent
       unless `include_uncertain: true`.
@@ -890,27 +892,36 @@ candidates:
      `warning`, and `coverage` states that AST usage evidence is incomplete. When this happens the detector
      invalidates the project's health cache so an immediately following `index_status` reflects the stale state. An empty
      `symbol_usages` table alone never triggers this gate.
-   - **Framework usage (2.7.0, separate list)** — evidence that a framework or the reflective runtime uses the symbol
-     is reported in **`framework_usage[]`** with `category: "framework_or_reflective_usage"` and `confidence: "high"`
-     (it is a positive framework-use finding, not a dead-code candidate) instead of remaining in
-     `dead_code[]`/`uncertain[]`. `reason` is one of `logback_reflection_setter` (a class referenced via
-     `class="…"` in a `logback*.xml` under the project — excluding `.git/target/build/out/dist/node_modules/.idea/
-     .jindexer/innerdoc` — and its `setX` methods), `injected_field` (`@Autowired`/`@Value`/`@Resource`/`@Inject`
-     fields), `record_accessor` (record component accessors), `jackson_accessor` (JavaBean accessors of a class
-     carrying any of the Jackson annotations in `DeadCodeDetector.JACKSON_ANNOTATIONS`: `@JsonCreator`,
-     `@JsonProperty`, `@JsonGetter`, `@JsonSetter`, `@JsonValue`, `@JsonAnyGetter`, …), `lombok_generated_accessor`
+   - **Framework usage (2.7.0, calibrated in 3.2.0, separate list)** — evidence that a framework or the reflective
+     runtime uses the symbol is reported in **`framework_usage[]`** with `category: "framework_or_reflective_usage"`
+     and `confidence: "high"` (it is a positive framework-use finding, not a dead-code candidate) instead of remaining
+     in `dead_code[]`/`uncertain[]`. `reason` is one of `logback_reflection_setter` (a `setX` method of a class
+     referenced via `class="…"` in a `logback*.xml` under the project — excluding `.git/target/build/out/dist/
+     node_modules/.idea/.jindexer/innerdoc` — **3.2.0 calibration:** only when the XML element instantiating the class
+     declares a matching property child, e.g. `<queue-size>` matches `setQueueSize`/`setQueuesize`; a class element
+     with no property children keeps the legacy name-only heuristic, and a non-configured `setX` now falls through to
+     normal evidence rules), `logback_xml_class` (3.2.0 — the `<appender>/<encoder>/<filter>/<layout>` class itself
+     referenced from `logback*.xml`), `injected_field` (`@Autowired`/`@Value`/`@Resource`/`@Inject` fields),
+     `record_accessor` (record component accessors), `jackson_accessor` (JavaBean accessors of a class carrying any of
+     the Jackson annotations in `DeadCodeDetector.JACKSON_ANNOTATIONS`: `@JsonCreator`, `@JsonProperty`,
+     `@JsonGetter`, `@JsonSetter`, `@JsonValue`, `@JsonAnyGetter`, …), `jackson_annotated_field` (3.2.0 — with
+     `include_fields=true`, candidate fields annotated with Jackson annotations are framework usage), `lombok_generated_accessor`
      (JavaBean accessors of `@Data`/`@Getter`/`@Setter`/`@Builder`-style Lombok classes), `configuration_binding_accessor`
      (setters in a `@ConfigurationProperties` class) and `persistence_accessor` (`@Entity`/`@Document`-style
      accessors). `summary.framework_usage_total` gives the full count; entries are always returned in
      `framework_usage[]` on the current page (paged by `offset`/`limit`).
-   - **Read/write asymmetry (2.7.0, separate list)** — `ReadWriteAsymmetryAnalyzer` classifies the methods of each
-     class by name and return type: `void` methods and names starting with `set/with/put/add/remove/delete/save/store/
+   - **Read/write asymmetry (2.7.0, calibrated in 3.2.0, separate list)** — `ReadWriteAsymmetryAnalyzer` classifies the
+     methods of each class by name and return type: names starting with `set/with/put/add/remove/delete/save/store/
      cache/publish/emit/send/handle/process/update/insert/upsert/append/register/…` (full list `WRITE_PREFIXES`) are
-     **write-role**; other non-void methods (getters `get*/is*/has*`, `find*/query*/list*/load*/read*/count*/…` and
-     by default other returning methods) are **read-role**. Calls are production `CALL` usages that resolve with
-     `EXACT` to that method; self-calls and unresolved/ambiguous calls are not counted, test-file calls are counted
-     separately (`test_calls`). Classes that have both roles, at least one production read call, and **zero**
-     production write calls are listed in **`read_write_asymmetry[]`**: `class_name`, `qualified_name`, `file`,
+     **write-role**; **3.2.0 calibration:** a `void` method that does not start with a write verb (for example
+     `render`, `run`) is no longer treated as a write path (it is neither write nor read), so a display-only void
+     method no longer hides a genuinely half-wired writer. Other non-void methods (getters `get*/is*/has*`,
+     `find*/query*/list*/load*/read*/count*/…` and by default other returning methods) are **read-role**. Calls are
+     production `CALL` usages that resolve with `EXACT` to that method; self-calls and unresolved/ambiguous calls are
+     not counted, test-file calls are counted separately (`test_calls`). **3.2.0:** classes whose owner carries a
+     framework annotation (Lombok, Jackson, `@ConfigurationProperties`, persistence `@Entity`/`@Document`, injected
+     fields) are skipped. Classes that have both roles, at least one production read call, and **zero** production
+     write calls are listed in **`read_write_asymmetry[]`**: `class_name`, `qualified_name`, `file`,
      `line`, `category: "read_write_asymmetry"`, `confidence: "medium"`, `reason:
      "read_paths_called_but_write_paths_uncalled"`, `confidence_reason` (a prose explanation), `write_prod_calls`,
      `read_prod_calls`, `write_test_calls`, `read_test_calls`, `write_methods`/`read_methods` (each `name`,
@@ -1335,7 +1346,7 @@ git push origin vVERSION
 ## Testing
 
 ```bash
-# Run all tests (585 tests)
+# Run all tests (96 test classes / 723 tests in 3.2.0)
 mvn test
 
 # Run specific test class
@@ -1343,7 +1354,34 @@ mvn test -Dtest=JavaParserAdapterTest
 
 # Run performance benchmarks
 mvn test -Dtest=PerformanceBenchmarkTest
+
+# Run the calibrated-rule regression tests (fixed hand-labeled fixture)
+mvn test -Dtest=M3PrecisionBenchmarkTest,M3RuleCalibrationTest
 ```
+
+---
+
+## Precision Benchmark (3.2.0)
+
+`scripts/benchmark/` holds a fixed, hand-labeled JVM fixture and an offline harness that builds a
+temporary index with the released jar, runs the audit CLI on it, and compares the report with
+`ground-truth.json`. It measures the precision of high-confidence dead-code candidates, the
+recall proxy over high-eligible ground truth, framework-usage classification, read/write
+asymmetry, and config audit `unbound` / `bound_but_unread` results; it does **not** measure real
+production recall.
+
+```powershell
+# default: target\java-code-indexer-3.2.0.jar, work dir target\benchmark\work\3.2.0
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\benchmark\run-benchmark.ps1
+
+# verify the regression against the previous release jar in a separate work dir
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\benchmark\run-benchmark.ps1 `
+  -Jar target\java-code-indexer-3.1.0.jar -WorkDir target\benchmark\work\baseline-3.1.0
+```
+
+Each run writes `result.json`, the generated audit report and logs under the work dir. The
+labeled sample, counting rules, numbers and limits are documented in
+[doc/benchmark/3.2.0-precision.md](doc/benchmark/3.2.0-precision.md).
 
 ---
 

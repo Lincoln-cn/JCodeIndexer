@@ -2410,9 +2410,14 @@ public class McpServer {
     public static Map<String, Object> computeConfigTreeAudit(StorageService storage, String projectName, int limit) throws Exception {
         List<ConfigEntry> entries = storage.findAllConfigEntries();
         List<ConfigBinding> bindings = storage.findAllConfigBindings();
+        List<Symbol> allSymbols = storage.listAllSymbols(Integer.MAX_VALUE);
+        Map<Long, Symbol> byId = new HashMap<>();
+        for (Symbol s : allSymbols) byId.put(s.id(), s);
 
         // ---------- 1) 未被消费的配置键 ----------
         List<String> bindingKeys = new ArrayList<>();
+        // 3.2.0：复杂类型（Map/List/嵌套配置对象等）字段的绑定键 —— 其下层任意键由 Binder 整体消费
+        List<String> containerBindingKeys = new ArrayList<>();
         List<ConfigBinding> cpBindings = new ArrayList<>();
         for (ConfigBinding b : bindings) {
             String bKey = ConfigBindingExtractor.canonicalPropertyName(b.configKey() == null ? "" : b.configKey());
@@ -2421,8 +2426,17 @@ public class McpServer {
                 if (!bKey.isEmpty()) {
                     bindingKeys.add(bKey);
                     if (b.fieldName() != null && !b.fieldName().isBlank()) {
-                        bindingKeys.add(ConfigBindingExtractor.canonicalPropertyName(
-                            bKey + "." + ConfigBindingExtractor.toKebabCase(b.fieldName())));
+                        // 3.2.0：@ConfigurationProperties 字段绑定的 configKey 通常已包含字段段（bench.props.custom），
+                        // 不能无条件再追加一次字段名（否则得到 bench.props.custom.custom，容器前缀无法匹配真实子键）。
+                        String fieldSuffix = ConfigBindingExtractor.toKebabCase(b.fieldName());
+                        String fieldKey = bKey.endsWith("." + fieldSuffix)
+                            ? bKey
+                            : ConfigBindingExtractor.canonicalPropertyName(bKey + "." + fieldSuffix);
+                        bindingKeys.add(fieldKey);
+                        Symbol fieldSym = configBoundField(b, allSymbols, byId);
+                        if (fieldSym != null && isComplexConfigType(fieldSym.returnType())) {
+                            containerBindingKeys.add(fieldKey);
+                        }
                     }
                 }
             } else if (!bKey.isEmpty()) {
@@ -2452,6 +2466,15 @@ public class McpServer {
                 if (bk.equals(nk) || bk.startsWith(nk + ".")) {
                     consumed = true;
                     break;
+                }
+            }
+            if (!consumed) {
+                // 3.2.0：Map/List/嵌套对象字段整体绑定 —— 其子键（bench.props.custom.dynamic-key 等）由 Binder 消费
+                for (String ck : containerBindingKeys) {
+                    if (nk.startsWith(ck + ".")) {
+                        consumed = true;
+                        break;
+                    }
                 }
             }
             if (consumed) continue;
@@ -2486,11 +2509,16 @@ public class McpServer {
         List<Map<String, Object>> unread = new ArrayList<>();
         int unreadTotal = 0;
         if (!cpBindings.isEmpty()) {
-            List<Symbol> allSymbols = storage.listAllSymbols(Integer.MAX_VALUE);
             List<com.sodlinken.jindexer.model.SymbolUsage> allUsages = storage.findAllSymbolUsages();
             UsageResolver.Result resolved = new UsageResolver(allSymbols, allUsages).resolveAll();
-            Map<Long, Symbol> byId = new HashMap<>();
-            for (Symbol s : allSymbols) byId.put(s.id(), s);
+            Map<Long, Set<String>> configAnnsBySymbol = new HashMap<>();
+            for (Annotation a : storage.findAnnotationsByNames(com.sodlinken.jindexer.analysis.FrameworkRules.allAnnotations())) {
+                configAnnsBySymbol.computeIfAbsent(a.symbolId(), k -> new HashSet<>()).add(a.name());
+            }
+            Map<String, List<Symbol>> configClassesBySimpleName = new HashMap<>();
+            for (Symbol s : allSymbols) {
+                if (s.kind() == Symbol.SymbolKind.CLASS) configClassesBySimpleName.computeIfAbsent(s.name(), k -> new ArrayList<>()).add(s);
+            }
 
             for (ConfigBinding b : cpBindings) {
                 if (b.fieldName() == null || b.fieldName().isBlank()) continue;
@@ -2500,9 +2528,11 @@ public class McpServer {
                     for (Symbol s : allSymbols) {
                         if (s.kind() == Symbol.SymbolKind.FIELD && s.name().equals(b.fieldName())
                                 && s.filePath() != null && s.filePath().equals(b.filePath())
-                                && Math.abs(s.startLine() - b.startLine()) <= 2) { owner = s; break; }
+                        && Math.abs(s.startLine() - b.startLine()) <= 2) { owner = s; break; }
                     }
                 }
+                // 3.2.0：Lombok 注解类由生成的 getter/equals/hashCode/toString 读取字段，不能报 bound_but_unread
+                if (owner != null && isLombokOwned(owner, configClassesBySimpleName, configAnnsBySymbol)) continue;
                 String ownerSimple = owner != null ? owner.name() : null;
                 String cap = b.fieldName().substring(0, 1).toUpperCase(Locale.ROOT) + b.fieldName().substring(1);
                 Set<String> getterNames = new LinkedHashSet<>();
@@ -2584,6 +2614,54 @@ public class McpServer {
             + "不能覆盖反射、SpEL、模板、Lombok 生成方法内部使用或未索引模块。所有条目为 medium 置信候选，请先确认索引新鲜度并用 verify_commands 复核。");
         out.put("notice", "配置审计结果是静态候选而非证明：无绑定消费的键可能被框架/自定义代码消费；已绑定但零读取的字段可能是刻意保留的回显/元数据或由自动生成方法使用。");
         return out;
+    }
+
+    private static Symbol configBoundField(ConfigBinding b, List<Symbol> allSymbols, Map<Long, Symbol> byId) {
+        Symbol s = b.symbolId() > 0 ? byId.get(b.symbolId()) : null;
+        if (s != null && s.kind() == Symbol.SymbolKind.FIELD) return s;
+        if (b.fieldName() == null || b.fieldName().isBlank()) return null;
+        for (Symbol x : allSymbols) {
+            if (x.kind() == Symbol.SymbolKind.FIELD && b.fieldName().equals(x.name())
+                    && x.filePath() != null && x.filePath().equals(b.filePath())
+                    && Math.abs(x.startLine() - b.startLine()) <= 2) return x;
+        }
+        return null;
+    }
+
+    private static final Set<String> SCALAR_CONFIG_TYPES = Set.of(
+        "String", "byte", "short", "int", "long", "float", "double", "boolean", "char",
+        "Byte", "Short", "Integer", "Long", "Float", "Double", "Boolean", "Character",
+        "BigDecimal", "BigInteger", "Duration", "Instant", "LocalDate", "LocalDateTime", "LocalTime",
+        "OffsetDateTime", "OffsetTime", "ZonedDateTime", "ZoneId", "Date", "UUID", "URI", "URL",
+        "Charset", "Pattern", "Locale", "Class", "File", "Path", "Resource", "InetAddress");
+
+    /** 3.2.0：Map/List/Set/数组/项目内嵌套对象等复杂配置字段的下层子键由 Binder 整体消费，不应报告为 unbound。 */
+    private static boolean isComplexConfigType(String returnType) {
+        if (returnType == null) return false;
+        String t = returnType.trim();
+        if (t.endsWith("[]")) return true;
+        int lt = t.indexOf('<');
+        String raw = lt >= 0 ? t.substring(0, lt).trim() : t;
+        int dot = raw.lastIndexOf('.');
+        if (dot >= 0) raw = raw.substring(dot + 1);
+        if (raw.isEmpty()) return false;
+        return !SCALAR_CONFIG_TYPES.contains(raw);
+    }
+
+    /** 3.2.0：配置字段所属类是 Lombok 注解类时，字段由生成的 getter/equals/hashCode/toString 读取。 */
+    private static boolean isLombokOwned(Symbol fieldSymbol, Map<String, List<Symbol>> classesBySimpleName, Map<Long, Set<String>> annsBySymbol) {
+        if (fieldSymbol.parentClass() == null) return false;
+        List<Symbol> owners = classesBySimpleName.getOrDefault(fieldSymbol.parentClass(), List.of());
+        Symbol ownerClass = null;
+        if (owners.size() > 1 && fieldSymbol.qualifiedName() != null) {
+            for (Symbol c : owners) {
+                if (c.qualifiedName() != null && fieldSymbol.qualifiedName().startsWith(c.qualifiedName() + ".")) { ownerClass = c; break; }
+            }
+        }
+        if (ownerClass == null && !owners.isEmpty()) ownerClass = owners.get(0);
+        if (ownerClass == null) return false;
+        return com.sodlinken.jindexer.analysis.FrameworkRules.matches(annsBySymbol.getOrDefault(ownerClass.id(), Set.of()),
+            com.sodlinken.jindexer.analysis.FrameworkRules.Target.TYPE, com.sodlinken.jindexer.analysis.FrameworkRules.Category.LOMBOK);
     }
 
     private Map<String, Object> callComplexityReport(JsonObject args) throws Exception {
@@ -2730,7 +2808,8 @@ public class McpServer {
         List<Symbol> allSymbolsForAsymmetry = storage.listAllSymbols(Integer.MAX_VALUE);
         UsageResolver.Result usageForAsymmetry = new UsageResolver(allSymbolsForAsymmetry, storage.findAllSymbolUsages()).resolveAll();
         List<com.sodlinken.jindexer.analysis.ReadWriteAsymmetryAnalyzer.Component> asymmetry =
-            com.sodlinken.jindexer.analysis.ReadWriteAsymmetryAnalyzer.analyze(allSymbolsForAsymmetry, usageForAsymmetry);
+            com.sodlinken.jindexer.analysis.ReadWriteAsymmetryAnalyzer.analyze(allSymbolsForAsymmetry, usageForAsymmetry,
+                frameworkConsumedWriteOwners(storage, allSymbolsForAsymmetry));
 
         Map<String, Object> summary = new LinkedHashMap<>();
         summary.put("total_candidates", report.candidateCount());
@@ -2797,6 +2876,76 @@ public class McpServer {
             + "read_write_asymmetry 列出“读取型方法有生产调用、写入型方法生产调用为 0”的半接线组件。dead_code/uncertain/framework_usage 的每一项在 evidence 内附 prod_refs/test_refs/last_test，并附 confidence_reason 与 verify_commands（git grep 核实命令）。"
             + "注解字符串（SpEL/EL/类名等）中的同名标识符只作为低置信线索 annotation_string_mention，不计入 text_occurrences。反射求值、动态代理、模板、跨模块未索引调用方无法覆盖，删除前必须人工复核。");
         return new DeadCodeAudit(report, asymmetry, frameworkUsage, out);
+    }
+
+    /**
+     * 3.2.0：由框架反射消费写入路径的类型（Lombok / Jackson 注解类、@ConfigurationProperties 类及其嵌套配置类）
+     * 不参与 read_write_asymmetry 半接线候选。返回 qualifiedName 与简单名的并集。
+     */
+    private static Set<String> frameworkConsumedWriteOwners(StorageService storage, List<Symbol> allSymbols) throws Exception {
+        Set<String> names = new HashSet<>();
+        Set<String> annotationNames = new HashSet<>(com.sodlinken.jindexer.analysis.FrameworkRules.allAnnotations());
+        annotationNames.addAll(DeadCodeDetector.JACKSON_ANNOTATIONS);
+        Map<Long, Set<String>> annsBySymbol = new HashMap<>();
+        for (Annotation a : storage.findAnnotationsByNames(annotationNames)) {
+            annsBySymbol.computeIfAbsent(a.symbolId(), k -> new HashSet<>()).add(a.name());
+        }
+        Map<String, List<Symbol>> classesBySimpleName = new HashMap<>();
+        for (Symbol s : allSymbols) {
+            if (s.kind() == Symbol.SymbolKind.CLASS) classesBySimpleName.computeIfAbsent(s.name(), k -> new ArrayList<>()).add(s);
+        }
+        Deque<Symbol> queue = new ArrayDeque<>();
+        Set<Long> visited = new HashSet<>();
+        for (Symbol c : allSymbols) {
+            if (c.kind() != Symbol.SymbolKind.CLASS) continue;
+            Set<String> a = annsBySymbol.getOrDefault(c.id(), Set.of());
+            boolean lombok = com.sodlinken.jindexer.analysis.FrameworkRules.matches(a,
+                com.sodlinken.jindexer.analysis.FrameworkRules.Target.TYPE, com.sodlinken.jindexer.analysis.FrameworkRules.Category.LOMBOK);
+            boolean jackson = a.stream().anyMatch(DeadCodeDetector.JACKSON_ANNOTATIONS::contains);
+            boolean persistence = com.sodlinken.jindexer.analysis.FrameworkRules.matches(a,
+                com.sodlinken.jindexer.analysis.FrameworkRules.Target.TYPE, com.sodlinken.jindexer.analysis.FrameworkRules.Category.PERSISTENCE);
+            boolean config = com.sodlinken.jindexer.analysis.FrameworkRules.matches(a,
+                com.sodlinken.jindexer.analysis.FrameworkRules.Target.TYPE, com.sodlinken.jindexer.analysis.FrameworkRules.Category.CONFIG_BOUND);
+            if (lombok || jackson || persistence || config) {
+                addOwnerNames(names, c);
+                if (config && visited.add(c.id())) queue.add(c);
+            }
+        }
+        while (!queue.isEmpty()) {
+            Symbol configCls = queue.poll();
+            if (configCls.name() == null) continue;
+            for (Symbol f : allSymbols) {
+                if (f.kind() != Symbol.SymbolKind.FIELD || f.parentClass() == null) continue;
+                String pc = f.parentClass();
+                boolean owned = pc.equals(configCls.name())
+                    || (configCls.qualifiedName() != null && (pc.equals(configCls.qualifiedName())
+                        || configCls.qualifiedName().endsWith("." + pc)));
+                if (!owned) continue;
+                String raw = rawConfigTypeName(f.returnType());
+                if (raw == null) continue;
+                for (Symbol nested : classesBySimpleName.getOrDefault(raw, List.of())) {
+                    addOwnerNames(names, nested);
+                    if (visited.add(nested.id())) queue.add(nested);
+                }
+            }
+        }
+        return names;
+    }
+
+    private static void addOwnerNames(Set<String> names, Symbol cls) {
+        if (cls.name() != null) names.add(cls.name());
+        if (cls.qualifiedName() != null) names.add(cls.qualifiedName());
+    }
+
+    private static String rawConfigTypeName(String returnType) {
+        if (returnType == null) return null;
+        String t = returnType.trim();
+        int lt = t.indexOf('<');
+        if (lt >= 0) t = t.substring(0, lt).trim();
+        while (t.endsWith("[]")) t = t.substring(0, t.length() - 2).trim();
+        int dot = t.lastIndexOf('.');
+        if (dot >= 0) t = t.substring(dot + 1);
+        return t.isEmpty() ? null : t;
     }
 
     /** 把 detect_dead_code 的完整未截断结果写到 <projectRoot>/.jindexer/exports/ 下。 */
@@ -2956,6 +3105,8 @@ public class McpServer {
                 "AST 用法证据不完整（索引更新中、版本不匹配或解析待重试），因此所有零证据候选都降级为 uncertain，不能给出确定性结论。";
             case "annotation_string_mention" ->
                 "仅在注解实参字符串（SpEL/EL/类名等）中出现同名标识符，无可解析的结构化用法；可能是动态求值入口。";
+            case "string_literal_mention" ->
+                "仅在普通字符串/文本块字面量（日志、消息、反射字符串等）中出现同名标识符，无可解析的结构化用法；可能是动态调用/配置字符串，降为低置信不确定。";
             case "injected_field" -> "字段带 @Autowired/@Value/@Resource 等注入注解，由框架运行时注入，不是死代码。";
             case "record_accessor" -> "record 组件由编译器生成/按名反射访问的访问器，属于 record/Jackson 框架使用面。";
             case "record_method" -> "record 组件方法，可能被序列化/记录式访问使用。";
@@ -2965,7 +3116,9 @@ public class McpServer {
             case "configuration_bound_class_method" -> "@ConfigurationProperties 类的方法，可能被绑定/元数据/验证框架使用。";
             case "persistence_accessor" -> "@Entity/@Document 等持久化类的访问器由 JPA/Jackson 等反射调用。";
             case "logback_reflection_setter" -> "类出现在 logback*.xml 中，其 set* 方法由 Logback 通过反射注入配置，不是死代码。";
+            case "logback_xml_class" -> "类出现在 logback*.xml 的 class 属性中，由 Logback 反射实例化并调用 setter，属于框架使用面。";
             case "jackson_accessor" -> "类带 Jackson 注解，其 JavaBean 访问器由 Jackson 序列化/反序列化反射调用。";
+            case "jackson_annotated_field" -> "字段带 Jackson 注解（@JsonProperty 等），由 Jackson 序列化/反序列化通过反射读写，属于框架使用面。";
             case "framework_entrypoint" -> "带 @Bean/@Scheduled/@EventListener/@RequestMapping 等框架入口注解，由框架回调。";
             case "explicit_used_by_annotation_attribute" -> "被其它符号的注解属性按名字引用。";
             case "implicit_stream_or_optional_method_reference" -> "作为方法引用在源码中出现。";

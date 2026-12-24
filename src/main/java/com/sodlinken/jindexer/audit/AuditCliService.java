@@ -354,6 +354,7 @@ public final class AuditCliService {
             if (wantDead) {
                 types.add("dead_code");
                 types.add("dead_code_uncertain");
+                types.add("framework_usage");
             }
             if (wantAsym) types.add("read_write_asymmetry");
             if (wantConfig) {
@@ -384,6 +385,10 @@ public final class AuditCliService {
             summary.put("findings_total", col.findings.size());
             summary.put("by_type", col.byType);
             if (wantDead && deadOut != null) summary.put("dead_code", deadOut.get("summary"));
+            if (wantDead && deadOut != null) {
+                Map<String, Object> ds = map(deadOut.get("summary"));
+                summary.put("framework_usage_total", ds.get("framework_usage_total"));
+            }
             if (wantAsym && deadOut != null) {
                 Map<String, Object> hw = new LinkedHashMap<>();
                 hw.put("components_total", listOf(deadOut.get("read_write_asymmetry")).size());
@@ -405,6 +410,7 @@ public final class AuditCliService {
                 dc.put("include_uncertain", true);
                 Map<String, Object> ds = map(deadOut.get("summary"));
                 dc.put("usage_evidence_complete", ds.get("usage_evidence_complete"));
+                dc.put("framework_usage_total", ds.get("framework_usage_total"));
                 dc.put("usages_indexed", ds.get("usages_indexed"));
                 dc.put("ast_usage_version", ds.get("ast_usage_version"));
                 dc.put("usage_status", ds.get("usage_status"));
@@ -414,6 +420,7 @@ public final class AuditCliService {
                     ? "死代码候选已包含字段（--include-fields）；注入字段/框架字段等仍按现有排除规则归入 framework_usage，不计入候选。"
                     : "死代码候选默认不包含字段（与 MCP detect_dead_code 默认 include_fields=false 一致）；需要字段级候选请加 --include-fields。");
                 limits.add("uncertain 始终展开（等价 include_uncertain=true）：不确定条目只作为线索，不计入确定性候选。");
+                limits.add("framework_usage 是框架/反射使用面的归类（Logback XML、Lombok、Jackson、@Autowired、@ConfigurationProperties 绑定等），不是死代码证据；只在 dead_code/uncertain 之外单列，不计入 findings_total 的负向判定。");
             }
             if (wantAsym && deadOut != null) {
                 Map<String, Object> hw = new LinkedHashMap<>();
@@ -552,8 +559,12 @@ public final class AuditCliService {
     }
 
     private static void collectDeadCode(Collector col, Map<String, Object> out) {
-        for (String key : List.of("dead_code", "uncertain")) {
-            String type = "dead_code".equals(key) ? "dead_code" : "dead_code_uncertain";
+        for (String key : List.of("dead_code", "uncertain", "framework_usage")) {
+            String type = switch (key) {
+                case "dead_code" -> "dead_code";
+                case "uncertain" -> "dead_code_uncertain";
+                default -> "framework_usage";
+            };
             if (!out.containsKey(key)) continue;
             for (Object o : listOf(out.get(key))) {
                 Map<String, Object> item = map(o);

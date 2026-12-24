@@ -1,0 +1,88 @@
+{
+  "schema_version": 1,
+  "benchmark": "jcodeindex-m3-precision",
+  "fixture": "scripts/benchmark/fixture",
+  "notes": [
+    "本文件是 scripts/benchmark/fixture 的人工标注真值，由 M3 精度基准脚本 run-benchmark.ps1 读取。",
+    "dead_code.high_expected：人工判定为真正未被生产/测试/框架使用、且按当前规则应进入 high 候选的内部符号。",
+    "dead_code.high_eligible_truth：人工判定为真正未使用且内部可见、按口径“应可被 high 召回”的全部符号；等于 high_expected 加上被规则保守排除的两个符号（BenchDto.internalNote 在 @Data 类内，BenchRecord.hiddenHelper 在 record 内）。",
+    "precision = TP / (TP + FP)，recall_proxy = TP / (TP + FN)；只统计 dead_code findings 中 confidence=high 的候选，medium 与 uncertain 不计入 high 指标，单列为观察项。",
+    "framework_usage_include_fields_expected：额外运行 `audit dead-code --include-fields`（同一索引），断言其中 framework_usage 的子集映射；用于覆盖 @Autowired 字段注入（默认 include_fields=false 时字段按 field_excluded_by_default 折叠）。"
+  ],
+  "dead_code": {
+    "high_expected": [
+      "bench.JacksonDto.internalHelper",
+      "bench.MentionSamples.realUnusedMethod",
+      "bench.RealDead.neverCalledPackagePrivate",
+      "bench.RealDead.neverCalledPrivate"
+    ],
+    "high_eligible_truth": [
+      "bench.BenchDto.internalNote",
+      "bench.BenchRecord.hiddenHelper",
+      "bench.JacksonDto.internalHelper",
+      "bench.MentionSamples.realUnusedMethod",
+      "bench.RealDead.neverCalledPackagePrivate",
+      "bench.RealDead.neverCalledPrivate"
+    ],
+    "public_surface_expected_medium": [
+      "bench.BenchAppender.setNotInXml",
+      "bench.DashboardView.render",
+      "bench.HalfWired.setState",
+      "bench.RealDead"
+    ],
+    "uncertain_expected": {
+      "bench.MentionSamples": "text_mention_only",
+      "bench.MentionSamples.annotationOnlyMethod": "annotation_string_mention",
+      "bench.MentionSamples.stringOnlyMethod": "string_literal_mention",
+      "bench.TestOnly": "used_only_by_tests",
+      "bench.TestOnly.onlyTested": "used_only_by_tests"
+    }
+  },
+  "framework_usage": {
+    "bench.BenchAppender": "logback_xml_class",
+    "bench.BenchAppender.setPattern": "logback_reflection_setter",
+    "bench.BenchDto.getName": "lombok_generated_accessor",
+    "bench.BenchDto.setName": "lombok_generated_accessor",
+    "bench.BenchProps.getOrphan": "configuration_binding_accessor",
+    "bench.BenchProps.setCustom": "configuration_binding_accessor",
+    "bench.BenchProps.setHost": "configuration_binding_accessor",
+    "bench.BenchProps.setOrphan": "configuration_binding_accessor",
+    "bench.JacksonDto.setValue": "jackson_accessor",
+    "bench.LombokProps.getToken": "lombok_generated_accessor",
+    "bench.LombokProps.setToken": "lombok_generated_accessor",
+    "bench.LombokView.setValue": "lombok_generated_accessor",
+    "bench.NestedChild.getName": "configuration_binding_accessor",
+    "bench.NestedChild.setName": "configuration_binding_accessor",
+    "bench.NestedProps.setChild": "configuration_binding_accessor",
+    "bench.OrphanProps.getToken": "configuration_binding_accessor",
+    "bench.OrphanProps.setToken": "configuration_binding_accessor"
+  },
+  "read_write_asymmetry_expected": [
+    "bench.HalfWired"
+  ],
+  "framework_usage_include_fields_expected": {
+    "bench.App.injectedProps": "injected_field"
+  },
+  "config_unbound_expected": [
+    "bench-typo.provider",
+    "bench.unbound-key"
+  ],
+  "config_bound_but_unread_expected": [
+    "bench.BenchProps.orphan#orphan",
+    "bench.OrphanProps.token#token"
+  ],
+  "expected_summary": {
+    "findings_total": 35,
+    "by_type": {
+      "dead_code": 8,
+      "dead_code_uncertain": 5,
+      "framework_usage": 17,
+      "read_write_asymmetry": 1,
+      "config_unbound": 2,
+      "config_bound_but_unread": 2
+    },
+    "dead_code_high_total": 4,
+    "dead_code_medium_total": 4,
+    "half_wired_components_total": 1
+  }
+}

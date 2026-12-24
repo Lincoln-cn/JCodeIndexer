@@ -1,0 +1,16 @@
+bench:
+  props:
+    host: localhost
+    orphan: not-read
+    custom:
+      dynamic-key: dynamic-value
+  nested:
+    child:
+      name: demo
+  lombok:
+    token: secret
+  orphan-prop:
+    token: unused-token
+  unbound-key: stray
+bench-typo:
+  provider: unknown

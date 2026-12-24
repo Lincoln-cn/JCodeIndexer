@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.2.0] - 2026-12-25
+
+### Added
+- **离线精度基准（M3）**：新增 `scripts/benchmark/`（固定人工标注 JVM 样本：17 个生产 Java 文件、1 个测试 Java 文件、`pom.xml`、`application.yml`、`logback.xml`，以及 `ground-truth.json`、`run-benchmark.ps1`、`README.md`）。样本覆盖 Logback XML 反射 setter、`@Autowired` 字段注入（`bench.App.injectedProps`）、record/Jackson/Lombok 访问器、配置绑定 setter、public_api、仅测试使用、字符串/注解字符串提及、真正未用、半接线组件、YAML 未绑定键与已绑定未读字段。脚本对发布 jar 在临时索引上运行 `index` + `audit all`，并额外运行 `audit dead-code --include-fields` 断言字段级 `framework_usage`（`bench.App.injectedProps → injected_field`），与真值比对并输出 `result.json`。实跑报告见 `doc/benchmark/3.2.0-precision.md`（口径、3.1.0 基线 vs 3.2.0 结果、coverage/limits 与何时不该用）。
+- **规则校准回归测试**：`M3PrecisionBenchmarkTest`（2 个用例：固定夹具上断言 high 候选的 TP/FP/FN 与 precision/召回代理、`framework_usage` 归类计数、`read_write_asymmetry` 组件、配置审计 `unbound` / `bound_but_unread` 数字，以及 MCP 服务层与 audit CLI 结果一致）与 `M3RuleCalibrationTest`（6 个用例：Logback setter 按 XML 属性归类、`jackson_annotated_field` 仅在 `include_fields` 时归类、普通字符串/文本块提及仅进 uncertain、非写入动词 `void` 不算半接线、框架注解 owner 跳过半接线、配置容器/嵌套前缀与 Lombok owner 跳过 unread）。
+- audit CLI 的 `dead-code` 审计新增 `framework_usage` finding 类型（`by_type.framework_usage` 与 `summary.framework_usage_total`），列出正向框架/反射使用（Logback XML 类与 setter、Lombok、Jackson、Spring 配置绑定、持久化、注入字段）；这些行计入 `findings_total`，但永不计入死代码候选。`report_schema_version` 仍为 `1`，仅新增可选键。
+
+### Changed / Fixed（规则校准，宁少勿滥）
+- **`DeadCodeDetector`**：Logback setter 改为与 `logback*.xml` 中实例化该类的元素属性子元素匹配（`<queue-size>` ↔ `setQueueSize`/`setQueuesize`）；未在 XML 中配置的 `setX` 不再被当作反射 setter 排除（无属性子元素的旧式类配置保留原按名启发式以兼容既有测试）；`logback*.xml` 中实例化的类自身进入 `framework_usage`（`logback_xml_class`）；带 Jackson 注解的字段在 `include_fields=true` 时进入 `framework_usage`（`jackson_annotated_field`）；普通字符串字面量/文本块中的标识符提及降级为 `uncertain`（`string_literal_mention`），不再作为 high 候选。
+- **`ReadWriteAsymmetryAnalyzer`**：写角色仅按写动词前缀判定（大小写感知的驼峰词首），非写动词的 `void` 方法（如 `render`）既不算写入也不算读取；owner 类带框架注解（Lombok、Jackson、`@ConfigurationProperties`、持久化等）的类跳过，不计入不对称列表。
+- **`audit_config_tree`**：容器/复杂类型配置字段（`Map`/`Collection`/嵌套 `@ConfigurationProperties` 类型）的下层键视为已消费，修复 `custom.dynamic-key`、`nested.child.name` 误报；带 Lombok 注解（`@Data` 等生成访问器）的类字段不再报告 `bound_but_unread`。
+
+### Compatibility
+- 索引格式保持 4，无数据库 schema 变更；`full` 档既有工具/字段/分页/游标契约不变（规则校准只影响候选/归类集合，不改变响应形状；`confidence_reason` 对新 reason 增加说明文字）。
+- 插件对接说明见 `doc/plugin-integration-3.2.0.md`；基准详情见 `doc/benchmark/3.2.0-precision.md`，样本说明见 `scripts/benchmark/README.md`。
+
+### Tests
+- 全量 96 个测试类 / 723 个用例通过（94 个既有类 715 个用例 + 新增 2 个类 8 个用例；failures=0、errors=0、skipped=0）。
+
 ## [3.1.0] - 2026-12-25
 
 ### Added

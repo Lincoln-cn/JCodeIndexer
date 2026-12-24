@@ -128,12 +128,12 @@ Options:
 不带参数 → 启动 MCP 服务（stdio）。
 ```
 
-### 审计 CLI（audit，3.1.0）
+### 审计 CLI（audit，3.1.0；3.2.0 扩展）
 
 `audit` 子命令离线运行静态审计，不启动 MCP stdio 服务、不依赖模型会话；它复用 MCP 工具同一服务层与现有 handler（`detect_dead_code`、`audit_config_tree`、`ReadWriteAsymmetryAnalyzer` 等）。它只读取已存在的索引数据库（`<data-dir>/index.db`），不会创建索引也不会触发任何索引构建。
 
 ```
-java -jar java-code-indexer-3.1.0.jar audit <dead-code|config|half-wired|all> [选项]
+java -jar java-code-indexer-3.2.0.jar audit <dead-code|config|half-wired|all> [选项]
 
 选项:
   --project-root <dir>    项目根目录（默认：当前目录；必须已存在）
@@ -148,16 +148,16 @@ java -jar java-code-indexer-3.1.0.jar audit <dead-code|config|half-wired|all> [�
 
 ```powershell
 # 死代码 JSON 报告，写到默认目录（<project>/.jindexer/reports/<ts>-dead-code.json）
-java -jar java-code-indexer-3.1.0.jar audit dead-code --project-root D:\work\my-app
+java -jar java-code-indexer-3.2.0.jar audit dead-code --project-root D:\work\my-app
 
 # 全部审计，同时生成 Markdown 与 JSON，指定输出目录
-java -jar java-code-indexer-3.1.0.jar audit all --project-root D:\work\my-app --data-dir D:\work\my-app\.jindexer --format both --out D:\work\reports
+java -jar java-code-indexer-3.2.0.jar audit all --project-root D:\work\my-app --data-dir D:\work\my-app\.jindexer --format both --out D:\work\reports
 
 # 配置审计，只生成 Markdown
-java -jar java-code-indexer-3.1.0.jar audit config --project-root D:\work\my-app --format md
+java -jar java-code-indexer-3.2.0.jar audit config --project-root D:\work\my-app --format md
 ```
 
-审计类型与 MCP 结果对应关系：`dead-code` = `dead_code`（确定为候选的条目）+ `dead_code_uncertain`；`half-wired` = `read_write_asymmetry` 组件；`config` = `config_unbound` + `config_bound_but_unread`；`all` = dead-code + half-wired + config。不确定条目总是展开（等价 `include_uncertain=true`）；死代码审计默认遵循 `detect_dead_code` 的 `include_fields=false`，可用 `--include-fields` 打开。
+审计类型与 MCP 结果对应关系：`dead-code` = `dead_code`（确定为候选的条目）+ `dead_code_uncertain` + `framework_usage`（3.2.0 新增的正向框架/反射使用归类，永不作为死代码候选）；`half-wired` = `read_write_asymmetry` 组件；`config` = `config_unbound` + `config_bound_but_unread`；`all` = dead-code + half-wired + config。不确定条目总是展开（等价 `include_uncertain=true`）；死代码审计默认遵循 `detect_dead_code` 的 `include_fields=false`，可用 `--include-fields` 打开。所有列出的行（含正向的 `framework_usage`）都计入 `findings_total` 与 `by_type`，同时 `summary.framework_usage_total` 单独再给一次计数；`framework_usage` 永不属于死代码候选集合。
 
 报告文件命名为 `<out>/<yyyyMMdd-HHmmss-SSS>-<kind>.{json,md}`（本地时间戳；同时输出两种格式时共用同一前缀）。成功时 stdout 打印一行 JSON 回执 `{ok:true, exit_code:0, kind, format, report_schema_version, files:[...], findings_total, message:""}`，其中 `files` 是已写出的报告绝对路径。失败时 stderr 打印 `[audit] <原因>`（参数错误时附带用法），且非 Markdown 输出时 stdout 还会打印失败回执 `{ok:false, exit_code, error:"index_unavailable"|"audit_failed", message}`。
 
@@ -167,17 +167,17 @@ java -jar java-code-indexer-3.1.0.jar audit config --project-root D:\work\my-app
 |--------|------|
 | `0` | 报告生成成功 |
 | `2` | 参数错误：未知/缺少审计类型、未知参数、选项缺值、非法 `--format`、`--project-root` 不存在，或配置无效（`ConfigException`） |
-| `3` | 索引不可用：数据库不存在、索引为空、索引为旧格式（legacy）、AST 用法证据不完整，或无法评估索引状态。不生成报告；错误信息提示先运行 `java -jar java-code-indexer-3.1.0.jar --project-root <dir> --data-dir <dir> --index`（或通过 MCP `initialize`/`reindex`） |
+| `3` | 索引不可用：数据库不存在、索引为空、索引为旧格式（legacy）、AST 用法证据不完整，或无法评估索引状态。不生成报告；错误信息提示先运行 `java -jar java-code-indexer-3.2.0.jar --project-root <dir> --data-dir <dir> --index`（或通过 MCP `initialize`/`reindex`） |
 | `1` | 其他运行时错误（例如写报告失败） |
 
 报告 schema（JSON，`report_schema_version: 1`）：
 
 - `metadata` — `tool_version`、`generated_at`（ISO-8601 UTC）、`project_root`、`data_dir`、`git {commit, dirty, dirty_digest, dirty_files}`、`index {state, detection, message, ...}`（索引健康度评估，去掉变更路径列表）。
-- `summary` — `findings_total`、`by_type {dead_code, dead_code_uncertain, read_write_asymmetry, config_unbound, config_bound_but_unread}`（只填充本次范围内的类型），以及各审计明细：`dead_code`（MCP `detect_dead_code` 的 summary）、`half_wired {components_total}`、`config`（MCP `audit_config_tree` 的 summary）。
+- `summary` — `findings_total`（列出发现的总数，包含正向的 `framework_usage` 归类，它们不是死代码候选）、`by_type {dead_code, dead_code_uncertain, framework_usage, read_write_asymmetry, config_unbound, config_bound_but_unread}`（只填充本次范围内的类型），以及各审计明细：`dead_code`（MCP `detect_dead_code` 的 summary）、`framework_usage_total`（3.2.0）、`half_wired {components_total}`、`config`（MCP `audit_config_tree` 的 summary）。
 - `findings[]` — `{id, type, name, qualified_name, file, line, confidence, reason, verify_commands[], evidence[], details}`；每条候选/目标一项，原始 MCP 条目完整保存在 `details` 中。
 - `evidence[]` — 扁平的 `{finding_id, type, file, line, role, location}`，`location` 为 `file:line`（`role` 如 `definition`、`usage_sample`、`write_method`、`read_method`、`prod_call`、`occurrence`）。
 - `verify_commands[]` — 汇总所有 finding 的核实命令，去重保序。
-- `coverage` — 本次范围内各项：`dead_code {statement, include_fields, include_uncertain, usage_evidence_complete, usages_indexed, ast_usage_version, usage_status}`、`half_wired {statement}`、`config {statement}`。
+- `coverage` — 本次范围内各项：`dead_code {statement, include_fields, include_uncertain, usage_evidence_complete, usages_indexed, ast_usage_version, usage_status}`、`half_wired {statement}`、`config {statement}`（3.2.0 在 `dead_code`/`half_wired` 的 statement 中注明校准后的规则）。
 - `limits[]` — 覆盖范围限制与注意事项（始终包含“静态候选不是证明”；索引为 stale 时给出提示）。审计是静态分析：反射、动态代理、SpEL/EL、模板、生成代码与未索引的外部调用方不在覆盖范围内，删除或修改前必须逐条核实。
 
 Markdown 报告包含相同数据，章节为 `摘要`、`发现`、`证据表（file:line）`、`核实命令（全部去重）`、`coverage（覆盖范围）`、`limits（限制）`。stale 索引仍可审计，报告会在 `limits` 中注明状态；建议先 `reindex` 再重新生成。
@@ -313,15 +313,15 @@ Markdown 报告包含相同数据，章节为 `摘要`、`发现`、`证据表�
 - 返回的是**候选清单**而非确定性结论，问题定义为“在已索引的 Java 源码里找不到任何正向使用证据的符号”。参数：`limit`（默认 50，上限 500）、`offset`、`include_fields`（默认 `false`）、`include_uncertain`（默认 `false`）、`export`（布尔，默认 `false`）、`detail`、`fields`、`max_result_bytes` 及多项目模式的 `project`。`framework_usage[]` 与 `read_write_asymmetry[]` 始终返回（随 `offset`/`limit` 分页），没有展开开关；只有 `uncertain[]` 由 `include_uncertain` 折叠。
 - 两阶段：先按排除规则过滤无法由静态引用判定的符号并计入 `excluded_by`（非 Java 源码、测试源码、接口、record、enum、Lombok 类/合成访问器、`@Override`/结构 override、框架入口如 `@Bean`/`@Scheduled`/`@EventListener`/请求映射/`@KafkaListener` 等消息监听/`@Test` 与 JUnit 生命周期/AOP 等、`main`、注入/持久化/配置绑定字段、接口/枚举常量、record 组件/访问器、Lombok 字段等）；框架注解词表由 `analysis/FrameworkRules` 数据化管理（`Target` TYPE/METHOD/FIELD × `Category` FRAMEWORK/INJECTION/CONFIG_BOUND/PERSISTENCE/LOMBOK），新增框架覆盖只需加规则；类型级框架注解（`@Service`、`@Component`、`@Configuration`、`@SpringBootApplication`、`@Mapper`、`@Entity`、测试切片等）同样计入 `framework_entrypoint` 排除项。其余候选再评估四类证据来源（前三个彼此独立）：结构化引用 `code_references`、AST 用法 `symbol_usages`（查询时经 `UsageResolver` 解析：`exact` 为精确生产用法，`ambiguous` 为生产代码中的歧义用法）、旧调用边表 `calls`（仅当索引没有 `symbol_usages` 时参考）、**所有已索引 `.java` 源文件**的词法扫描：
   - **正向证据**（生产代码结构化引用，或精确解析到该符号的 AST 生产用法/精确生产调用边）→ 已使用，**直接剔除**，不进入任何列表也不计入 `excluded_by`。
-  - **歧义证据**（生产代码中歧义的 AST 用法 `ambiguous_usage`，即多个同名候选可能接收或 receiver 未知且同名不唯一；仅测试引用/用法 `used_only_by_tests`；仅在注解字符串字面量中被提及的标识符 `annotation_string_mention`，如 `@Value("#{vault.refresh()}")`、`@PreAuthorize("@auth.check()")`，不做表达式求值，仅按名称匹配；仅词法文本提及 `text_mention_only`；仅自引用 `self_reference_only`）→ 进入独立的 `uncertain[]`，`confidence: "low"`，绝不混入 `dead_code[]`。`ambiguous_usage` 只在没有生产精确引用/用法时出现。`summary.uncertain_total`/`uncertain_by_reason` 始终为全量计数；`uncertain[]` 默认折叠不输出，`include_uncertain: true` 才展开。
+  - **歧义证据**（生产代码中歧义的 AST 用法 `ambiguous_usage`，即多个同名候选可能接收或 receiver 未知且同名不唯一；仅测试引用/用法 `used_only_by_tests`；仅在注解字符串字面量中被提及的标识符 `annotation_string_mention`，如 `@Value("#{vault.refresh()}")`、`@PreAuthorize("@auth.check()")`，不做表达式求值，仅按名称匹配；仅在普通字符串字面量或文本块中被提及的标识符 `string_literal_mention`（3.2.0，如日志文本/文档字符串中的方法名；不做求值；覆盖文本块，不覆盖注释或 import）；仅词法文本提及 `text_mention_only`；仅自引用 `self_reference_only`）→ 进入独立的 `uncertain[]`，`confidence: "low"`，绝不混入 `dead_code[]`。`ambiguous_usage` 只在没有生产精确引用/用法时出现。`summary.uncertain_total`/`uncertain_by_reason` 始终为全量计数；`uncertain[]` 默认折叠不输出，`include_uncertain: true` 才展开。
   - **无任何正向/歧义证据**（无生产引用、无精确生产调用、无测试引用、无歧义调用、无文本提及）→ 才进入 `dead_code[]`。仅非 public/protected API（private/包级）且文本扫描完整时 `confidence: "high"`；public/protected 为 `medium`、`reason: "public_api_no_internal_usage"`；文本扫描缺失/不完整也降为 `medium`。不存在“确信未使用”类别。
-- 文本扫描使用词法级标识符提取：先剥离注释、字符串、字符/文本块、import/package 语句与符号声明本身，剩余代码标识符只作为 `text_mention_only` 证据进入 `uncertain`，不再把候选直接排除。注解实参内的字符串字面量单独扫描并只作为更低优先级的 `annotation_string_mention` 线索（`text_occurrences` 不计数，`evidence.annotation_string_mentions` 计数）。字段默认折叠；`include_fields: true` 后才列为候选。
+- 文本扫描使用词法级标识符提取：先剥离注释、字符串、字符/文本块、import/package 语句与符号声明本身，剩余代码标识符只作为 `text_mention_only` 证据进入 `uncertain`，不再把候选直接排除。注解实参内的字符串字面量单独扫描并只作为更低优先级的 `annotation_string_mention` 线索（`text_occurrences` 不计数，`evidence.annotation_string_mentions` 计数）。3.2.0 起普通字符串字面量与文本块中的标识符单独扫描，只作为 `string_literal_mention` 进入 `uncertain`（`text_occurrences` 不计数）。字段默认折叠；`include_fields: true` 后才列为候选。
 - 输出：`summary`（含 `total_candidates`、`uncertain_total`、`uncertain_by_reason`、`framework_usage_total`、`framework_usage_by_reason`、`read_write_asymmetry_total`、`high_confidence`、`medium_confidence`、`include_fields`、`include_uncertain`、`uncertain_expanded`、`usages_indexed`、`unresolved_usages`、`external_usages`、`usage_status`、`usage_evidence_complete`、`returned`、`truncated`、`scanned_symbols`、`java_unreferenced_symbols`）、`dead_code[]`、可选 `uncertain[]`、可选 `framework_usage[]`、可选 `read_write_asymmetry[]`、可选 `export`、`excluded_by`、`text_scan`、`coverage`、`notice`，证据不完整时另有 `warning`。`dead_code`/`uncertain`/`framework_usage` 每项含 `name`、`qualified_name`、`kind`、`file`、`line`、`reason`、`confidence`、`confidence_reason`（说明文字）、`category`、`text_occurrences`、`resolution_bases`、`verify_commands`、`evidence { exact_usages, ambiguous_usages, test_usages, prod_refs, test_refs, last_test, self_usages, annotation_string_mentions, unresolved_same_name_usages, resolution_bases, sample_locations }` 及字段候选的 `is_field: true`。`usages_indexed` 为参与判定的 AST 用法条数，`unresolved_usages` 为解析器未能解析的用法数，`external_usages` 为 receiver 属于外部/不可解析到项目代码的用法数。
 - 旧索引（无 `symbol_usages`）回退到 `calls` 表与存储引用作为正向证据，`coverage`/`notice` 会说明；重建到格式 4 后才具备按 receiver 类型/参数个数精确化的证据。
 - `coverage` 是说明性字符串，始终声明静态覆盖不完整：反射、动态代理、SpEL、模板引擎、生成代码、未索引模块/被 gitignore 的调用方均不可见；`summary.truncated` 是本页之外被分页截断的候选数量。删除任何代码前必须结合 `find_references`、调用图 `coverage`、包含 ignored 文件的 `git grep` 与运行态复核。
 - **证据完整性门槛（2.6.3）**：判定前先检查 `usage_status`（优先级从高到低：`indexing` 后台索引进行中 / `ast_usage_missing` 缺少 `ast_usage_version` / `ast_usage_version_mismatch` 版本不符 / `ast_usage_pending_files` 存在失败的 Java 文件 / `complete`）。仅当 `usage_status: "complete"` 时才会输出 `dead_code[]` 候选；否则 `summary.usage_evidence_complete: false`、`dead_code[]` 为空，原本的候选全部进入默认折叠的 `uncertain[]`（`reason: "usage_index_incomplete"`、`confidence: "low"`），响应顶层附 `warning`，并使健康度缓存立即失效以便随后的 `index_status` 反映 stale。`summary` 新增 `usage_status`、`usage_evidence_complete`、`ast_usage_version`、`ast_usage_expected_version`、`ast_usage_pending_files`。仅 `symbol_usages` 为空不算证据缺失（健康项目可能确实没有任何用法）。
-- **框架/反射使用单列 `framework_usage[]`（2.7.0）**：被框架或反射使用的符号不再混在 `dead_code[]` 或 `uncertain[]` 里，而是进入始终返回的独立列表 `framework_usage[]`（随 `offset`/`limit` 分页，没有展开开关；全量计数在 `summary.framework_usage_total`）。每项 `category: "framework_or_reflective_usage"`、`confidence: "high"`（这是“正向的框架使用”归类，不是死代码候选），`reason` 为具体原因码：`logback_reflection_setter`（项目内 `logback*.xml` 中 `class="…"` 引用的工程类之 `setX` 方法；扫描跳过 `.git/target/build/out/dist/node_modules/.idea/.jindexer/innerdoc`，递归深度 12）、`injected_field`（`@Autowired`/`@Value`/`@Resource`/`@Inject` 字段）、`record_accessor`（record 组件访问器）、`jackson_accessor`（类上带 `JACKSON_ANNOTATIONS` 中任一 Jackson 注解时的 JavaBean 访问器，如 `@JsonCreator`/`@JsonProperty`/`@JsonGetter`/`@JsonSetter`/`@JsonValue`/`@JsonAnyGetter`）、`lombok_generated_accessor`（`@Data`/`@Getter`/`@Setter`/`@Builder` 等 Lombok 类的 JavaBean 访问器）、`configuration_binding_accessor`（`@ConfigurationProperties` 类的 setter）、`persistence_accessor`（`@Entity`/`@Document` 等持久化类访问器）。条目与其他候选同构（同一套 evidence/verify_commands），**没有 `evidence.framework_usage_details` 字段**。
-- **读写不对称报告 `read_write_asymmetry[]`（2.7.0）**：新增 `ReadWriteAsymmetryAnalyzer`，对每个类的方法按名称与返回类型分角色：`void` 方法以及 `WRITE_PREFIXES` 开头的方法（`set/with/put/add/remove/delete/save/store/cache/publish/emit/send/handle/process/update/insert/upsert/append/register/…`，完整列表见 `ReadWriteAsymmetryAnalyzer.WRITE_PREFIXES`）归为写入型；`get*/is*/has*` 与 `find*/query*/list*/load*/read*/count*/…`（`READ_PREFIXES`）以及其他非 void 返回值方法默认归为读取型。调用数仅统计解析到该方法的 **`EXACT` 生产 `CALL` 用法**（自调用、歧义/未解析调用不计，测试文件调用单列 `test_calls`）。当类同时有两种角色、读取侧至少有 1 次生产调用、写入侧生产调用为 0 时进入 `read_write_asymmetry[]`：`class_name`、`qualified_name`、`file`、`line`、`category: "read_write_asymmetry"`、`confidence: "medium"`、`reason: "read_paths_called_but_write_paths_uncalled"`、`confidence_reason`（说明文字）、`write_prod_calls`、`read_prod_calls`、`write_test_calls`、`read_test_calls`、`write_methods`/`read_methods`（每项 `name`、`qualified_name`、`line`、`method_kind`（`WRITE`/`READ`）、`prod_calls`、`test_calls`、`prod_call_locations` 最多 5 处）、`verify_commands`。这是半接线组件的启发式线索（反射/框架回调/未索引模块不计入），必须结合 `verify_commands` 与运行态复核；始终返回在 `read_write_asymmetry[]`（随 `offset`/`limit` 分页，没有展开开关）；全量计数在 `summary.read_write_asymmetry_total`。
+- **框架/反射使用单列 `framework_usage[]`（2.7.0，3.2.0 校准）**：被框架或反射使用的符号不再混在 `dead_code[]` 或 `uncertain[]` 里，而是进入始终返回的独立列表 `framework_usage[]`（随 `offset`/`limit` 分页，没有展开开关；全量计数在 `summary.framework_usage_total`）。每项 `category: "framework_or_reflective_usage"`、`confidence: "high"`（这是“正向的框架使用”归类，不是死代码候选），`reason` 为具体原因码：`logback_reflection_setter`（项目内 `logback*.xml` 中 `class="…"` 引用的工程类之 `setX` 方法；扫描跳过 `.git/target/build/out/dist/node_modules/.idea/.jindexer/innerdoc`，递归深度 12；**3.2.0 校准**：仅当实例化该类的 XML 元素声明了匹配的属性子元素，如 `<queue-size>` 对应 `setQueueSize`；无属性子元素的类沿用旧的按名启发式；未在 XML 配置的 `setX` 不再被排除，回落到普通证据规则）、`logback_xml_class`（3.2.0，`<appender>/<encoder>/<filter>/<layout>` 等 XML 中被引用的类自身）、`injected_field`（`@Autowired`/`@Value`/`@Resource`/`@Inject` 字段）、`record_accessor`（record 组件访问器）、`jackson_accessor`（类上带 `JACKSON_ANNOTATIONS` 中任一 Jackson 注解时的 JavaBean 访问器，如 `@JsonCreator`/`@JsonProperty`/`@JsonGetter`/`@JsonSetter`/`@JsonValue`/`@JsonAnyGetter`）、`jackson_annotated_field`（3.2.0，`include_fields=true` 时带 Jackson 注解的字段作为框架使用归类）、`lombok_generated_accessor`（`@Data`/`@Getter`/`@Setter`/`@Builder` 等 Lombok 类的 JavaBean 访问器）、`configuration_binding_accessor`（`@ConfigurationProperties` 类的 setter）、`persistence_accessor`（`@Entity`/`@Document` 等持久化类访问器）。条目与其他候选同构（同一套 evidence/verify_commands），**没有 `evidence.framework_usage_details` 字段**。
+- **读写不对称报告 `read_write_asymmetry[]`（2.7.0，3.2.0 校准）**：新增 `ReadWriteAsymmetryAnalyzer`，对每个类的方法按名称与返回类型分角色：`WRITE_PREFIXES` 开头的方法（`set/with/put/add/remove/delete/save/store/cache/publish/emit/send/handle/process/update/insert/upsert/append/register/…`，完整列表见 `ReadWriteAsymmetryAnalyzer.WRITE_PREFIXES`）归为写入型；**3.2.0 校准**：不再把所有 `void` 方法视为写入型，只有以写入动词前缀开头的 void 方法才算，`render`、`run` 等非写动词 void 方法既不算写入也不算读取（避免展示型 void 方法掩盖真正的半接线写入方法）；`get*/is*/has*` 与 `find*/query*/list*/load*/read*/count*/…`（`READ_PREFIXES`）以及其他非 void 返回值方法默认归为读取型。调用数仅统计解析到该方法的 **`EXACT` 生产 `CALL` 用法**（自调用、歧义/未解析调用不计，测试文件调用单列 `test_calls`）。**3.2.0** 起 owner 类带框架注解（Lombok、Jackson、`@ConfigurationProperties`、持久化 `@Entity`/`@Document` 等）的类跳过。当类同时有两种角色、读取侧至少有 1 次生产调用、写入侧生产调用为 0 时进入 `read_write_asymmetry[]`：`class_name`、`qualified_name`、`file`、`line`、`category: "read_write_asymmetry"`、`confidence: "medium"`、`reason: "read_paths_called_but_write_paths_uncalled"`、`confidence_reason`（说明文字）、`write_prod_calls`、`read_prod_calls`、`write_test_calls`、`read_test_calls`、`write_methods`/`read_methods`（每项 `name`、`qualified_name`、`line`、`method_kind`（`WRITE`/`READ`）、`prod_calls`、`test_calls`、`prod_call_locations` 最多 5 处）、`verify_commands`。这是半接线组件的启发式线索（反射/框架回调/未索引模块不计入），必须结合 `verify_commands` 与运行态复核；始终返回在 `read_write_asymmetry[]`（随 `offset`/`limit` 分页，没有展开开关）；全量计数在 `summary.read_write_asymmetry_total`。
 - **候选项直接给出生产/测试引用数（2.7.0）**：`dead_code[]`、`uncertain[]`、`framework_usage[]` 的每项在 `evidence` 内带 `prod_refs`（生产 `exact_usages + ambiguous_usages`）、`test_refs`（`test_usages`）、`last_test`（`sample_locations` 中第一条测试文件路径的 `"file:line"` 字符串，没有则为 `null`）；顶层带 `confidence_reason`（按 `reason` 映射的中文说明文字，不是枚举码）与 `verify_commands`（两条可直接执行的 `git grep -n -F '…'`，第二条限定 `'*.java'`）。`used_only_by_tests` 直接显示 `evidence.prod_refs: 0`、`evidence.test_refs: N`、`evidence.last_test: "…"`，不必再手工 `git grep`。`read_write_asymmetry[]` 用上一条列出的调用计数字段，不含 `evidence`、`prod_refs`/`test_refs`。
 - **批量导出（2.7.0）**：`detect_dead_code` 新增 `export` 布尔参数（默认 `false`）。传 `true` 时把完整未截断报告（`dead_code`、`uncertain`、`framework_usage`、`read_write_asymmetry` 四个全量列表，以及 `summary`、`totals`、`excluded_by`、`usage_status`）写入项目根 `.jindexer/exports/dead-code-<yyyyMMdd-HHmmss-SSS>.json`，不受 `limit`/`include_*`/`max_result_bytes` 影响（四个列表均全量导出，不受折叠标志限制）；响应附 `export { file（绝对路径）, relative_path, bytes, lists（四个列表的全量条数）, hint }`，同时照常返回按预算整形的分页结果。导出失败时该字段为 `{ error: "export_failed: …" }`。日常仍然用 `offset`/`next_offset` 翻页。
 
@@ -683,7 +683,28 @@ java -jar target/java-code-indexer-*-shaded.jar \
 
 # 启动 MCP 服务
 java -jar target/java-code-indexer-*-shaded.jar --project-root .
+
+# 运行全量测试（3.2.0：96 个测试类 / 723 个用例）
+mvn test
+
+# 只运行精度基准与规则回归测试
+mvn test -Dtest=M3PrecisionBenchmarkTest,M3RuleCalibrationTest
 ```
+
+### 精度基准（3.2.0）
+
+`scripts/benchmark/` 包含固定的人工标注 JVM 样本与离线复现脚本：用发布 jar 在样本上建立临时索引、运行 `audit all`，并与 `ground-truth.json` 比对。它度量 high 置信度死代码候选的精确率与对 high 可标注真值的召回代理，以及 `framework_usage` 归类、`read_write_asymmetry`、配置审计的 unbound / bound_but_unread 结果；它不是对真实生产代码召回率的度量。
+
+```powershell
+# 默认使用 target\java-code-indexer-3.2.0.jar，工作目录 target\benchmark\work\3.2.0
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\benchmark\run-benchmark.ps1
+
+# 与上一版本 jar 对比（单独工作目录）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\benchmark\run-benchmark.ps1 `
+  -Jar target\java-code-indexer-3.1.0.jar -WorkDir target\benchmark\work\baseline-3.1.0
+```
+
+每次运行都会在工作目录写出 `result.json`、生成的审计报告与日志。样本口径、计数规则、结果与限制见 [doc/benchmark/3.2.0-precision.md](doc/benchmark/3.2.0-precision.md)。
 
 ### 发布流程
 
