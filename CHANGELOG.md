@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.1] - 2026-12-25
+
+### Fixed
+- **`jcode_config` 的 `key` 别名不生效**：schema 声明 `key` 会按 `mode` 映射到 `config_key`（trace）或 `config_prefix`（bindings），但 handler 只读取 `name`；现同时接受 `key`/`config_key`/`name`（`name` 兜底），并把 `key` 从下传参数中移除。
+- **非法 `JINDEX_TOOL_PROFILE` 环境变量被静默忽略**：此前只 warn 后回落 `full`，与文档“非法值加载时抛 `ConfigException`”矛盾；现环境变量显式配置了非法值时直接抛 `ConfigException`（与 `config.yaml` 根级 `tool_profile` 行为一致）。
+- **facade 末页 `answer` 文案误导**：最后一个分页 `next:null`、`truncated:false` 时 `answer` 仍提示“用 next.cursor 继续”。现 `answer` 的继续提示严格依据真实 `has_more`/`next`，而不再用 `total > 本页条数` 推断。
+
 ## [3.0.0] - 2026-12-25
 
 ### Added

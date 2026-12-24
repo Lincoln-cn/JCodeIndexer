@@ -3900,6 +3900,7 @@ public class McpServer {
         base.remove("verbose");
         String mode = args.has("mode") && !args.get("mode").isJsonNull() ? args.get("mode").getAsString().trim().toLowerCase(Locale.ROOT) : "";
         String nameArg = args.has("name") && !args.get("name").isJsonNull() ? args.get("name").getAsString() : null;
+        String keyArg = args.has("key") && !args.get("key").isJsonNull() ? args.get("key").getAsString() : null;
         String underlying;
         String primaryKey;
         switch (toolName) {
@@ -3961,15 +3962,18 @@ public class McpServer {
             }
             case "jcode_config" -> {
                 if (mode.isEmpty()) mode = "trace";
+                base.remove("key");
                 switch (mode) {
                     case "trace" -> {
+                        if (!base.has("config_key") && keyArg != null) base.addProperty("config_key", keyArg);
                         if (!base.has("config_key") && nameArg != null) base.addProperty("config_key", nameArg);
-                        if (!base.has("config_key")) throw new IllegalArgumentException("jcode_config trace 需要 config_key（或 name）");
+                        if (!base.has("config_key")) throw new IllegalArgumentException("jcode_config trace 需要 config_key（或 key/name）");
                         underlying = "trace_config_key"; primaryKey = "config_entries";
                     }
                     case "bindings" -> {
+                        if (!base.has("config_prefix") && keyArg != null) base.addProperty("config_prefix", keyArg);
                         if (!base.has("config_prefix") && nameArg != null) base.addProperty("config_prefix", nameArg);
-                        if (!base.has("config_prefix")) throw new IllegalArgumentException("jcode_config bindings 需要 config_prefix（或 name）");
+                        if (!base.has("config_prefix")) throw new IllegalArgumentException("jcode_config bindings 需要 config_prefix（或 key/name）");
                         underlying = "find_config_bindings"; primaryKey = "bindings";
                     }
                     case "audit" -> { underlying = "audit_config_tree"; primaryKey = "unbound_config_keys"; }
@@ -4025,7 +4029,7 @@ public class McpServer {
         if (nextOffset < 0) nextOffset = offset + pageSize;
         String stopReason = shaped.get("stop_reason") != null ? String.valueOf(shaped.get("stop_reason"))
             : (pag != null && pag.get("stop_reason") != null ? String.valueOf(pag.get("stop_reason")) : null);
-        String answer = facadeAnswer(toolName, mode, primaryKey, shapedForAnswer, reportExtra);
+        String answer = facadeAnswer(toolName, mode, primaryKey, shapedForAnswer, reportExtra, hasMore);
 
         Map<String, Object> report = new LinkedHashMap<>();
         if (shaped.get("summary") != null) report.put("summary", shaped.get("summary"));
@@ -4209,12 +4213,12 @@ public class McpServer {
         return v == null ? null : String.valueOf(v);
     }
 
-    private static String facadeAnswer(String toolName, String mode, String primaryKey, Map<String, Object> shaped, Map<String, Object> extra) {
+    private static String facadeAnswer(String toolName, String mode, String primaryKey, Map<String, Object> shaped, Map<String, Object> extra, boolean hasMore) {
         if (shaped.get("error") != null) return "查询失败：" + shaped.get("error");
         Map<String, Object> summary = shaped.get("summary") instanceof Map<?, ?> m ? castMap(m) : Map.of();
         int total = shaped.get("total") instanceof Number n ? n.intValue() : -1;
         int page = shaped.get(primaryKey) instanceof List<?> l ? l.size() : 0;
-        String tail = total > page ? "（本页 " + page + " 条，用 next.cursor 继续）" : "";
+        String tail = hasMore ? "（本页 " + page + " 条，用 next.cursor 继续）" : "";
         switch (toolName) {
             case "jcode_impact" -> {
                 return switch (mode) {

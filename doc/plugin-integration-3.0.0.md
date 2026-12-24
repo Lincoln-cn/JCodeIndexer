@@ -2,6 +2,8 @@
 
 核心 3.0.0 新增 MCP 工具档位与 6 个任务型 facade。**默认 `full` 档保持 2.9.0 的全部工具与返回契约不变**；插件 0.9.0 规划为默认以 `core` 档启动并瘦身 SKILL。
 
+> 3.0.1 修订：`jcode_config` 的 `key` 别名已按本文映射生效；非法 `JINDEX_TOOL_PROFILE` 环境变量严格抛 `ConfigException`；facade 末页 `answer` 不再出现“用 next.cursor 继续”。接口契约无其他变化。
+
 ## 1. 工具档位 `tool_profile`
 
 - 取值：`full`（默认）或 `core`；其他值在加载配置时抛 `ConfigException`（`config_error`）。

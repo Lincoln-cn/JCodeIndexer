@@ -292,6 +292,7 @@ class CoreFacadeProfileTest {
         JsonObject ev = first.getAsJsonArray("evidence").get(0).getAsJsonObject();
         for (String key : new String[]{"file", "line", "symbol", "kind"}) assertTrue(ev.has(key), "evidence 缺少 " + key + ": " + ev);
         assertTrue(first.get("next").isJsonObject() && first.getAsJsonObject("next").has("cursor"), first.toString());
+        assertTrue(first.get("answer").getAsString().contains("next.cursor"), "还有下一页时 answer 应提示继续: " + first);
 
         Set<String> seen = new HashSet<>();
         JsonObject current = first;
@@ -310,6 +311,8 @@ class CoreFacadeProfileTest {
         assertFalse(seen.isEmpty());
         assertTrue(pages >= 3, "应至少翻 4 页，实际翻页 " + pages + " 次: " + first);
         assertTrue(current.get("truncated").getAsBoolean() == false, "末页 truncated 应为 false: " + current);
+        assertTrue(current.get("next").isJsonNull(), "末页 next 应为 null: " + current);
+        assertFalse(current.get("answer").getAsString().contains("next.cursor"), "末页 answer 不应再提示继续翻页: " + current);
 
         // 篡改 cursor 的工具/查询归属应被拒绝
         JsonObject wrong = rpc("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"jcode_routes\",\"arguments\":{\"cursor\":\"" + first.getAsJsonObject("next").get("cursor").getAsString() + "\"}}}", 11);
@@ -340,6 +343,11 @@ class CoreFacadeProfileTest {
         JsonObject cfg = tool("jcode_config", "{\"mode\":\"audit\"}");
         assertTrue(cfg.get("answer").getAsString().contains("配置审计"), cfg.toString());
         assertTrue(cfg.has("report"), cfg.toString());
+        // key 参数按 mode 映射到 config_key / config_prefix（schema 承诺的别名）
+        JsonObject cfgByKey = tool("jcode_config", "{\"mode\":\"trace\",\"key\":\"demo.label\"}");
+        assertTrue(cfgByKey.get("answer").getAsString().contains("配置查询"), cfgByKey.toString());
+        JsonObject bindingsByKey = tool("jcode_config", "{\"mode\":\"bindings\",\"key\":\"demo\"}");
+        assertTrue(bindingsByKey.get("answer").getAsString().contains("配置查询"), bindingsByKey.toString());
 
         JsonObject audit = tool("jcode_audit", "{\"mode\":\"half_wired\"}");
         assertTrue(audit.has("answer") && audit.has("evidence") && audit.has("report"), audit.toString());

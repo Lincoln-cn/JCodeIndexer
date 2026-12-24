@@ -259,4 +259,16 @@ class ConfigLoaderTest {
                 "非字符串值必须报配置错误: " + snippet);
         }
     }
+
+    @Test
+    void toolProfileEnvironmentVariableIsStrictlyValidated() {
+        Config invalid = new Config();
+        ConfigException e = assertThrows(ConfigException.class,
+            () -> ConfigLoader.applyEnvironmentOverrides(invalid, java.util.Map.of("JINDEX_TOOL_PROFILE", "bogus")));
+        assertTrue(e.getMessage().contains("tool_profile"), e.getMessage());
+
+        Config valid = new Config();
+        ConfigLoader.applyEnvironmentOverrides(valid, java.util.Map.of("JINDEX_TOOL_PROFILE", "core"));
+        assertEquals("core", valid.getToolProfile());
+    }
 }

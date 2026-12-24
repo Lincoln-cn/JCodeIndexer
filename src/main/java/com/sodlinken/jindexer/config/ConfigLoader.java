@@ -458,11 +458,8 @@ public class ConfigLoader {
         // JINDEX_TOOL_PROFILE：MCP 工具档位（full|core），优先级最高
         String profile = env.get("JINDEX_TOOL_PROFILE");
         if (profile != null && !profile.isBlank()) {
-            try {
-                config.setToolProfile(requireToolProfile(null, profile));
-            } catch (ConfigException e) {
-                log.warn("无效的 JINDEX_TOOL_PROFILE 值: {}（应为 full 或 core），已忽略", profile);
-            }
+            // 显式配置了环境变量就必须合法：非法值不能静默回落 full，否则工具面与配置预期悄悄不一致。
+            config.setToolProfile(requireToolProfile(null, profile));
         }
     }
 
