@@ -169,6 +169,10 @@ public class Config {
     public void setMaxResultBytes(int maxResultBytes) { this.maxResultBytes = maxResultBytes; }
     public boolean isIndexNonJavaSources() { return indexNonJavaSources; }
     public void setIndexNonJavaSources(boolean indexNonJavaSources) { this.indexNonJavaSources = indexNonJavaSources; }
+    /** MCP 工具档位：full（默认，暴露全部 34 个工具）或 core（只暴露 6 个任务型 facade）。 */
+    private String toolProfile = "full";
+    public String getToolProfile() { return toolProfile; }
+    public void setToolProfile(String toolProfile) { this.toolProfile = toolProfile == null ? "full" : toolProfile; }
 
     /**
      * 获取数据库文件的完整路径

@@ -316,6 +316,10 @@ public class ConfigLoader {
         if (map.containsKey("index_non_java_sources")) {
             config.setIndexNonJavaSources(requireBoolean(configPath, "index_non_java_sources", map.get("index_non_java_sources"), false));
         }
+        // MCP 工具档位：full（默认）| core（只暴露 6 个任务型 facade）
+        if (map.containsKey("tool_profile")) {
+            config.setToolProfile(requireToolProfile(configPath, map.get("tool_profile")));
+        }
 
         // 列表型工具响应的默认字节预算（调用参数 max_result_bytes 可单次覆盖）
         if (map.containsKey("max_result_bytes")) {
@@ -363,7 +367,7 @@ public class ConfigLoader {
 
     private static final List<String> KNOWN_TOP_KEYS = List.of(
         "indexing", "storage", "log", "watch", "include_patterns", "exclude_patterns", "respect_gitignore",
-        "data_dir", "projects", "auto_discover", "auto_index_on_start", "index_non_java_sources", "max_result_bytes"
+        "data_dir", "projects", "auto_discover", "auto_index_on_start", "index_non_java_sources", "max_result_bytes", "tool_profile"
     );
 
     @SuppressWarnings("unchecked")
@@ -451,6 +455,24 @@ public class ConfigLoader {
                     ENV_AUTO_INDEX_ON_START, autoIndex);
             }
         }
+        // JINDEX_TOOL_PROFILE：MCP 工具档位（full|core），优先级最高
+        String profile = env.get("JINDEX_TOOL_PROFILE");
+        if (profile != null && !profile.isBlank()) {
+            try {
+                config.setToolProfile(requireToolProfile(null, profile));
+            } catch (ConfigException e) {
+                log.warn("无效的 JINDEX_TOOL_PROFILE 值: {}（应为 full 或 core），已忽略", profile);
+            }
+        }
+    }
+
+    private static String requireToolProfile(Path configPath, Object value) {
+        String s = value == null ? "" : String.valueOf(value).trim().toLowerCase();
+        if (!s.equals("full") && !s.equals("core")) {
+            throw new ConfigException(configPath == null ? "JINDEX_TOOL_PROFILE" : configPath.toString(),
+                "tool_profile 只能是 full 或 core，实际为: " + describe(value));
+        }
+        return s;
     }
 
     private static int requireInt(Path configPath, String key, Object value, int defaultValue, int min, int max) {

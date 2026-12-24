@@ -141,10 +141,46 @@ No flags → start MCP server over stdio.
 
 ---
 
-## MCP Tools (34 tools)
+## MCP Tools (34 tools in full profile; 6 task facades in core profile)
 
 When running as an MCP server, Java Code Indexer exposes these tools:
 
+### Core Tool Profile (3.0.0): 6 answer-first task facades
+
+Since 3.0.0, the `tool_profile` setting (`config.yaml` root `tool_profile` or the `JINDEX_TOOL_PROFILE` environment variable) selects the MCP tool surface:
+
+- `full` (default): the legacy tools described below are unchanged (32 tools in single-project mode; `list_projects` / `search_all_projects` are added in multi-project mode, 34 total). Calling a `jcode_*` facade returns `tool_not_available_in_full_profile`.
+- `core`: `tools/list` exposes exactly six task facades and the legacy tools (including `search_code`) are rejected with `tool_not_available_in_core_profile`.
+
+| Facade | `mode` values | Underlying tool(s) |
+|---|---|---|
+| `jcode_impact` | `references` (default), `implementations`, `overrides`, `tests` | `find_references` / `find_implementations` / `find_overrides` / `find_related_tests` |
+| `jcode_routes` | (list/lookup; no mode) | `find_api_routes` |
+| `jcode_beans` | `dependencies` (default), `dependents`, `conditional`, `by_annotation` | `get_bean_dependencies` / `get_bean_dependents` / `find_conditional_beans` / `find_by_annotation` |
+| `jcode_config` | `trace` (default), `bindings`, `audit` | `trace_config_key` / `find_config_bindings` / `audit_config_tree` |
+| `jcode_audit` | `dead_code` (default), `half_wired`, `all` | `detect_dead_code` (plus `audit_config_tree` unread total for `half_wired`) |
+| `jcode_index` | `status` (default), `reindex` | `index_status` / `reindex` (async, returns `job_id`) |
+
+Every facade call accepts `limit` (default 10), an opaque `cursor`, `verbose`, `detail` (`brief` default / `full`), `max_result_bytes`, `fields` and (multi-project) `project`; mode-specific inputs such as `name`, `symbol_name`, `bean_name`, `config_key`, `http_method`, `include_uncertain`, `export` mirror the underlying tools.
+
+The default `brief` response is a fixed envelope:
+
+```json
+{
+  "answer": "one-line conclusion",
+  "evidence": [{"file": "src/main/java/A.java", "line": 42, "symbol": "foo", "kind": "CALL", "note": "optional"}],
+  "next": {"cursor": "opaque-token"} ,
+  "index": {"state": "fresh", "commit": "abc1234", "head": "abc1234", "committed_line": "index commit abc1234 vs current HEAD abc1234"},
+  "truncated": false,
+  "report": {"summary": {}, "total": 15, "pagination": {}}
+}
+```
+
+- `evidence` has at most 5 entries from the current page; `next` is `null` on the last page; `truncated` is true when more pages remain or the byte budget stopped the page.
+- Pass `next.cursor` back verbatim with unchanged query arguments to fetch the next page; a cursor is bound to the facade name and a hash of the canonical query arguments, and reusing it with another tool or changed filters is rejected. Cursors are stateless (offset encoded), so results are stable as long as the index is not rebuilt between pages.
+- `verbose: true` (or `detail: "full"`) returns the complete underlying shaped result (lists, pagination, summary) together with the envelope fields.
+- `jcode_audit` `mode: "half_wired"` lists the read/write asymmetry report and additionally reports `config_bound_but_unread_total` / a 10-item sample in `report`; `mode: "dead_code"` or `"all"` summarizes dead-code candidates, uncertain, framework usage and read/write asymmetry in `report.summary`.
+- `jcode_index` is for UI/automation: `status` returns the raw index status inside `report` (plus the envelope and `index.committed_line`); `reindex` is asynchronous and returns the `job_id`.
 | Tool | Description |
 |------|-------------|
 | `find_symbol` | Find symbols (class/method/field) by name, `*` wildcard supported |

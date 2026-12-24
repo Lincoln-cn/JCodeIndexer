@@ -24,6 +24,7 @@ import java.nio.file.Files;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -37,6 +38,8 @@ public class McpServer {
 
     private static final Logger log = LoggerFactory.getLogger(McpServer.class);
     private static final Gson gson = new GsonBuilder().create();
+    /** 信封需要显式输出 "next": null / "commit": null 等字段（Gson 默认会丢弃 Map 中的 null 值）。 */
+    private static final Gson FACADE_GSON = new GsonBuilder().serializeNulls().create();
 
     private final Config config;
     private final Map<String, ProjectContext> projects = new LinkedHashMap<>();
@@ -832,6 +835,11 @@ public class McpServer {
             }
         }
 
+        // M1 3.0.0: core 档只暴露 6 个任务型 facade（full 档保持原有工具不变）
+        if ("core".equalsIgnoreCase(config.getToolProfile())) {
+            toolsArray = buildCoreFacadeTools(multiProject, projectParam);
+        }
+
         JsonObject result = new JsonObject();
         result.add("tools", toolsArray);
         sendResult(id, result);
@@ -843,6 +851,18 @@ public class McpServer {
 
         try {
             String progressToken = extractProgressToken(params);
+            if ("core".equalsIgnoreCase(config.getToolProfile())) {
+                if (!CORE_FACADE_TOOLS.contains(toolName)) {
+                    sendError(id, -32602, "tool_not_available_in_core_profile: " + toolName);
+                    return;
+                }
+                handleCoreFacadeCall(id, toolName, arguments, progressToken);
+                return;
+            }
+            if (CORE_FACADE_TOOLS.contains(toolName)) {
+                sendError(id, -32602, "tool_not_available_in_full_profile: " + toolName);
+                return;
+            }
             // 列表型工具：处理函数读取完整列表（limit 提升），原始 limit/offset 交给 OutputShaper 统一分页
             JsonObject callArgs = OutputShaper.inflatedArgs(toolName, arguments);
             Map<String, Object> result = switch (toolName) {
@@ -3212,6 +3232,11 @@ public class McpServer {
         boolean indexing = isProjectIndexing(projectName, ctx);
         IndexHealthAssessor assessor = healthAssessors.get(projectName);
         Map<String, Object> health = assessor != null ? assessor.assess(indexing) : new LinkedHashMap<>();
+        // 任务刚成功的瞬间，并发轮询可能把“仍在索引中”的旧快照重新写进 3 秒缓存；非索引中却读到 stale 时强制失效重算一次。
+        if (assessor != null && !indexing && "stale".equals(health.get("state"))) {
+            assessor.invalidate();
+            health = assessor.assess(false);
+        }
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("project", projectName);
@@ -3749,6 +3774,514 @@ public class McpServer {
             writer.flush();
         } catch (IOException e) {
             log.error("发送响应失败", e);
+        }
+    }
+
+    // ==================== Core Tool Profile (3.0.0): 6 task facades ====================
+
+    private static final List<String> CORE_FACADE_TOOLS = List.of(
+        "jcode_impact", "jcode_routes", "jcode_beans", "jcode_config", "jcode_audit", "jcode_index");
+    private static final Set<String> CORE_QUERY_EXCLUDED = Set.of(
+        "cursor", "offset", "limit", "page_size", "verbose", "detail", "fields", "max_result_bytes");
+
+    private static void fpPut(Map<String, Object> props, String name, String type, String desc, Object... def) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("type", type);
+        m.put("description", desc);
+        if (def.length > 0) m.put("default", def[0]);
+        props.put(name, m);
+    }
+
+    private static void facilityCommonParams(Map<String, Object> props, boolean multiProject, Map<String, Object> projectParam) {
+        fpPut(props, "limit", "integer", "每页条数（默认 10，上限 200）", 10);
+        fpPut(props, "cursor", "string", "不透明分页游标：把上一次返回的 next.cursor 原样传入，不要修改或自行构造");
+        fpPut(props, "verbose", "boolean", "true 时附带底层完整整形结果（等价 detail=full）；默认 brief 只返回 answer/evidence/next/index/report", false);
+        fpPut(props, "detail", "string", "brief（默认）或 full（完整底层结果）", "brief");
+        fpPut(props, "max_result_bytes", "integer", "单次响应 UTF-8 字节预算（1024..524288），默认取服务端 max_result_bytes 配置");
+        Map<String, Object> fields = new LinkedHashMap<>();
+        fields.put("type", "array");
+        fields.put("description", "底层条目字段投影白名单（字符串数组），未知字段会报 invalid_fields");
+        props.put("fields", fields);
+        if (multiProject) props.put("project", projectParam);
+    }
+
+    private JsonArray buildCoreFacadeTools(boolean multiProject, Map<String, Object> projectParam) {
+        JsonArray out = new JsonArray();
+
+        Map<String, Object> impact = new LinkedHashMap<>();
+        fpPut(impact, "mode", "string", "references（默认，引用）| implementations（实现类）| overrides（重写）| tests（相关测试）", "references");
+        fpPut(impact, "name", "string", "符号名（按 mode 自动映射到 symbol_name / interface_name / method_name / class_name）");
+        fpPut(impact, "symbol_name", "string", "references 模式：符号名或限定名（支持 * 通配）");
+        fpPut(impact, "symbol_id", "integer", "references 模式：符号 ID（精确）");
+        fpPut(impact, "interface_name", "string", "implementations 模式：接口名");
+        fpPut(impact, "method_name", "string", "overrides 模式：方法名");
+        fpPut(impact, "class_name", "string", "overrides / tests 模式：类名（tests 可用 name 代替）");
+        facilityCommonParams(impact, multiProject, projectParam);
+        out.add(createTool("jcode_impact",
+            "【影响分析】改签名/改字段前先查：谁引用了它（references）、有哪些实现类（implementations）、被子类重写（overrides）、影响哪些测试（tests）。默认 brief：answer+evidence+next.cursor；分页时把 next.cursor 原样传入。",
+            impact));
+
+        Map<String, Object> routes = new LinkedHashMap<>();
+        fpPut(routes, "query", "string", "路由路径/控制器/方法关键字（子串匹配）");
+        fpPut(routes, "path", "string", "要定位的路由路径（query 未提供时作为关键字）");
+        fpPut(routes, "http_method", "string", "HTTP 方法过滤：GET/POST/PUT/DELETE...");
+        facilityCommonParams(routes, multiProject, projectParam);
+        out.add(createTool("jcode_routes",
+            "【Spring 路由】列出或定位 HTTP 路由（find_api_routes 的 answer-first 封装）：返回匹配的路由路径、HTTP 方法、控制器与文件行号。",
+            routes));
+
+        Map<String, Object> beans = new LinkedHashMap<>();
+        fpPut(beans, "mode", "string", "dependencies（默认，Bean 依赖）| dependents（被谁依赖）| conditional（条件装配评估）| by_annotation（按注解找 Bean/符号）", "dependencies");
+        fpPut(beans, "name", "string", "Bean/类/注解名（按 mode 映射）");
+        fpPut(beans, "bean_name", "string", "dependencies / dependents 模式：Bean 名称");
+        fpPut(beans, "annotation_name", "string", "by_annotation 模式：注解简单名或全限定名");
+        fpPut(beans, "filter", "string", "conditional 模式：按 Bean 名称过滤");
+        fpPut(beans, "config_overrides", "string", "conditional 模式：假设配置覆盖，如 security.jwt.enabled=false");
+        fpPut(beans, "include_unknown", "boolean", "conditional 模式：是否展开无法求值的条件 Bean（默认折叠）", false);
+        facilityCommonParams(beans, multiProject, projectParam);
+        out.add(createTool("jcode_beans",
+            "【Bean / 条件装配】查 Bean 依赖与反向依赖、按条件注解评估哪些 Bean 会缺席（可给 config_overrides 假设配置）、按注解找 Bean/符号。",
+            beans));
+
+        Map<String, Object> cfg = new LinkedHashMap<>();
+        fpPut(cfg, "mode", "string", "trace（默认，按配置键追踪 YAML→@ConfigurationProperties→读取点）| bindings（按前缀列绑定）| audit（全量配置审计：未绑定键 + 已绑定但未读字段）", "trace");
+        fpPut(cfg, "key", "string", "trace/bindings 模式：配置键或前缀（映射到 config_key/config_prefix）");
+        fpPut(cfg, "config_key", "string", "trace 模式：完整配置键（如 security.jwt.enabled）");
+        fpPut(cfg, "config_prefix", "string", "bindings 模式：绑定前缀");
+        facilityCommonParams(cfg, multiProject, projectParam);
+        out.add(createTool("jcode_config",
+            "【配置追踪与审计】按配置键追 YAML 值→绑定字段→代码读取点；或按前缀列绑定；或做配置树审计（YAML 存在但无人消费的键、已绑定但 getter/字段没有生产读取的字段）。",
+            cfg));
+
+        Map<String, Object> audit = new LinkedHashMap<>();
+        fpPut(audit, "mode", "string", "dead_code（默认，零引用候选+uncertain+框架/反射使用+读写不对称摘要）| half_wired（读写不对称半接线组件 + 配置绑定未读字段计数）| all", "dead_code");
+        fpPut(audit, "include_uncertain", "boolean", "dead_code/all：是否展开 uncertain 符号（默认 false，仅计数）", false);
+        fpPut(audit, "include_fields", "boolean", "dead_code/all：是否包含字段级候选", false);
+        fpPut(audit, "export", "boolean", "dead_code/all：是否把完整未截断候选清单导出到 .jindexer/exports/dead-code-<ts>.json", false);
+        facilityCommonParams(audit, multiProject, projectParam);
+        out.add(createTool("jcode_audit",
+            "【死代码与半接线体检】一次拿到零引用候选、证据不足（uncertain）、框架/反射使用归类、读写不对称（读取侧有调用而写入侧为 0）的摘要；half_wired 聚焦半接线组件。大结果用 next.cursor 分页。",
+            audit));
+
+        Map<String, Object> idx = new LinkedHashMap<>();
+        fpPut(idx, "mode", "string", "status（默认，索引状态）| reindex（异步触发重建并返回 job_id）", "status");
+        fpPut(idx, "job_id", "string", "status 模式：指定查看的后台重建任务 ID");
+        fpPut(idx, "include_fields", "boolean", "reindex：是否同时索引字段（默认 false）", false);
+        fpPut(idx, "verbose", "boolean", "true 时返回底层完整结果", false);
+        fpPut(idx, "detail", "string", "brief（默认）或 full", "brief");
+        if (multiProject) idx.put("project", projectParam);
+        out.add(createTool("jcode_index",
+            "【索引状态/重建】status 查看索引就绪度、当前 HEAD 与工作区脏摘要；reindex 异步触发重建并返回 job_id（不阻塞）。主要给 UI/自动化，模型通常无需调用。",
+            idx));
+        return out;
+    }
+
+    private void handleCoreFacadeCall(JsonElement id, String toolName, JsonObject args, String progressToken) throws Exception {
+        if ("jcode_index".equals(toolName)) {
+            sendFacadeToolResult(id, handleCoreIndexFacade(args, progressToken));
+            return;
+        }
+        boolean verbose = (args.has("verbose") && !args.get("verbose").isJsonNull() && args.get("verbose").getAsBoolean())
+            || (args.has("detail") && !args.get("detail").isJsonNull() && "full".equalsIgnoreCase(args.get("detail").getAsString()));
+        String queryHash = facadeQueryHash(toolName, args);
+        int offset = 0;
+        if (args.has("cursor") && !args.get("cursor").isJsonNull() && !args.get("cursor").getAsString().isBlank()) {
+            JsonObject c = decodeFacadeCursor(args.get("cursor").getAsString());
+            if (!toolName.equals(c.get("t").getAsString()) || !queryHash.equals(c.get("q").getAsString())) {
+                throw new IllegalArgumentException("cursor 与当前工具或查询条件不匹配，请去掉 cursor 重新查询");
+            }
+            offset = c.get("o").getAsInt();
+        }
+        int pageSize = args.has("limit") && !args.get("limit").isJsonNull() ? args.get("limit").getAsInt() : 10;
+        if (pageSize < 1) pageSize = 1;
+
+        JsonObject base = args.deepCopy();
+        for (String k : CORE_QUERY_EXCLUDED) base.remove(k);
+        base.remove("verbose");
+        String mode = args.has("mode") && !args.get("mode").isJsonNull() ? args.get("mode").getAsString().trim().toLowerCase(Locale.ROOT) : "";
+        String nameArg = args.has("name") && !args.get("name").isJsonNull() ? args.get("name").getAsString() : null;
+        String underlying;
+        String primaryKey;
+        switch (toolName) {
+            case "jcode_impact" -> {
+                if (mode.isEmpty()) mode = "references";
+                switch (mode) {
+                    case "references" -> {
+                        if (!base.has("symbol_name") && !base.has("symbol_id") && nameArg != null) base.addProperty("symbol_name", nameArg);
+                        if (!base.has("symbol_name") && !base.has("symbol_id")) throw new IllegalArgumentException("jcode_impact references 需要 symbol_name/symbol_id（或 name）");
+                        underlying = "find_references"; primaryKey = "references";
+                    }
+                    case "implementations" -> {
+                        if (!base.has("interface_name") && nameArg != null) base.addProperty("interface_name", nameArg);
+                        if (!base.has("interface_name")) throw new IllegalArgumentException("jcode_impact implementations 需要 interface_name（或 name）");
+                        underlying = "find_implementations"; primaryKey = "implementations";
+                    }
+                    case "overrides" -> {
+                        if (!base.has("method_name") && nameArg != null) base.addProperty("method_name", nameArg);
+                        if (!base.has("method_name")) throw new IllegalArgumentException("jcode_impact overrides 需要 method_name（或 name）");
+                        if (!base.has("class_name") || base.get("class_name").isJsonNull()) base.addProperty("class_name", "");
+                        underlying = "find_overrides"; primaryKey = "overrides";
+                    }
+                    case "tests" -> {
+                        if (!base.has("class_name") && nameArg != null) base.addProperty("class_name", nameArg);
+                        if (!base.has("class_name")) throw new IllegalArgumentException("jcode_impact tests 需要 class_name（或 name）");
+                        underlying = "find_related_tests"; primaryKey = "related_tests";
+                    }
+                    default -> throw new IllegalArgumentException("jcode_impact 不支持的 mode: " + mode + "（references|implementations|overrides|tests）");
+                }
+            }
+            case "jcode_routes" -> {
+                if (!base.has("query") && args.has("path") && !args.get("path").isJsonNull()) base.addProperty("query", args.get("path").getAsString());
+                underlying = "find_api_routes"; primaryKey = "routes"; mode = "list";
+            }
+            case "jcode_beans" -> {
+                if (mode.isEmpty()) mode = "dependencies";
+                switch (mode) {
+                    case "dependencies" -> {
+                        if (!base.has("bean_name") && nameArg != null) base.addProperty("bean_name", nameArg);
+                        if (!base.has("bean_name")) throw new IllegalArgumentException("jcode_beans dependencies 需要 bean_name（或 name）");
+                        underlying = "get_bean_dependencies"; primaryKey = "dependencies";
+                    }
+                    case "dependents" -> {
+                        if (!base.has("bean_name") && nameArg != null) base.addProperty("bean_name", nameArg);
+                        if (!base.has("bean_name")) throw new IllegalArgumentException("jcode_beans dependents 需要 bean_name（或 name）");
+                        underlying = "get_bean_dependents"; primaryKey = "dependents";
+                    }
+                    case "conditional" -> {
+                        base.remove("include_unknown"); if (args.has("include_unknown")) base.add("include_unknown", args.get("include_unknown"));
+                        underlying = "find_conditional_beans"; primaryKey = "beans";
+                    }
+                    case "by_annotation" -> {
+                        if (!base.has("annotation_name") && nameArg != null) base.addProperty("annotation_name", nameArg);
+                        if (!base.has("annotation_name")) throw new IllegalArgumentException("jcode_beans by_annotation 需要 annotation_name（或 name）");
+                        underlying = "find_by_annotation"; primaryKey = "symbols";
+                    }
+                    default -> throw new IllegalArgumentException("jcode_beans 不支持的 mode: " + mode + "（dependencies|dependents|conditional|by_annotation）");
+                }
+            }
+            case "jcode_config" -> {
+                if (mode.isEmpty()) mode = "trace";
+                switch (mode) {
+                    case "trace" -> {
+                        if (!base.has("config_key") && nameArg != null) base.addProperty("config_key", nameArg);
+                        if (!base.has("config_key")) throw new IllegalArgumentException("jcode_config trace 需要 config_key（或 name）");
+                        underlying = "trace_config_key"; primaryKey = "config_entries";
+                    }
+                    case "bindings" -> {
+                        if (!base.has("config_prefix") && nameArg != null) base.addProperty("config_prefix", nameArg);
+                        if (!base.has("config_prefix")) throw new IllegalArgumentException("jcode_config bindings 需要 config_prefix（或 name）");
+                        underlying = "find_config_bindings"; primaryKey = "bindings";
+                    }
+                    case "audit" -> { underlying = "audit_config_tree"; primaryKey = "unbound_config_keys"; }
+                    default -> throw new IllegalArgumentException("jcode_config 不支持的 mode: " + mode + "（trace|bindings|audit）");
+                }
+            }
+            case "jcode_audit" -> {
+                if (mode.isEmpty()) mode = "dead_code";
+                if (!mode.equals("dead_code") && !mode.equals("half_wired") && !mode.equals("all")) {
+                    throw new IllegalArgumentException("jcode_audit 不支持的 mode: " + mode + "（dead_code|half_wired|all）");
+                }
+                underlying = "detect_dead_code";
+                primaryKey = "half_wired".equals(mode) ? "read_write_asymmetry" : "dead_code";
+            }
+            default -> throw new IllegalArgumentException("未知的核心工具: " + toolName);
+        }
+
+        JsonObject handlerArgs = OutputShaper.inflatedArgs(underlying, base);
+        Map<String, Object> raw = dispatchUnderlyingTool(underlying, handlerArgs, progressToken);
+
+        JsonObject shapeArgs = new JsonObject();
+        if (base.has("project")) shapeArgs.add("project", base.get("project"));
+        shapeArgs.addProperty("offset", offset);
+        shapeArgs.addProperty("limit", pageSize);
+        shapeArgs.addProperty("detail", verbose ? "full" : "compact");
+        if (args.has("fields") && !args.get("fields").isJsonNull()) shapeArgs.add("fields", args.get("fields"));
+        if (args.has("max_result_bytes") && !args.get("max_result_bytes").isJsonNull()) shapeArgs.add("max_result_bytes", args.get("max_result_bytes"));
+        Map<String, Object> shaped = OutputShaper.shape(underlying, raw, shapeArgs, config.getMaxResultBytes());
+
+        Map<String, Object> reportExtra = new LinkedHashMap<>();
+        Map<String, Object> shapedForAnswer = shaped;
+        if (toolName.equals("jcode_audit") && mode.equals("half_wired") && !shaped.containsKey("error")) {
+            try {
+                JsonObject cfgArgs = new JsonObject();
+                if (base.has("project")) cfgArgs.add("project", base.get("project"));
+                cfgArgs.addProperty("offset", 0);
+                cfgArgs.addProperty("limit", 50);
+                Map<String, Object> cfgRaw = callAuditConfigTree(OutputShaper.inflatedArgs("audit_config_tree", cfgArgs));
+                Map<String, Object> cfgShaped = OutputShaper.shape("audit_config_tree", cfgRaw, cfgArgs, config.getMaxResultBytes());
+                Object unreadTotal = cfgShaped.get("total");
+                reportExtra.put("config_bound_but_unread_total", unreadTotal);
+                if (cfgShaped.get("bound_but_unread_fields") instanceof List<?> unread) {
+                    reportExtra.put("config_bound_but_unread_sample", unread.size() <= 10 ? unread : unread.subList(0, 10));
+                }
+            } catch (Exception e) {
+                log.debug("jcode_audit half_wired 配置未读附加失败: {}", e.getMessage());
+            }
+        }
+
+        Map<String, Object> pag = shaped.get("pagination") instanceof Map<?, ?> m ? castMap(m) : null;
+        boolean hasMore = Boolean.TRUE.equals(shaped.get("has_more")) || facadeHasMore(pag);
+        int nextOffset = shaped.get("next_offset") instanceof Number no ? no.intValue() : facadeNextOffset(pag, primaryKey);
+        if (nextOffset < 0) nextOffset = offset + pageSize;
+        String stopReason = shaped.get("stop_reason") != null ? String.valueOf(shaped.get("stop_reason"))
+            : (pag != null && pag.get("stop_reason") != null ? String.valueOf(pag.get("stop_reason")) : null);
+        String answer = facadeAnswer(toolName, mode, primaryKey, shapedForAnswer, reportExtra);
+
+        Map<String, Object> report = new LinkedHashMap<>();
+        if (shaped.get("summary") != null) report.put("summary", shaped.get("summary"));
+        if (shaped.get("total") != null) report.put("total", shaped.get("total"));
+        if (pag != null) {
+            report.put("pagination", pag);
+        } else {
+            Map<String, Object> single = new LinkedHashMap<>();
+            single.put("total", shaped.get("total"));
+            single.put("returned", shaped.get("returned"));
+            single.put("offset", shaped.get("offset"));
+            single.put("limit", shaped.get("limit"));
+            single.put("has_more", shaped.get("has_more"));
+            single.put("next_offset", shaped.get("next_offset"));
+            single.put("stop_reason", shaped.get("stop_reason"));
+            report.put("pagination", single);
+        }
+        report.putAll(reportExtra);
+
+        Map<String, Object> envelope = new LinkedHashMap<>();
+        if (verbose) {
+            envelope.putAll(shaped);
+        }
+        envelope.put("answer", answer);
+        envelope.put("evidence", facadeEvidence(shaped, primaryKey));
+        envelope.put("next", hasMore ? Map.of("cursor", encodeFacadeCursor(toolName, nextOffset, queryHash)) : JsonNull.INSTANCE);
+        envelope.put("index", facadeIndexStamp(args));
+        envelope.put("truncated", hasMore || "byte_budget".equals(stopReason));
+        envelope.put("report", report);
+        sendFacadeToolResult(id, envelope);
+    }
+
+    private void sendFacadeToolResult(JsonElement id, Object result) {
+        JsonObject response = new JsonObject();
+        response.addProperty("jsonrpc", "2.0");
+        if (id != null) response.add("id", id);
+        JsonObject toolResult = new JsonObject();
+        JsonArray content = new JsonArray();
+        JsonObject textContent = new JsonObject();
+        textContent.addProperty("type", "text");
+        textContent.addProperty("text", FACADE_GSON.toJson(result));
+        content.add(textContent);
+        toolResult.add("content", content);
+        response.add("result", toolResult);
+        send(response);
+    }
+
+    private Map<String, Object> handleCoreIndexFacade(JsonObject args, String progressToken) throws Exception {
+        String mode = args.has("mode") && !args.get("mode").isJsonNull() ? args.get("mode").getAsString().trim().toLowerCase(Locale.ROOT) : "status";
+        boolean verbose = (args.has("verbose") && !args.get("verbose").isJsonNull() && args.get("verbose").getAsBoolean())
+            || (args.has("detail") && !args.get("detail").isJsonNull() && "full".equalsIgnoreCase(args.get("detail").getAsString()));
+        Map<String, Object> raw;
+        String answer;
+        if ("reindex".equals(mode)) {
+            JsonObject callArgs = new JsonObject();
+            if (args.has("project")) callArgs.add("project", args.get("project"));
+            if (args.has("include_fields")) callArgs.add("include_fields", args.get("include_fields"));
+            raw = callReindex(callArgs, progressToken);
+            answer = raw.get("job_id") != null ? "已提交后台重建任务 " + raw.get("job_id") + "，用 jcode_index status（或 job_id）轮询进度。" : "重建请求未受理：" + raw.get("error");
+        } else if ("status".equals(mode)) {
+            raw = callIndexStatus(args);
+            answer = "索引状态：" + raw.get("state") + "；" + String.valueOf(raw.get("index_commit_line") == null ? "" : raw.get("index_commit_line"));
+        } else {
+            throw new IllegalArgumentException("jcode_index 不支持的 mode: " + mode + "（status|reindex）");
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        if (verbose) out.putAll(raw);
+        out.put("answer", answer);
+        out.put("evidence", List.of());
+        out.put("next", JsonNull.INSTANCE);
+        out.put("index", facadeIndexStamp(args));
+        out.put("truncated", false);
+        out.put("report", raw);
+        return out;
+    }
+
+    private Map<String, Object> dispatchUnderlyingTool(String name, JsonObject a, String progressToken) throws Exception {
+        return switch (name) {
+            case "find_references" -> callFindReferences(a);
+            case "find_implementations" -> callFindImplementations(a);
+            case "find_overrides" -> callFindOverrides(a);
+            case "find_related_tests" -> callFindRelatedTests(a);
+            case "find_api_routes" -> callFindApiRoutes(a);
+            case "get_bean_dependencies" -> callGetBeanDependencies(a);
+            case "get_bean_dependents" -> callGetBeanDependents(a);
+            case "find_conditional_beans" -> callFindConditionalBeans(a);
+            case "find_by_annotation" -> callFindByAnnotation(a);
+            case "trace_config_key" -> callTraceConfigKey(a);
+            case "find_config_bindings" -> callFindConfigBindings(a);
+            case "audit_config_tree" -> callAuditConfigTree(a);
+            case "detect_dead_code" -> callDetectDeadCode(a);
+            default -> throw new IllegalArgumentException("core facade 未支持的底层工具: " + name);
+        };
+    }
+
+    private Map<String, Object> facadeIndexStamp(JsonObject args) {
+        Map<String, Object> stamp = new LinkedHashMap<>();
+        try {
+            String projectName = resolveProjectName(args);
+            ProjectContext ctx = resolveProject(args);
+            boolean indexing = isProjectIndexing(projectName, ctx);
+            IndexHealthAssessor assessor = healthAssessors.get(projectName);
+            Map<String, Object> health = assessor != null ? assessor.assess(indexing) : new LinkedHashMap<>();
+            stamp.put("state", health.get("state") != null ? health.get("state") : "unknown");
+            stamp.put("commit", health.get("last_indexed_commit") != null ? health.get("last_indexed_commit") : JsonNull.INSTANCE);
+            stamp.put("head", health.get("head_commit") != null ? health.get("head_commit") : JsonNull.INSTANCE);
+            stamp.put("committed_line", indexCommitLine(health));
+            if (indexing) stamp.put("refreshing", true);
+        } catch (Exception e) {
+            stamp.put("state", "unknown");
+            stamp.put("error", e.getMessage());
+        }
+        return stamp;
+    }
+
+    private static Map<String, Object> castMap(Map<?, ?> m) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        for (Map.Entry<?, ?> e : m.entrySet()) out.put(String.valueOf(e.getKey()), e.getValue());
+        return out;
+    }
+
+    private static boolean facadeHasMore(Map<String, Object> pag) {
+        if (pag == null) return false;
+        if (Boolean.TRUE.equals(pag.get("has_more"))) return true;
+        for (Object v : pag.values()) {
+            if (v instanceof Map<?, ?> m && Boolean.TRUE.equals(m.get("has_more"))) return true;
+        }
+        return false;
+    }
+
+    private static int facadeNextOffset(Map<String, Object> pag, String primaryKey) {
+        if (pag == null) return -1;
+        if (pag.get(primaryKey) instanceof Map<?, ?> pm && pm.get("next_offset") instanceof Number n) return n.intValue();
+        if (pag.get("next_offset") instanceof Number n) return n.intValue();
+        for (Object v : pag.values()) {
+            if (v instanceof Map<?, ?> m && m.get("next_offset") instanceof Number n) return n.intValue();
+        }
+        return -1;
+    }
+
+    private static List<Map<String, Object>> facadeEvidence(Map<String, Object> shaped, String primaryKey) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        if (!(shaped.get(primaryKey) instanceof List<?> list)) return out;
+        String fallbackSymbol = null;
+        if (shaped.get("query") != null) {
+            String q = String.valueOf(shaped.get("query"));
+            int eq = q.indexOf('=');
+            fallbackSymbol = eq >= 0 ? q.substring(eq + 1) : q;
+        }
+        for (Object o : list) {
+            if (out.size() >= 5) break;
+            if (!(o instanceof Map<?, ?> im)) continue;
+            Map<String, Object> item = castMap(im);
+            String file = firstStr(item, "file", "from_file", "test_file", "file_path", "yaml_file", "source_file");
+            Object line = firstVal(item, "line", "from_line", "start_line", "yaml_line");
+            String symbol = firstStr(item, "symbol", "qualified_name", "name", "method", "interface", "bean", "source_class", "test_class", "controller", "class_name");
+            if ((symbol == null || symbol.isBlank()) && fallbackSymbol != null) symbol = fallbackSymbol;
+            String kind = firstStr(item, "kind", "ref_kind", "mapping_type", "category", "component");
+            Map<String, Object> ev = new LinkedHashMap<>();
+            ev.put("file", file == null ? "" : file);
+            ev.put("line", line instanceof Number n ? n.intValue() : 0);
+            ev.put("symbol", symbol == null ? "" : symbol);
+            ev.put("kind", kind == null ? primaryKey : kind);
+            String note = firstStr(item, "note", "signature", "reason", "confidence_reason", "mapping_type", "confidence");
+            if (note != null && !note.isBlank()) ev.put("note", note);
+            out.add(ev);
+        }
+        return out;
+    }
+
+    private static Object firstVal(Map<String, Object> m, String... keys) {
+        for (String k : keys) {
+            Object v = m.get(k);
+            if (v != null) return v;
+        }
+        return null;
+    }
+
+    private static String firstStr(Map<String, Object> m, String... keys) {
+        Object v = firstVal(m, keys);
+        return v == null ? null : String.valueOf(v);
+    }
+
+    private static String facadeAnswer(String toolName, String mode, String primaryKey, Map<String, Object> shaped, Map<String, Object> extra) {
+        if (shaped.get("error") != null) return "查询失败：" + shaped.get("error");
+        Map<String, Object> summary = shaped.get("summary") instanceof Map<?, ?> m ? castMap(m) : Map.of();
+        int total = shaped.get("total") instanceof Number n ? n.intValue() : -1;
+        int page = shaped.get(primaryKey) instanceof List<?> l ? l.size() : 0;
+        String tail = total > page ? "（本页 " + page + " 条，用 next.cursor 继续）" : "";
+        switch (toolName) {
+            case "jcode_impact" -> {
+                return switch (mode) {
+                    case "references" -> "找到 " + (total >= 0 ? total : page) + " 条引用" + tail + "。"
+                        + (summary.get("exact_count") != null ? " exact=" + summary.get("exact_count") + "，ambiguous=" + summary.get("ambiguous_count") + "。" : "");
+                    case "implementations" -> "找到 " + (total >= 0 ? total : page) + " 个实现类（接口 " + shaped.get("interface") + "）" + tail + "。";
+                    case "overrides" -> "方法 " + shaped.get("method") + " 在子类中找到 " + (total >= 0 ? total : page) + " 个重写" + tail + "。";
+                    case "tests" -> "源类 " + shaped.get("source_class") + " 找到 " + (total >= 0 ? total : page) + " 个相关测试" + tail + "。";
+                    default -> "完成影响分析（" + mode + "）" + tail + "。";
+                };
+            }
+            case "jcode_routes" -> { return "找到 " + (total >= 0 ? total : page) + " 条路由" + tail + "。"; }
+            case "jcode_beans" -> {
+                return switch (mode) {
+                    case "conditional" -> "条件装配评估候选 " + (total >= 0 ? total : page) + " 个" + tail + (summary.isEmpty() ? "。" : "；summary 见 report。");
+                    case "by_annotation" -> "标注 " + shaped.get("annotation") + " 的符号 " + (total >= 0 ? total : page) + " 个" + tail + "。";
+                    default -> "Bean " + shaped.get("bean") + " 的 " + ("dependents".equals(mode) ? "反向依赖" : "依赖") + " " + (total >= 0 ? total : page) + " 个" + tail + "。";
+                };
+            }
+            case "jcode_config" -> {
+                if ("audit".equals(mode)) {
+                    int unbound = shaped.get("unbound_config_keys") instanceof List<?> l ? l.size() : 0;
+                    int unread = shaped.get("bound_but_unread_fields") instanceof List<?> l ? l.size() : 0;
+                    return "配置审计本页返回未绑定键 " + unbound + " 个、已绑定但无生产读取的字段 " + unread + " 个；完整计数与分页见 report。";
+                }
+                return "配置查询（" + mode + "）找到 " + (total >= 0 ? total : page) + " 条结果" + tail + "。";
+            }
+            case "jcode_audit" -> {
+                if ("half_wired".equals(mode)) {
+                    return "发现读写不对称组件 " + (total >= 0 ? total : page) + " 个" + tail + "；配置绑定未读字段计数=" + extra.get("config_bound_but_unread_total") + "。";
+                }
+                return "死代码候选 " + summary.getOrDefault("dead_code", page) + " 个；证据不足 uncertain " + summary.getOrDefault("uncertain_total", "见 report") + "；框架/反射使用 " + summary.getOrDefault("framework_usage_total", "见 report") + "；读写不对称 " + summary.getOrDefault("read_write_asymmetry_total", "见 report") + "。";
+            }
+            default -> { return "完成 " + toolName + " 查询。"; }
+        }
+    }
+
+    private static String facadeQueryHash(String toolName, JsonObject args) throws Exception {
+        TreeMap<String, JsonElement> sorted = new TreeMap<>();
+        for (Map.Entry<String, JsonElement> e : args.entrySet()) {
+            if (CORE_QUERY_EXCLUDED.contains(e.getKey())) continue;
+            sorted.put(e.getKey(), e.getValue());
+        }
+        // exclude pagination detail/verbose? keep fields as part of query identity to avoid mixing projections
+        JsonObject canonical = new JsonObject();
+        canonical.addProperty("t", toolName);
+        for (var e : sorted.entrySet()) canonical.add(e.getKey(), e.getValue());
+        byte[] digest = MessageDigest.getInstance("SHA-256").digest(gson.toJson(canonical).getBytes(StandardCharsets.UTF_8));
+        return java.util.HexFormat.of().formatHex(digest, 0, 8);
+    }
+
+    private static String encodeFacadeCursor(String tool, int offset, String queryHash) {
+        JsonObject o = new JsonObject();
+        o.addProperty("t", tool);
+        o.addProperty("o", offset);
+        o.addProperty("q", queryHash);
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(gson.toJson(o).getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static JsonObject decodeFacadeCursor(String cursor) {
+        try {
+            byte[] raw = Base64.getUrlDecoder().decode(cursor);
+            JsonObject o = JsonParser.parseString(new String(raw, StandardCharsets.UTF_8)).getAsJsonObject();
+            if (!o.has("t") || !o.has("o") || !o.has("q")) throw new IllegalArgumentException("缺少字段");
+            return o;
+        } catch (Exception e) {
+            throw new IllegalArgumentException("无效的 cursor（必须原样回传上一次响应的 next.cursor）");
         }
     }
 

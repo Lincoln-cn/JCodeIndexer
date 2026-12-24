@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.0] - 2026-12-25
+
+### Added
+- **MCP 工具档位 `tool_profile`（`full` 默认 / `core`）**：`config.yaml` 根级 `tool_profile` 或环境变量 `JINDEX_TOOL_PROFILE` 选择工具面；非法值在加载配置时抛 `ConfigException`（`config_error`）。`full` 档保持既有工具不变（单项目 32 个，多项目 34 个），调用 `jcode_*` 返回 `tool_not_available_in_full_profile`；`core` 档 `tools/list` 只暴露 6 个任务型 facade，调用既有工具（含 `search_code`）返回 `tool_not_available_in_core_profile`。
+- **6 个 answer-first 任务型 facade（core 档）**：`jcode_impact`（references / implementations / overrides / tests）、`jcode_routes`、`jcode_beans`（dependencies / dependents / conditional / by_annotation）、`jcode_config`（trace / bindings / audit）、`jcode_audit`（dead_code / half_wired / all）、`jcode_index`（status / reindex）。每个 facade 接受 `limit`（默认 10）、`cursor`、`verbose`、`detail`、`max_result_bytes`、`fields` 与多项目 `project`。
+- **统一信封与不透明游标**：`brief` 响应固定为 `answer`、`evidence`（当前页最多 5 条 `{file,line,symbol,kind,note?}`）、`next`（`{cursor}` 或 `null`）、`index`（`state/commit/head/committed_line`，索引中时 `refreshing:true`）、`truncated`、`report`（`summary`/`total`/`pagination` 等）。`cursor` 为 Base64URL 编码的无状态偏移，绑定 facade 名与规范化查询参数哈希，跨工具或改查询复用会报错；`verbose:true`/`detail:"full"` 在信封之外返回完整底层整形结果。
+- `jcode_audit` 的 `half_wired` 模式在 `report` 中附带 `config_bound_but_unread_total` 与最多 10 条 `config_bound_but_unread_sample`。
+
+### Compatibility
+- `full` 档是默认值，既有 MCP 工具、字段与分页契约保持不变；`tool_profile` 未配置时行为与 2.9.0 相同。插件对接说明见 `doc/plugin-integration-3.0.0.md`。
 ## [Unreleased]
 
 ### Fixed

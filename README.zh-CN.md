@@ -130,12 +130,31 @@ Options:
 
 ---
 
-## MCP 工具（34 个工具）
+## MCP 工具（full 档 34 个；core 档 6 个任务型 facade）
 
-> 本中文表格为概览；最新、完整的契约与参数语义以英文 [README.md](README.md) 为准（`search_code` 的 `source`/`matches`/`workspace_scan`、索引就绪度字段、本地控制面 HTTP 等）。单项目模式注册 31 个工具（`list_projects` / `search_all_projects` 仅多项目模式）。
+> 本中文表格为概览；最新、完整的契约与参数语义以英文 [README.md](README.md) 为准（`search_code` 的 `source`/`matches`/`workspace_scan`、索引就绪度字段、本地控制面 HTTP 等）。单项目模式 full 档注册 32 个工具（`list_projects` / `search_all_projects` 仅多项目模式）。
 
 以 MCP 服务模式运行时，Java Code Indexer 提供以下工具：
 
+### 核心档（core，3.0.0）：6 个 answer-first 任务型 facade
+
+自 3.0.0 起，`tool_profile`（`config.yaml` 根级 `tool_profile` 或环境变量 `JINDEX_TOOL_PROFILE`）决定 MCP 暴露的工具面：
+
+- `full`（默认）：下表的既有工具保持不变（单项目 32 个；多项目额外有 `list_projects` / `search_all_projects`，共 34 个）。full 档调用任何 `jcode_*` 返回 `tool_not_available_in_full_profile`。
+- `core`：`tools/list` 只暴露 6 个任务型 facade；调用既有工具（包括 `search_code`）返回 `tool_not_available_in_core_profile`。
+
+| Facade | `mode` | 底层工具 |
+|---|---|---|
+| `jcode_impact` | `references`（默认）/ `implementations` / `overrides` / `tests` | `find_references` / `find_implementations` / `find_overrides` / `find_related_tests` |
+| `jcode_routes` | 无 mode（列表/定位） | `find_api_routes` |
+| `jcode_beans` | `dependencies`（默认）/ `dependents` / `conditional` / `by_annotation` | `get_bean_dependencies` / `get_bean_dependents` / `find_conditional_beans` / `find_by_annotation` |
+| `jcode_config` | `trace`（默认）/ `bindings` / `audit` | `trace_config_key` / `find_config_bindings` / `audit_config_tree` |
+| `jcode_audit` | `dead_code`（默认）/ `half_wired` / `all` | `detect_dead_code`（`half_wired` 额外附 `audit_config_tree` 未读字段计数） |
+| `jcode_index` | `status`（默认）/ `reindex` | `index_status` / `reindex`（异步，返回 `job_id`） |
+
+每个 facade 都接受 `limit`（默认 10）、不透明 `cursor`、`verbose`、`detail`（默认 `brief`，可选 `full`）、`max_result_bytes`、`fields` 与多项目 `project`；模式专属参数（`name`、`symbol_name`、`bean_name`、`config_key`、`http_method`、`include_uncertain`、`export` 等）与底层工具同名同义。
+
+默认 `brief` 响应为固定信封：`answer`（一句话结论）、`evidence`（当前页最多 5 条 `{file,line,symbol,kind,note?}`）、`next`（`{"cursor":"…"}` 或 `null`）、`index`（`{state,commit,head,committed_line,refreshing?}`）、`truncated`（还有下一页或被字节预算截停时为 true）、`report`（`summary`/`total`/`pagination` 等摘要）。把 `next.cursor` 原样、配合**相同查询参数**回传即可取下一页；cursor 绑定 facade 名与规范化查询参数的哈希，换工具或改筛选条件会被拒绝。`verbose: true`（或 `detail: "full"`）在信封字段之外额外返回完整底层整形结果（列表、分页与 summary）。`jcode_audit` 的 `half_wired` 模式列出读写不对称组件，并在 `report` 附带 `config_bound_but_unread_total` 与最多 10 条样本。`jcode_index` 主要给 UI/自动化：`status` 把原始索引状态放进 `report`（同时带信封与 `index.committed_line`），`reindex` 异步返回 `job_id`。
 | 工具 | 说明 |
 |------|------|
 | `find_symbol` | 按名称查找符号（类/方法/字段），支持 `*` 通配符 |
