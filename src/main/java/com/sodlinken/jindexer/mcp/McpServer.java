@@ -47,6 +47,14 @@ public class McpServer {
     private final Map<String, IndexHealthAssessor> healthAssessors = new LinkedHashMap<>();
     private final Map<String, ReindexJob> reindexJobs = new ConcurrentHashMap<>();
     private final Map<String, ReindexJob> activeJobsByProject = new ConcurrentHashMap<>();
+    /** 自动刷新冷却：同一项目两次自动调度尝试的最小间隔（毫秒）。 */
+    static final long DEFAULT_AUTO_REFRESH_COOLDOWN_MS = 15_000L;
+    private final long autoRefreshCooldownMs;
+    private final java.util.function.LongSupplier autoRefreshClock;
+    private final Map<String, Long> autoRefreshLastAttemptAt = new ConcurrentHashMap<>();
+    /** detection 取值中可以用增量刷新覆盖的类型；其余（legacy/scope_changed/ast 元数据缺失等）走全量。 */
+    private static final Set<String> INCREMENTAL_REFRESH_DETECTIONS = Set.of(
+        "git_commit_and_mtime", "worktree_changed", "mtime");
     /** 索引状态类工具不附加 index_notice（它们本身就是状态/索引控制入口，不返回查询结果） */
     private static final Set<String> NO_NOTICE_TOOLS = Set.of(
         "health", "index_status", "list_projects", "list_modules", "reindex", "search_all_projects");
@@ -63,7 +71,14 @@ public class McpServer {
     private final java.util.concurrent.atomic.AtomicInteger pendingTasks = new java.util.concurrent.atomic.AtomicInteger(0);
 
     public McpServer(Config config) {
+        this(config, DEFAULT_AUTO_REFRESH_COOLDOWN_MS, System::currentTimeMillis);
+    }
+
+    /** 测试用：可注入自动刷新冷却时长与时钟（包级可见）。 */
+    McpServer(Config config, long autoRefreshCooldownMs, java.util.function.LongSupplier autoRefreshClock) {
         this.config = config;
+        this.autoRefreshCooldownMs = autoRefreshCooldownMs;
+        this.autoRefreshClock = autoRefreshClock;
 
         if (config.isMultiProject()) {
             // 多项目模式：每个项目使用自己的 .jindexer/ 作为数据目录
@@ -151,6 +166,8 @@ public class McpServer {
         projConfig.setExcludePatterns(config.getExcludePatterns());
         projConfig.setRespectGitignore(config.isRespectGitignore());
         projConfig.setAutoIndexOnStart(config.isAutoIndexOnStart());
+        projConfig.setAutoRefresh(config.isAutoRefresh());
+        projConfig.setIndexNonJavaSources(config.isIndexNonJavaSources());
         return projConfig;
     }
 
@@ -863,6 +880,8 @@ public class McpServer {
                 sendError(id, -32602, "tool_not_available_in_full_profile: " + toolName);
                 return;
             }
+            // 工具调用入口：检测索引健康度，按需在后台调度自动刷新（不阻塞本次调用）
+            boolean autoRefreshTriggered = autoRefreshOnEntry(toolName, arguments);
             // 列表型工具：处理函数读取完整列表（limit 提升），原始 limit/offset 交给 OutputShaper 统一分页
             JsonObject callArgs = OutputShaper.inflatedArgs(toolName, arguments);
             Map<String, Object> result = switch (toolName) {
@@ -903,7 +922,7 @@ public class McpServer {
                 default -> Map.of("error", "Unknown tool: " + toolName);
             };
             var shaped = OutputShaper.shape(toolName, result, arguments, config.getMaxResultBytes());
-            sendToolResult(id, decorateIndexNotice(toolName, shaped));
+            sendToolResult(id, decorateIndexNotice(toolName, shaped, autoRefreshTriggered));
         } catch (Exception e) {
             log.error("工具执行失败: {}", toolName, e);
             sendError(id, -32603, "Tool execution failed: " + e.getMessage());
@@ -2382,10 +2401,13 @@ public class McpServer {
      */
     private Map<String, Object> callAuditConfigTree(JsonObject args) throws Exception {
         ProjectContext ctx = resolveProject(args);
-        StorageService storage = ctx.storage();
         String projectName = resolveProjectName(args);
         int limit = args.has("limit") ? Math.max(1, args.get("limit").getAsInt()) : 50;
+        return computeConfigTreeAudit(ctx.storage(), projectName, limit);
+    }
 
+    /** 配置树静态审计的核心计算（MCP audit_config_tree 与 audit CLI 共用，不依赖 MCP 会话状态）。 */
+    public static Map<String, Object> computeConfigTreeAudit(StorageService storage, String projectName, int limit) throws Exception {
         List<ConfigEntry> entries = storage.findAllConfigEntries();
         List<ConfigBinding> bindings = storage.findAllConfigBindings();
 
@@ -2667,16 +2689,36 @@ public class McpServer {
         boolean export = args.has("export") && !args.get("export").isJsonNull()
             && args.get("export").getAsBoolean();
 
-        var detector = new com.sodlinken.jindexer.analysis.DeadCodeDetector(storage, ctx.config().getProjectRoot());
         boolean indexing = isProjectIndexing(projectName, ctx);
-        var report = detector.analyze(includeFields, indexing);
+        DeadCodeAudit audit = computeDeadCodeAudit(ctx.config(), storage, projectName, indexing, includeFields, includeUncertain);
+        var report = audit.report();
         if (!report.usageEvidenceComplete()) {
             // 检测到用法证据不完整（如版本元数据缺失/待重试文件）时，立即让健康度缓存失效，
             // 避免随后的 index_status 仍返回 3 秒内缓存的 fresh 结果而与本次 warning 自相矛盾。
             IndexHealthAssessor assessor = healthAssessors.get(projectName);
             if (assessor != null) assessor.invalidate();
         }
+        Map<String, Object> out = audit.output();
+        if (export) {
+            Map<String, Object> exportResult = writeDeadCodeExport(projectName, ctx, report, audit.asymmetry(), audit.frameworkUsage(), includeFields);
+            if (exportResult != null) out.put("export", exportResult);
+        }
+        return out;
+    }
 
+    /** 死代码/半接线审计的核心结果（供 MCP 响应与 export 复用）。 */
+    public record DeadCodeAudit(DeadCodeDetector.Report report,
+                         List<com.sodlinken.jindexer.analysis.ReadWriteAsymmetryAnalyzer.Component> asymmetry,
+                         List<DeadCodeDetector.DeadCodeInfo> frameworkUsage,
+                         Map<String, Object> output) {}
+
+    /**
+     * 死代码/半接线审计的核心计算（MCP detect_dead_code 与 audit CLI 共用，不依赖 MCP 会话状态）。
+     */
+    public static DeadCodeAudit computeDeadCodeAudit(Config projectConfig, StorageService storage, String projectName,
+                                              boolean indexing, boolean includeFields, boolean includeUncertain) throws Exception {
+        var detector = new com.sodlinken.jindexer.analysis.DeadCodeDetector(storage, projectConfig.getProjectRoot());
+        var report = detector.analyze(includeFields, indexing);
         java.util.List<com.sodlinken.jindexer.analysis.DeadCodeDetector.DeadCodeInfo> candidates = report.candidates();
         int highCount = (int) candidates.stream().filter(d -> DeadCodeDetector.CONFIDENCE_HIGH.equals(d.confidence())).count();
         int mediumCount = candidates.size() - highCount;
@@ -2727,10 +2769,10 @@ public class McpServer {
         out.put("project", projectName);
         out.put("evidence_mode", report.usagesIndexed() > 0 ? "symbol_usages" : "legacy_fallback");
         out.put("summary", summary);
-        out.put("dead_code", candidates.stream().map(this::deadCodeItem).toList());
-        if (includeUncertain) out.put("uncertain", report.uncertain().stream().map(this::deadCodeItem).toList());
-        out.put("framework_usage", frameworkUsage.stream().map(this::deadCodeItem).toList());
-        out.put("read_write_asymmetry", asymmetry.stream().map(this::asymmetryItem).toList());
+        out.put("dead_code", candidates.stream().map(McpServer::deadCodeItem).toList());
+        if (includeUncertain) out.put("uncertain", report.uncertain().stream().map(McpServer::deadCodeItem).toList());
+        out.put("framework_usage", frameworkUsage.stream().map(McpServer::deadCodeItem).toList());
+        out.put("read_write_asymmetry", asymmetry.stream().map(McpServer::asymmetryItem).toList());
         out.put("total", report.candidateCount());
         out.put("excluded_by", report.excludedBy());
         out.put("text_scan", textScan);
@@ -2754,11 +2796,7 @@ public class McpServer {
             + "证据不足的符号单列在 uncertain（默认折叠，include_uncertain=true 展开）；被 Logback XML 反射 setter、@Autowired 字段、record/Lombok 访问器、Jackson 访问器、@ConfigurationProperties 绑定 setter 等框架机制使用的成员单列为 framework_usage（category=framework_or_reflective_usage，不计入 dead_code/medium）；"
             + "read_write_asymmetry 列出“读取型方法有生产调用、写入型方法生产调用为 0”的半接线组件。dead_code/uncertain/framework_usage 的每一项在 evidence 内附 prod_refs/test_refs/last_test，并附 confidence_reason 与 verify_commands（git grep 核实命令）。"
             + "注解字符串（SpEL/EL/类名等）中的同名标识符只作为低置信线索 annotation_string_mention，不计入 text_occurrences。反射求值、动态代理、模板、跨模块未索引调用方无法覆盖，删除前必须人工复核。");
-        if (export) {
-            Map<String, Object> exportResult = writeDeadCodeExport(projectName, ctx, report, asymmetry, frameworkUsage, includeFields);
-            if (exportResult != null) out.put("export", exportResult);
-        }
-        return out;
+        return new DeadCodeAudit(report, asymmetry, frameworkUsage, out);
     }
 
     /** 把 detect_dead_code 的完整未截断结果写到 <projectRoot>/.jindexer/exports/ 下。 */
@@ -2794,11 +2832,11 @@ public class McpServer {
                 "framework_usage", frameworkUsage.size(),
                 "read_write_asymmetry", asymmetry.size()));
             payload.put("dead_code", (report.candidates() == null ? List.<com.sodlinken.jindexer.analysis.DeadCodeDetector.DeadCodeInfo>of() : report.candidates())
-                .stream().map(this::deadCodeItem).toList());
+                .stream().map(McpServer::deadCodeItem).toList());
             payload.put("uncertain", (report.uncertain() == null ? List.<com.sodlinken.jindexer.analysis.DeadCodeDetector.DeadCodeInfo>of() : report.uncertain())
-                .stream().map(this::deadCodeItem).toList());
-            payload.put("framework_usage", frameworkUsage.stream().map(this::deadCodeItem).toList());
-            payload.put("read_write_asymmetry", asymmetry.stream().map(this::asymmetryItem).toList());
+                .stream().map(McpServer::deadCodeItem).toList());
+            payload.put("framework_usage", frameworkUsage.stream().map(McpServer::deadCodeItem).toList());
+            payload.put("read_write_asymmetry", asymmetry.stream().map(McpServer::asymmetryItem).toList());
             payload.put("excluded_by", report.excludedBy());
             byte[] bytes = gson.toJson(payload).getBytes(StandardCharsets.UTF_8);
             Files.write(file, bytes);
@@ -2819,7 +2857,7 @@ public class McpServer {
         }
     }
 
-    private Map<String, Object> asymmetryItem(com.sodlinken.jindexer.analysis.ReadWriteAsymmetryAnalyzer.Component c) {
+    public static Map<String, Object> asymmetryItem(com.sodlinken.jindexer.analysis.ReadWriteAsymmetryAnalyzer.Component c) {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("class_name", c.className());
         m.put("qualified_name", c.qualifiedName());
@@ -2841,7 +2879,7 @@ public class McpServer {
         return m;
     }
 
-    private Map<String, Object> methodStatItem(com.sodlinken.jindexer.analysis.ReadWriteAsymmetryAnalyzer.MethodStat s) {
+    static Map<String, Object> methodStatItem(com.sodlinken.jindexer.analysis.ReadWriteAsymmetryAnalyzer.MethodStat s) {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("name", s.name());
         m.put("qualified_name", s.qualifiedName());
@@ -2857,7 +2895,7 @@ public class McpServer {
         return s == null ? "" : s.replace("'", "'\\''");
     }
 
-    private Map<String, Object> deadCodeItem(com.sodlinken.jindexer.analysis.DeadCodeDetector.DeadCodeInfo d) {
+    public static Map<String, Object> deadCodeItem(com.sodlinken.jindexer.analysis.DeadCodeDetector.DeadCodeInfo d) {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("name", d.name());
         m.put("qualified_name", d.qualifiedName());
@@ -2994,9 +3032,91 @@ public class McpServer {
     }
 
     /**
+     * 工具调用入口的自动刷新检测：IndexHealthAssessor 报告 stale/empty 且 auto_refresh=true 时，
+     * 通过 ReindexJob 机制在后台提交刷新任务（增量优先；legacy / scope 变化 / 空索引等走全量）。
+     * 绝不阻塞、绝不抛出异常影响当次工具调用。
+     */
+    private boolean autoRefreshOnEntry(String toolName, JsonObject args) {
+        if (!config.isAutoRefresh()) return false;
+        if (NO_NOTICE_TOOLS.contains(toolName)) return false;
+        try {
+            String projectName = resolveProjectName(args);
+            ProjectContext ctx = projects.get(projectName);
+            IndexHealthAssessor assessor = healthAssessors.get(projectName);
+            if (ctx == null || assessor == null) return false;
+            // 已有任务（启动自动索引 / 手动 reindex / 自动刷新）在跑：单飞，直接跳过
+            if (isProjectIndexing(projectName, ctx)) return false;
+            Map<String, Object> health = assessor.assess(false);
+            return maybeScheduleAutoRefresh(projectName, ctx, health);
+        } catch (Exception e) {
+            // 例如多项目模式下缺少 project 参数：不自动刷新，交由工具本身返回参数错误
+            log.debug("自动刷新入口检测跳过 tool={}: {}", toolName, e.getMessage());
+            return false;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private synchronized boolean maybeScheduleAutoRefresh(String projectName, ProjectContext ctx, Map<String, Object> health) {
+        if (!config.isAutoRefresh()) return false;
+        String state = health.get("state") == null ? "unknown" : String.valueOf(health.get("state"));
+        String detection = health.get("detection") == null ? "" : String.valueOf(health.get("detection"));
+        if (!"stale".equals(state) && !"empty".equals(state)) return false;
+        // 配置非法 / 评估失败（state=unknown）不自动刷新：刷新也不能修复，交由 notice 提示人工处理
+        if ("config_error".equals(detection) || "error".equals(detection) || "unknown".equals(state)) return false;
+        ReindexJob active = activeJobsByProject.get(projectName);
+        if (active != null && active.isActive()) return false; // single-flight
+        long now = autoRefreshClock.getAsLong();
+        Long last = autoRefreshLastAttemptAt.get(projectName);
+        if (last != null && now - last < autoRefreshCooldownMs) return false; // 冷却中
+
+        String mode;
+        List<Path> changedPaths = List.of();
+        if ("stale".equals(state) && INCREMENTAL_REFRESH_DETECTIONS.contains(detection)) {
+            changedPaths = changedPathsOf(ctx, health);
+            // 能算出完整变更集合 → 增量；算不出（脏摘要变化但无路径 / git diff 不可用）→ 回退全量
+            mode = changedPaths.isEmpty() ? "full" : "incremental";
+        } else {
+            // legacy / scope_changed / empty(无索引) / ast 用法元数据缺失 / 其他 stale → 全量
+            mode = "full";
+        }
+        autoRefreshLastAttemptAt.put(projectName, now);
+        ReindexJob job = submitReindexJob(projectName, null, "auto_refresh", mode, changedPaths);
+        log.info("项目 '{}' 命中 auto_refresh：state={} detection={} mode={} job_id={}",
+            projectName, state, detection, mode, job.jobId());
+        return true;
+    }
+
+    /** 从健康度评估结果中取出本次检测到的完整变更路径（相对路径 → 绝对路径）。 */
+    private static List<Path> changedPathsOf(ProjectContext ctx, Map<String, Object> health) {
+        Object raw = health.get("changed_paths");
+        if (!(raw instanceof List<?> list) || list.isEmpty()) return List.of();
+        Path root = ctx.config().getProjectRoot();
+        List<Path> out = new ArrayList<>();
+        for (Object item : list) {
+            if (item == null) continue;
+            String rel = String.valueOf(item).trim();
+            if (rel.isEmpty()) continue;
+            try {
+                out.add(root.resolve(rel).toAbsolutePath().normalize());
+            } catch (Exception e) {
+                log.debug("忽略无法解析的变更路径 {}: {}", rel, e.getMessage());
+            }
+        }
+        return out;
+    }
+
+    /**
      * 创建并提交一个后台索引任务。调用方保证同一项目的任务互斥。
      */
     private synchronized ReindexJob beginReindex(String projectName, String progressToken, String trigger) {
+        return submitReindexJob(projectName, progressToken, trigger, "full", null);
+    }
+
+    /**
+     * 创建并提交一个后台索引任务（全量或增量）。调用方保证同一项目的任务互斥。
+     */
+    private synchronized ReindexJob submitReindexJob(String projectName, String progressToken, String trigger,
+                                                    String mode, List<Path> incrementalPaths) {
         ProjectContext ctx = projects.get(projectName);
         if (ctx == null) {
             throw new IllegalArgumentException("项目不存在: " + projectName + " 可用项目: " + projects.keySet());
@@ -3006,11 +3126,11 @@ public class McpServer {
             log.info("项目 '{}' 已有进行中的索引任务 job_id={}，复用该任务", projectName, active.jobId());
             return active;
         }
-        ReindexJob job = new ReindexJob(UUID.randomUUID().toString().replace("-", ""), projectName, trigger);
+        ReindexJob job = new ReindexJob(UUID.randomUUID().toString().replace("-", ""), projectName, trigger, mode);
         reindexJobs.put(job.jobId(), job);
         activeJobsByProject.put(projectName, job);
         try {
-            executor.submit(() -> runReindexJob(job, ctx, progressToken));
+            executor.submit(() -> runReindexJob(job, ctx, progressToken, incrementalPaths));
         } catch (RuntimeException e) {
             job.markFailed("无法提交后台索引任务: " + e.getMessage());
             activeJobsByProject.remove(projectName, job);
@@ -3022,11 +3142,31 @@ public class McpServer {
     /**
      * 后台任务主体：运行全量索引，把进度写到 job，并在客户端提供了 progressToken 时发送进度通知。
      */
-    private void runReindexJob(ReindexJob job, ProjectContext ctx, String progressToken) {
+    private void runReindexJob(ReindexJob job, ProjectContext ctx, String progressToken, List<Path> incrementalPaths) {
         String projectName = job.project();
-        job.markRunning("starting");
-        log.info("后台索引任务开始 job_id={} project={} trigger={}", job.jobId(), projectName, job.trigger());
+        boolean incremental = "incremental".equals(job.mode());
+        job.markRunning(incremental ? "incremental" : "starting");
+        log.info("后台索引任务开始 job_id={} project={} trigger={} mode={}", job.jobId(), projectName, job.trigger(), job.mode());
         try {
+            if (incremental) {
+                int processed = ctx.indexer().incrementalRefresh(incrementalPaths == null ? List.of() : incrementalPaths);
+                IndexHealthAssessor successAssessor = healthAssessors.get(projectName);
+                if (successAssessor != null) successAssessor.invalidate();
+                if (processed == 0) {
+                    job.markFailed("增量刷新未处理任何文件（索引或维护进行中，变更文件可能已移出扫描范围）");
+                } else {
+                    int symbols = 0;
+                    try {
+                        symbols = ctx.storage().getProjectStats()[0];
+                    } catch (Exception ignore) {
+                        // 统计失败不影响任务成功
+                    }
+                    job.succeedIncremental(processed, symbols);
+                    log.info("后台增量刷新完成 job_id={} project={} files={} duration_ms={}",
+                        job.jobId(), projectName, processed, System.currentTimeMillis() - job.startedAt());
+                }
+                return;
+            }
             IndexResult result = ctx.indexer().index(new ProgressListener() {
                 @Override
                 public void onPhaseStart(String phase, int total) {
@@ -3076,7 +3216,7 @@ public class McpServer {
      * 在返回查询结果前附加索引提示：索引为空、落后于 HEAD、有未索引的工作区修改，或后台索引进行中。
      * 不修改原有字段，只追加 index_notice。
      */
-    private Object decorateIndexNotice(String toolName, Object result) {
+    private Object decorateIndexNotice(String toolName, Object result, boolean autoRefreshTriggered) {
         if (!(result instanceof Map<?, ?> raw)) return result;
         if (NO_NOTICE_TOOLS.contains(toolName)) return result;
         Object projectValue = raw.get("project");
@@ -3085,7 +3225,8 @@ public class McpServer {
         IndexHealthAssessor assessor = healthAssessors.get(projectName);
         if (ctx == null || assessor == null) return result;
         try {
-            boolean indexing = isProjectIndexing(projectName, ctx);
+            // 当次调用刚提交自动刷新时，即使后台任务已极快结束，也把本次响应标记为 refreshing=true（明确告知调用方结果基于刷新前的索引）
+            boolean indexing = isProjectIndexing(projectName, ctx) || autoRefreshTriggered;
             Map<String, Object> health = assessor.assess(indexing);
             Map<String, Object> copy = new LinkedHashMap<>();
             for (var entry : raw.entrySet()) {
@@ -3093,6 +3234,15 @@ public class McpServer {
             }
             // 无论是否新鲜，都附上一行“索引对应提交 vs 当前 HEAD”，让调用方在结果里一眼识别过期风险。
             copy.put("index_commit_line", indexCommitLine(health));
+            // 结构化索引状态戳（full 档）：index.state 表示当次查询所依据的索引状态，index.refreshing 表示后台刷新是否在进行
+            Map<String, Object> stamp = new LinkedHashMap<>();
+            stamp.put("state", health.get("state") != null ? health.get("state") : "unknown");
+            stamp.put("refreshing", indexing);
+            stamp.put("detection", health.get("detection"));
+            stamp.put("last_indexed_commit", health.get("last_indexed_commit"));
+            stamp.put("head_commit", health.get("head_commit"));
+            copy.put("index", stamp);
+            copy.put("refreshing", indexing);
             if (assessor.needsNotice(health)) copy.put("index_notice", buildIndexNotice(health, indexing));
             return copy;
         } catch (Exception e) {
@@ -3250,6 +3400,7 @@ public class McpServer {
 
         // 索引新鲜度（空 / 落后于 git HEAD / 工作区有更新 / 新鲜）
         out.put("indexing", indexing);
+        out.put("refreshing", indexing);
         out.put("state", health.get("state"));
         out.put("last_indexed_at_iso", health.get("last_indexed_at"));
         out.put("last_indexed_commit", health.get("last_indexed_commit"));
@@ -3269,7 +3420,10 @@ public class McpServer {
         out.put("current_worktree_dirty_files", health.get("current_worktree_dirty_files"));
         out.put("index_commit_line", indexCommitLine(health));
         out.put("notice", health.get("message"));
-        out.put("health", health);
+        // health 内部用于 auto_refresh 的完整变更路径列表不进入 index_status 响应，保持既有响应体积
+        Map<String, Object> healthView = new LinkedHashMap<>(health);
+        healthView.remove("changed_paths");
+        out.put("health", healthView);
 
         // 存储占用与维护状态（只读观测）：WAL/SHM 体积、页信息、可回收空间估算与最近一次维护回执
         try {
@@ -3881,6 +4035,8 @@ public class McpServer {
             sendFacadeToolResult(id, handleCoreIndexFacade(args, progressToken));
             return;
         }
+        // 工具调用入口：core 档的业务 facade 同样触发入口自动刷新（控制类 jcode_index 不触发），当次调用不阻塞
+        boolean autoRefreshTriggered = autoRefreshOnEntry(toolName, args);
         boolean verbose = (args.has("verbose") && !args.get("verbose").isJsonNull() && args.get("verbose").getAsBoolean())
             || (args.has("detail") && !args.get("detail").isJsonNull() && "full".equalsIgnoreCase(args.get("detail").getAsString()));
         String queryHash = facadeQueryHash(toolName, args);
@@ -4056,7 +4212,9 @@ public class McpServer {
         envelope.put("answer", answer);
         envelope.put("evidence", facadeEvidence(shaped, primaryKey));
         envelope.put("next", hasMore ? Map.of("cursor", encodeFacadeCursor(toolName, nextOffset, queryHash)) : JsonNull.INSTANCE);
-        envelope.put("index", facadeIndexStamp(args));
+        envelope.put("index", facadeIndexStamp(args, autoRefreshTriggered));
+        Map<String, Object> indexNotice = facadeIndexNotice(args, autoRefreshTriggered);
+        if (indexNotice != null) envelope.put("index_notice", indexNotice);
         envelope.put("truncated", hasMore || "byte_budget".equals(stopReason));
         envelope.put("report", report);
         sendFacadeToolResult(id, envelope);
@@ -4126,23 +4284,48 @@ public class McpServer {
     }
 
     private Map<String, Object> facadeIndexStamp(JsonObject args) {
+        return facadeIndexStamp(args, false);
+    }
+
+    private Map<String, Object> facadeIndexStamp(JsonObject args, boolean extraRefreshing) {
         Map<String, Object> stamp = new LinkedHashMap<>();
         try {
             String projectName = resolveProjectName(args);
             ProjectContext ctx = resolveProject(args);
-            boolean indexing = isProjectIndexing(projectName, ctx);
+            boolean indexing = isProjectIndexing(projectName, ctx) || extraRefreshing;
             IndexHealthAssessor assessor = healthAssessors.get(projectName);
             Map<String, Object> health = assessor != null ? assessor.assess(indexing) : new LinkedHashMap<>();
             stamp.put("state", health.get("state") != null ? health.get("state") : "unknown");
+            stamp.put("refreshing", indexing);
             stamp.put("commit", health.get("last_indexed_commit") != null ? health.get("last_indexed_commit") : JsonNull.INSTANCE);
             stamp.put("head", health.get("head_commit") != null ? health.get("head_commit") : JsonNull.INSTANCE);
             stamp.put("committed_line", indexCommitLine(health));
-            if (indexing) stamp.put("refreshing", true);
         } catch (Exception e) {
             stamp.put("state", "unknown");
+            stamp.put("refreshing", false);
             stamp.put("error", e.getMessage());
         }
         return stamp;
+    }
+
+    /**
+     * core 档 facade 的 index_notice：复用 full 档 buildIndexNotice，空/过期/刷新中时与 full 档同义。
+     * 索引新鲜且无刷新时不返回（不改变既有响应字段）。
+     */
+    private Map<String, Object> facadeIndexNotice(JsonObject args, boolean autoRefreshTriggered) {
+        try {
+            String projectName = resolveProjectName(args);
+            ProjectContext ctx = resolveProject(args);
+            IndexHealthAssessor assessor = healthAssessors.get(projectName);
+            if (assessor == null) return null;
+            boolean indexing = isProjectIndexing(projectName, ctx) || autoRefreshTriggered;
+            Map<String, Object> health = assessor.assess(indexing);
+            if (!assessor.needsNotice(health)) return null;
+            return buildIndexNotice(health, indexing);
+        } catch (Exception e) {
+            log.debug("core facade 附加索引提示失败: {}", e.getMessage());
+            return null;
+        }
     }
 
     private static Map<String, Object> castMap(Map<?, ?> m) {

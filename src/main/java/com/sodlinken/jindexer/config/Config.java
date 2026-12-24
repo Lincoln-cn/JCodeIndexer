@@ -68,6 +68,8 @@ public class Config {
     // === MCP 服务 ===
     // 启动 MCP 服务时，若某项目索引为空则在后台自动触发一次全量索引（不阻塞请求）
     private boolean autoIndexOnStart = true;
+    // 工具调用入口检测到索引 empty/stale 时，是否在后台自动调度刷新（不阻塞当次工具调用）
+    private boolean autoRefresh = true;
     // 单次列表型工具响应的默认字节预算（可用调用参数 max_result_bytes 覆盖；范围 1024..524288）
     private int maxResultBytes = 32768;
     // 是否索引 Java 之外的源码语言（Kotlin/Scala/Shell）。默认 false：只索引 Java 与配置/构建文件，
@@ -164,6 +166,9 @@ public class Config {
 
     public boolean isAutoIndexOnStart() { return autoIndexOnStart; }
     public void setAutoIndexOnStart(boolean autoIndexOnStart) { this.autoIndexOnStart = autoIndexOnStart; }
+
+    public boolean isAutoRefresh() { return autoRefresh; }
+    public void setAutoRefresh(boolean autoRefresh) { this.autoRefresh = autoRefresh; }
 
     public int getMaxResultBytes() { return maxResultBytes; }
     public void setMaxResultBytes(int maxResultBytes) { this.maxResultBytes = maxResultBytes; }

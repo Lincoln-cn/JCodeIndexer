@@ -320,6 +320,8 @@ public final class IndexHealthAssessor {
         out.put("changed_files", allChanged.size());
         out.put("changed_paths_sample", allChanged.size() > MAX_CHANGED_SAMPLE
             ? new ArrayList<>(allChanged.subList(0, MAX_CHANGED_SAMPLE)) : allChanged);
+        // 完整变更路径（相对路径、/ 分隔）：供 auto_refresh 做增量刷新；index_status 输出时会剔除以避免响应膨胀。
+        out.put("changed_paths", allChanged);
 
         if (behindHead) {
             out.put("state", "stale");

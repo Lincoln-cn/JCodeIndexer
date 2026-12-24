@@ -1100,16 +1100,34 @@ public class Indexer {
 
     /**
      * 增量索引指定的文件列表（用于 FileWatcher/EventFileWatcher 后台更新）
+     *
+     * @return 实际纳入处理（通过扫描范围过滤）的文件数；空列表或索引/维护进行中时返回 0
      */
-    public void incrementalReindex(List<Path> files) {
-        if (files.isEmpty()) return;
+    public int incrementalReindex(List<Path> files) {
+        return runIncremental(files, false);
+    }
+
+    /**
+     * 自动刷新用的增量索引：在 {@link #incrementalReindex(List)} 处理完检测出的全部变更文件后，
+     * 把 HEAD / 工作区脏摘要 / 扫描范围指纹同步为完成时刻的真实值，使健康度评估能在刷新后判定为 fresh。
+     * 仅适用于调用方已覆盖全部变更路径（含删除）的场景；其他情况应走 {@link #index()} 全量重建。
+     *
+     * @return 实际纳入处理的文件数；空列表或索引/维护进行中时返回 0
+     */
+    public int incrementalRefresh(List<Path> files) {
+        return runIncremental(files, true);
+    }
+
+    private int runIncremental(List<Path> files, boolean syncReadinessMetadata) {
+        if (files == null || files.isEmpty()) return 0;
 
         // 索引或显式维护（如 WAL checkpoint）进行中时跳过本次增量更新，下一次事件会重试
         if (!maintenanceLock.tryLock()) {
             log.warn("索引或维护正在进行中，跳过增量更新");
-            return;
+            return 0;
         }
         indexing = true;
+        int scopedCount = 0;
         try {
             Path projectRoot = config.getProjectRoot();
             try {
@@ -1138,6 +1156,7 @@ public class Indexer {
                     log.warn("计算 SHA-1 失败: {}", file, e);
                 }
             }
+            scopedCount = scopedFiles.size();
 
             // Phase A: 并行解析
             List<FileParseResult> parseResults = new ArrayList<>();
@@ -1181,6 +1200,23 @@ public class Indexer {
                 storage.upsertIndexMetadata("last_indexed_at", String.valueOf(System.currentTimeMillis()));
                 // 局部增量后无法保证索引与 HEAD 一致，清空提交记录让新鲜度检查退回 mtime 判定
                 storage.upsertIndexMetadata("last_indexed_commit", "");
+                if (syncReadinessMetadata) {
+                    // 自动增量刷新已覆盖检测出的全部变更路径：记录完成时刻的 HEAD 与工作区脏摘要，
+                    // 使随后的健康度评估可以回到 fresh（与全量索引末尾写入的元数据一致）。
+                    storage.upsertIndexMetadata("last_indexed_commit", GitInfo.headCommit(projectRoot).orElse(""));
+                    storage.upsertIndexMetadata(META_SCOPE_FINGERPRINT, scope.fingerprint());
+                    List<String> dirtyEntries = GitInfo.worktreeDirtyEntries(projectRoot);
+                    String dirtyDigest = GitInfo.worktreeDigest(dirtyEntries);
+                    if (dirtyDigest != null) {
+                        storage.upsertIndexMetadata(META_WORKTREE_DIGEST, dirtyDigest);
+                        storage.upsertIndexMetadata(META_WORKTREE_DIRTY_FILES, String.valueOf(dirtyEntries.size()));
+                    } else {
+                        storage.deleteIndexMetadata(META_WORKTREE_DIGEST);
+                        storage.deleteIndexMetadata(META_WORKTREE_DIRTY_FILES);
+                    }
+                    storage.upsertIndexMetadata(META_FORMAT_VERSION, INDEX_FORMAT_VERSION);
+                    storage.upsertIndexMetadata(META_AST_USAGE_VERSION, AST_USAGE_VERSION);
+                }
             } catch (Exception e) {
                 log.warn("更新索引时间戳失败", e);
             }
@@ -1192,6 +1228,7 @@ public class Indexer {
             indexing = false;
             maintenanceLock.unlock();
         }
+        return scopedCount;
     }
 
     /**

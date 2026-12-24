@@ -15,6 +15,8 @@ public class ReindexJob {
     private final String jobId;
     private final String project;
     private final String trigger;
+    /** full（全量重建，含跳过未变文件的哈希比对）或 incremental（只重解析检测出的变更文件，自动刷新用） */
+    private final String mode;
     private final long startedAt;
 
     private volatile String status = "queued"; // queued | running | succeeded | failed
@@ -33,15 +35,21 @@ public class ReindexJob {
     private volatile List<String> astUsagePendingFiles = List.of();
 
     ReindexJob(String jobId, String project, String trigger) {
+        this(jobId, project, trigger, "full");
+    }
+
+    ReindexJob(String jobId, String project, String trigger, String mode) {
         this.jobId = jobId;
         this.project = project;
         this.trigger = trigger;
+        this.mode = mode == null ? "full" : mode;
         this.startedAt = System.currentTimeMillis();
     }
 
     public String jobId() { return jobId; }
     public String project() { return project; }
     public String trigger() { return trigger; }
+    public String mode() { return mode; }
     public String status() { return status; }
     public long startedAt() { return startedAt; }
     public String error() { return error; }
@@ -91,12 +99,28 @@ public class ReindexJob {
         this.status = "failed";
     }
 
+    /** 增量刷新任务成功收尾：只处理了检测出的变更文件，符号总数为刷新后索引内符号总数。 */
+    void succeedIncremental(int filesProcessed, int symbolsCount) {
+        this.filesProcessed = filesProcessed;
+        this.filesUpdated = filesProcessed;
+        this.symbolsCount = symbolsCount;
+        this.maintenance = null;
+        this.errors = List.of();
+        this.warnings = List.of();
+        this.astUsagePendingFiles = List.of();
+        this.durationMs = System.currentTimeMillis() - startedAt;
+        this.phase = "done";
+        this.finishedAt = System.currentTimeMillis();
+        this.status = "succeeded";
+    }
+
     /** 可序列化为 JSON 的快照 */
     public Map<String, Object> toMap() {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("job_id", jobId);
         out.put("project", project);
         out.put("trigger", trigger);
+        out.put("mode", mode);
         out.put("status", status);
         out.put("phase", phase);
         out.put("current", current);

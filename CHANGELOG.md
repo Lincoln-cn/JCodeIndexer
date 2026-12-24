@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.1.0] - 2026-12-25
+
+### Added
+- **`auto_refresh` 自动刷新（默认 `true`）**：MCP 工具调用入口（含 core 档 5 个业务 facade，`jcode_index` 除外）检测 `IndexHealthAssessor` 的 `stale`/`empty`/`legacy`，启用时经现有 `MaintenanceCoordinator` → `ReindexJob` 后台调度刷新：单飞（同一项目同时只允许一个刷新任务，`reindex` 进行中时不重复提交）、冷却（成功提交后 15 秒内不重复触发）、增量优先（仅 `legacy` / 索引范围变化 / 无索引/空索引走全量）。当次调用立即返回并带 `index.state` 与 `refreshing:true`，绝不阻塞工具调用；空/过期/legacy 索引的静态结果带 `notice` 说明刷新已调度或索引状态。刷新完成后结果恢复最新且 notice 消失。`auto_refresh: false`（配置或环境变量 `INDEXER_AUTO_REFRESH=false`）完全不调度；非法值抛 `ConfigException`（`config_error`）。`auto_index_on_start` 与既有启动行为保持兼容。
+- **audit CLI 子命令（不依赖模型会话）**：`java -jar java-code-indexer-3.1.0.jar audit dead-code|config|half-wired|all --project-root <p> --data-dir <d> --format md|json|both --out <dir> [--include-fields]`。复用 MCP 服务层/现有 handler（`detect_dead_code`、`audit_config_tree`、`ReadWriteAsymmetryAnalyzer` 等），生成 `report_schema_version: 1` 的稳定报告：元数据（git commit、dirty digest、生成时间、索引状态/检测结果）、摘要计数、结构化 `findings[]` 与 `evidence[]`（`file:line`）、去重 `verify_commands[]`、`coverage` 与 `limits`。默认写到 `<project>/.jindexer/reports/<yyyyMMdd-HHmmss-SSS>-<kind>.{json,md}`；JSON 供 agent 读取，Markdown 供人阅读。只读已存在索引、不启动 MCP stdio、绝不触发任何索引；索引缺失/为空/legacy/证据不完整时立即以退出码 3 退出并提示先 `--index` 或 MCP `initialize`/`reindex`。退出码：`0` 成功、`2` 参数/配置错误、`3` 索引不可用、`1` 其他运行时错误（如写报告失败）。详见 README 的 “Audit CLI” 章节与 `doc/plugin-integration-3.1.0.md`。
+- 测试：新增 `ConfigLoaderAutoRefreshTest`（9 个用例，默认开启、关闭、严格类型校验/环境变量校验）、`AutoRefreshMcpTest`（8 个用例，stale/empty/legacy 触发后台刷新且当次调用不阻塞、刷新后结果更新/notice 消失、单飞、冷却、core facade）与 `AuditCliServiceTest`（11 个用例：参数解析、退出码、真实索引下的报告结构/内容、Markdown 与 JSON 产物、真实 `CliMain` 子进程退出码）。
+
+### Compatibility
+- 索引格式保持 4，`full` 档既有工具/字段/分页/游标契约不变；无数据库 schema 迁移。`auto_refresh` 默认开启只影响新触发路径（后台调度刷新），不改变单次调用的同步语义与返回结构（仅可能新增 `index.refreshing`/`notice`）。
+- 插件对接说明见 `doc/plugin-integration-3.1.0.md`。
+
 ## [3.0.1] - 2026-12-25
 
 ### Fixed

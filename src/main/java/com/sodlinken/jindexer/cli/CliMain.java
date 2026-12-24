@@ -29,6 +29,15 @@ public class CliMain {
     private static final Logger log = LoggerFactory.getLogger(CliMain.class);
 
     public static void main(String[] args) {
+        // audit 子命令：独立于模型会话的静态审计 CLI（不启动 stdio MCP 服务器、不触发索引）
+        if (args.length > 0 && "audit".equals(args[0])) {
+            int code = com.sodlinken.jindexer.audit.AuditCliService.execute(
+                java.util.Arrays.copyOfRange(args, 1, args.length), System.out, System.err);
+            if (code != 0) {
+                System.exit(code);
+            }
+            return;
+        }
         // 快速处理 --version 和 --help（不需要项目路径）
         for (String arg : args) {
             if ("--version".equals(arg)) {
@@ -336,6 +345,7 @@ public class CliMain {
         System.out.println("Options:");
         System.out.println("  --project-root <path>  Java 项目根目录（默认当前目录）");
         System.out.println("  --data-dir <path>      索引数据目录");
+        System.out.println("  audit <kind> [options] 静态审计子命令（kind: dead-code|config|half-wired|all），见 audit --help");
         System.out.println("  --init                 初始化数据库 schema");
         System.out.println("  --index                索引项目（提取符号/引用/调用关系）");
         System.out.println("  --status               显示索引统计信息");
@@ -364,5 +374,8 @@ public class CliMain {
         System.out.println();
         System.out.println("  # 由 IDE 插件/控制台统一调度索引任务时，关闭 MCP 启动时的自动索引");
         System.out.println("  java -jar jindexer.jar --project-root /path/to/project --no-auto-index-on-start");
+        System.out.println();
+        System.out.println("  # 生成静态审计报告（不启动 MCP 服务、不触发索引）");
+        System.out.println("  java -jar jindexer.jar audit all --project-root /path/to/project --data-dir /path/to/.jindexer --format md|json|both --out /path/to/reports");
     }
 }

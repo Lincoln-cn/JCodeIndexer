@@ -139,6 +139,60 @@ Options:
 No flags → start MCP server over stdio.
 ```
 
+### Audit CLI (3.1.0)
+
+`audit` runs the static audits offline, without starting the MCP stdio server or depending on a model session. It reuses the same service layer and handlers as the MCP tools (`detect_dead_code`, `audit_config_tree`, `ReadWriteAsymmetryAnalyzer` via `jcode_audit`). It only reads an existing index database (`<data-dir>/index.db`) — it never creates or refreshes an index.
+
+```
+java -jar java-code-indexer-3.1.0.jar audit <dead-code|config|half-wired|all> [options]
+
+Options:
+  --project-root <dir>    Project root (default: current directory; must exist)
+  --data-dir <dir>        Data directory containing index.db (default: <project>/.jindexer)
+  --format <md|json|both> Report format. Default: all → both; other kinds → json
+  --out <dir>             Report output directory (default: <project>/.jindexer/reports)
+  --include-fields        Dead-code audit only: include field candidates (same as MCP include_fields=true)
+  --help, -h              Show usage
+```
+
+Examples:
+
+```powershell
+# JSON dead-code report to the default directory (<project>/.jindexer/reports/<ts>-dead-code.json)
+java -jar java-code-indexer-3.1.0.jar audit dead-code --project-root D:\work\my-app
+
+# All three audits, Markdown + JSON, custom output directory
+java -jar java-code-indexer-3.1.0.jar audit all --project-root D:\work\my-app --data-dir D:\work\my-app\.jindexer --format both --out D:\work\reports
+
+# Configuration audit as Markdown only
+java -jar java-code-indexer-3.1.0.jar audit config --project-root D:\work\my-app --format md
+```
+
+Kinds map to the MCP results as follows: `dead-code` = `dead_code` (certain candidates) + `dead_code_uncertain`; `half-wired` = `read_write_asymmetry` components; `config` = `config_unbound` + `config_bound_but_unread`; `all` = dead-code + half-wired + config. Uncertain entries are always expanded (like `include_uncertain=true`), and the dead-code summary follows `detect_dead_code` defaults unless `--include-fields` is passed.
+
+Output files are named `<out>/<yyyyMMdd-HHmmss-SSS>-<kind>.{json,md}` (local timestamp; shared prefix when both formats are written). On success stdout prints one JSON receipt `{ok:true, exit_code:0, kind, format, report_schema_version, files:[...], findings_total, message:""}`, where `files` lists the absolute paths of every written report. For failures, stderr prints `[audit] <reason>` (plus usage for argument errors), and for non-Markdown output stdout also prints a failure receipt `{ok:false, exit_code, error:"index_unavailable"|"audit_failed", message}`.
+
+Exit codes:
+
+| Code | Meaning |
+|------|---------|
+| `0` | Reports generated successfully |
+| `2` | Argument error — unknown/missing audit kind, unknown flag, missing option value, invalid `--format`, non-existent `--project-root`, or invalid configuration (`ConfigException`) |
+| `3` | Index unavailable — database missing, index empty, legacy index format, incomplete AST usage evidence, or index state cannot be assessed. Nothing is generated; the message tells you to run `--index` first: `java -jar java-code-indexer-3.1.0.jar --project-root <dir> --data-dir <dir> --index` (or MCP `initialize`/`reindex`) |
+| `1` | Other runtime error (for example a failure while writing reports) |
+
+Report schema (`report_schema_version: 1`, JSON):
+
+- `metadata` — `tool_version`, `generated_at` (ISO-8601 UTC), `project_root`, `data_dir`, `git {commit, dirty, dirty_digest, dirty_files}`, `index {state, detection, message, ...}` (health assessment without the changed-path list).
+- `summary` — `findings_total`, `by_type {dead_code, dead_code_uncertain, read_write_asymmetry, config_unbound, config_bound_but_unread}` (only the types in scope are populated), plus per-audit details: `dead_code` (the MCP `detect_dead_code` summary), `half_wired {components_total}`, `config` (the MCP `audit_config_tree` summary).
+- `findings[]` — `{id, type, name, qualified_name, file, line, confidence, reason, verify_commands[], evidence[], details}`; one entry per candidate/target, with the raw MCP item preserved under `details`.
+- `evidence[]` — flattened `{finding_id, type, file, line, role, location}` with `location` formatted as `file:line` (`role` is e.g. `definition`, `usage_sample`, `write_method`, `read_method`, `prod_call`, `occurrence`).
+- `verify_commands[]` — de-duplicated commands collected from all findings, in order.
+- `coverage` — `dead_code {statement, include_fields, include_uncertain, usage_evidence_complete, usages_indexed, ast_usage_version, usage_status}`, `half_wired {statement}`, `config {statement}` for the audits in scope.
+- `limits[]` — human-readable coverage limits and caveats (always includes a "static candidates are not proof" note; flags a stale index when applicable). Audits are static: reflection, dynamic proxies, SpEL/EL, templates, generated code and unindexed external callers are out of scope, so verify every candidate before deleting or changing code.
+
+The Markdown report contains the same data as headings `摘要`, `发现`, `证据表（file:line）`, `核实命令（全部去重）`, `coverage（覆盖范围）` and `limits（限制）`. A stale index is still audited; `limits` then notes the state, and re-running `reindex` first is recommended.
+
 ---
 
 ## MCP Tools (34 tools in full profile; 6 task facades in core profile)
@@ -443,8 +497,10 @@ Notes:
   untracked files are not reported by `git status --porcelain` and therefore do not affect it. On non-git projects or
   an empty index no `git status` runs during assessment (a clean tree records a clean-state marker so a later dirty
   tree is still detected). Legacy indexes lack the worktree fields (`null`); reindex once to start tracking them.
-- Auto-index on startup only triggers for projects whose index is **empty** (0 symbols and 0 files). Stale non-empty
-  indexes are reported by `index_status` / tool notices and refreshed by calling `reindex`.
+- Auto-index on startup only triggers for projects whose index is **empty** (0 symbols and 0 files). Stale/empty/legacy
+  indexes are reported by `index_status` / tool notices and, with `auto_refresh` (default `true`, 3.1.0), MCP query
+  tools schedule a non-blocking background refresh (see Configuration; incremental when possible). Explicit `reindex`
+  still works as before.
 - The per-project `health` object contains the same freshness fields plus `last_indexed_commit_short`,
   `head_commit_short` and `message`.
 - **Legacy indexes** written by an older format (`index_format_version` missing or lower than `4`) are reported as
@@ -933,6 +989,9 @@ indexing_threads: 4
 # Trigger a background index automatically on MCP startup when the index is empty
 auto_index_on_start: true
 
+# Refresh stale/empty/legacy indexes in the background when an MCP tool is called (never blocks the call)
+auto_refresh: true
+
 # Max file size to index (KB)
 max_file_size_kb: 512
 
@@ -1030,6 +1089,34 @@ overrides the CLI flags `--auto-index-on-start true|false` and `--no-auto-index-
 file key. Unparseable values are ignored with a warning; the default is `true`. Setting it to `false` disables only
 the startup index for empty projects — explicit `reindex` calls and the HTTP control plane still work.
 
+`auto_refresh` (new in 3.1.0, default `true`) can be set in `config.yaml` or via the environment variable
+`INDEXER_AUTO_REFRESH`. Values are validated strictly: the YAML value must be a real boolean (not `"true"`/`1`), and
+the environment variable accepts only `true`/`false` (case-insensitive); anything else throws `ConfigException`
+(`config_error`) at load time. There is no CLI flag for it.
+
+When an MCP query tool call finds the index `stale`/`empty`/`legacy`, the response is produced from the current
+index and returned immediately — the call never waits for a rebuild. Entry detection covers full-profile query
+tools and the core business facades; status/control tools (`health`, `index_status`, `list_projects`,
+`list_modules`, `reindex`, `search_all_projects`, and core `jcode_index`) do not trigger it. If a refresh job was
+just scheduled (or another background job for the project is already running), the response carries
+`refreshing: true` and the state observed at call time:
+
+- full profile: the `index` object holds `{state, refreshing, detection, last_indexed_commit, head_commit}`, and a
+  top-level `refreshing` boolean is added; `index_notice` (the existing structured notice) explains empty/stale/legacy
+  or in-progress indexing. Tools in full profile that always returned `refreshing` keep that meaning: a background
+  index is in progress for the project.
+- core facades: the `index` envelope holds `{state, commit, head, committed_line, refreshing}` and `index_notice` is
+  added when a notice message is required.
+
+Refresh scheduling goes through `MaintenanceCoordinator`/`ReindexJob`: single-flight (one active refresh per
+project; a running or already active job is never duplicated), with a 15 s per-project cooldown (production default)
+measured from the moment a refresh is successfully scheduled (rejected attempts during the window do not reset it); incremental when `IndexHealthAssessor` supplies a
+complete changed-path list for an mtime/git/worktree-based stale index, otherwise full — always full for
+`legacy`, scope changes, an empty/missing index, or unavailable change information. When the refresh finishes, later
+calls see the updated index; the stale/empty notice disappears once the index is fresh. Setting `auto_refresh` to
+`false` disables only this scheduling: explicit `reindex`/`initialize` and the HTTP control plane still work, and
+`auto_index_on_start` keeps its own startup semantics.
+
 ### All Configuration Options
 
 | Key | Type | Default | Description |
@@ -1038,6 +1125,7 @@ the startup index for empty projects — explicit `reindex` calls and the HTTP c
 | `data_dir` | string | `.jindexer` | Data directory for index database |
 | `indexing_threads` | int | `4` | Number of indexing threads |
 | `auto_index_on_start` | bool | `true` | Start a background index job on MCP startup only when the index is empty. Overridable by `--auto-index-on-start` / `--no-auto-index-on-start` and `INDEXER_AUTO_INDEX_ON_START` |
+| `auto_refresh` | bool | `true` | On MCP query tool calls, detect a `stale`/`empty`/`legacy` index and schedule a background refresh through `MaintenanceCoordinator`/`ReindexJob` (single-flight, cooldown, incremental preferred; full for legacy/scope change/empty index/no change info). The current call returns immediately from the current index with `index.state` and `refreshing: true` when a refresh just started or is in progress, never blocking. Strictly validated; also settable via `INDEXER_AUTO_REFRESH` (`true`/`false`, case-insensitive); invalid values throw `ConfigException`. No CLI flag |
 | `max_result_bytes` | int | `32768` | Default UTF-8 byte budget for list items in shaped MCP tool responses (clamped on load to `1024..524288`; must be an integer, otherwise config validation fails). A single call may override it via the `max_result_bytes` argument within the same range |
 | `index_non_java_sources` | bool | `false` | Index Kotlin/Scala/Shell source files in addition to Java, config files and build files. Default `false` avoids parse noise (e.g. vendored shell scripts under `innerdoc/`) marking AST evidence incomplete. Existing indexes need a full `reindex` to apply a change |
 | `max_file_size_kb` | int | `512` | Max file size to index (KB) |

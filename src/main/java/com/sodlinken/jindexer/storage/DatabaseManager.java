@@ -124,6 +124,30 @@ public class DatabaseManager implements AutoCloseable {
     }
 
     /**
+     * 只读初始化：仅打开已存在的数据库连接并设置 query_only，不建表、不执行迁移、不写任何数据。
+     * 供 audit CLI 等只读消费者使用，避免审计动作触发长时间索引，也不会在连接失败时删除数据库。
+     *
+     * @throws SQLException 数据库文件不存在、损坏或无法打开
+     */
+    public synchronized void initializeReadOnly() throws SQLException {
+        if (connection != null) {
+            try {
+                if (!connection.isClosed()) return;
+            } catch (SQLException ignored) {
+                // 连接已失效，重新打开只读连接
+            }
+        }
+        if (!Files.isRegularFile(dbPath)) {
+            throw new SQLException("索引数据库不存在: " + dbPath);
+        }
+        connection = DriverManager.getConnection(dbUrl);
+        try (Statement stmt = connection.createStatement()) {
+            stmt.execute("PRAGMA busy_timeout=5000");
+            stmt.execute("PRAGMA query_only=ON");
+        }
+    }
+
+    /**
      * 执行数据库迁移
      * ALTER TABLE 语句会自动忽略已存在的字段
      */

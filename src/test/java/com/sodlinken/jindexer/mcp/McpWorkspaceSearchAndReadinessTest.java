@@ -131,6 +131,8 @@ class McpWorkspaceSearchAndReadinessTest {
         config.setDataDir(root.resolve(".jindexer"));
         config.setWatchEnabled(false);
         config.setAutoIndexOnStart(false);
+        // 本测试验证空索引的静态查询结果与提示，关闭工具入口的自动后台刷新
+        config.setAutoRefresh(false);
         return config;
     }
 
@@ -310,6 +312,7 @@ class McpWorkspaceSearchAndReadinessTest {
         config.setDataDir(tempDir.resolve("workspace/.jindexer"));
         config.setWatchEnabled(false);
         config.setAutoIndexOnStart(false);
+        config.setAutoRefresh(false);
         config.setProjects(List.of(new Config.Project("alpha", rootA), new Config.Project("beta", rootB)));
         startServer(config);
 

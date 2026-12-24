@@ -115,6 +115,7 @@ class McpLegacyIndexNoticeTest {
         config.setDataDir(projectDir.resolve(".jindexer"));
         config.setWatchEnabled(false);
         config.setAutoIndexOnStart(false);
+        config.setAutoRefresh(false); // 本测试验证 legacy 提示直到手动 reindex，不允许入口自动刷新抢先修复
 
         DatabaseManager db = new DatabaseManager(config.getDbPath());
         try {

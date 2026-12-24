@@ -30,6 +30,8 @@ public class ConfigLoader {
 
     /** 环境变量：覆盖 auto_index_on_start（优先级最高：环境变量 > CLI > config.yaml > 默认 true）。 */
     public static final String ENV_AUTO_INDEX_ON_START = "INDEXER_AUTO_INDEX_ON_START";
+    /** 环境变量：覆盖 auto_refresh（严格布尔，非法值报 ConfigException）。 */
+    public static final String ENV_AUTO_REFRESH = "INDEXER_AUTO_REFRESH";
 
     /**
      * 解析布尔开关（用于环境变量与 CLI 参数）。
@@ -313,6 +315,10 @@ public class ConfigLoader {
         if (map.containsKey("auto_index_on_start")) {
             config.setAutoIndexOnStart(requireBoolean(configPath, "auto_index_on_start", map.get("auto_index_on_start"), true));
         }
+        // 工具调用入口的自动刷新（默认开启）；YAML 严格布尔：只接受不加引号的 true/false，字符串/数字一律报 ConfigException
+        if (map.containsKey("auto_refresh")) {
+            config.setAutoRefresh(requireYamlBoolean(configPath.toString(), "auto_refresh", map.get("auto_refresh")));
+        }
         if (map.containsKey("index_non_java_sources")) {
             config.setIndexNonJavaSources(requireBoolean(configPath, "index_non_java_sources", map.get("index_non_java_sources"), false));
         }
@@ -367,7 +373,7 @@ public class ConfigLoader {
 
     private static final List<String> KNOWN_TOP_KEYS = List.of(
         "indexing", "storage", "log", "watch", "include_patterns", "exclude_patterns", "respect_gitignore",
-        "data_dir", "projects", "auto_discover", "auto_index_on_start", "index_non_java_sources", "max_result_bytes", "tool_profile"
+        "data_dir", "projects", "auto_discover", "auto_index_on_start", "auto_refresh", "index_non_java_sources", "max_result_bytes", "tool_profile"
     );
 
     @SuppressWarnings("unchecked")
@@ -461,6 +467,11 @@ public class ConfigLoader {
             // 显式配置了环境变量就必须合法：非法值不能静默回落 full，否则工具面与配置预期悄悄不一致。
             config.setToolProfile(requireToolProfile(null, profile));
         }
+        // INDEXER_AUTO_REFRESH：覆盖 auto_refresh；非法值必须显式失败，不能静默回落默认值
+        String autoRefresh = env.get(ENV_AUTO_REFRESH);
+        if (autoRefresh != null && !autoRefresh.isBlank()) {
+            config.setAutoRefresh(requireStrictBoolean(ENV_AUTO_REFRESH, "auto_refresh", autoRefresh));
+        }
     }
 
     private static String requireToolProfile(Path configPath, Object value) {
@@ -542,6 +553,31 @@ public class ConfigLoader {
         }
         throw new ConfigException(configPath.toString(),
             key + " 应为 true 或 false，实际为: " + describe(value));
+    }
+
+    /**
+     * YAML 配置中的严格布尔校验：只接受真正的布尔值（YAML 不加引号的 true/false）。
+     * 带引号的字符串（即使内容是 "true"）、数字、yes/no/on/off 等一律报 ConfigException。
+     */
+    private static boolean requireYamlBoolean(String source, String key, Object value) {
+        if (value instanceof Boolean b) return b;
+        throw new ConfigException(source,
+            key + " 必须是布尔值 true 或 false（YAML 中不要加引号），实际为: " + describe(value));
+    }
+
+    /**
+     * 环境变量严格布尔校验：只接受忽略大小写（并去除首尾空白）的字符串 "true"/"false"。
+     * 数字、yes/no/on/off 等宽松写法一律报 ConfigException，避免开关语义被静默误判。
+     */
+    private static boolean requireStrictBoolean(String source, String key, Object value) {
+        if (value instanceof Boolean b) return b;
+        if (value instanceof String s) {
+            String trimmed = s.trim();
+            if ("true".equalsIgnoreCase(trimmed)) return true;
+            if ("false".equalsIgnoreCase(trimmed)) return false;
+        }
+        throw new ConfigException(source,
+            key + " 必须是布尔值 true 或 false，实际为: " + describe(value));
     }
 
     // 保留宽松解析供其他内部调用（当前未用于扫描范围）

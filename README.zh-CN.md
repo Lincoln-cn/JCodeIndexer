@@ -128,6 +128,60 @@ Options:
 不带参数 → 启动 MCP 服务（stdio）。
 ```
 
+### 审计 CLI（audit，3.1.0）
+
+`audit` 子命令离线运行静态审计，不启动 MCP stdio 服务、不依赖模型会话；它复用 MCP 工具同一服务层与现有 handler（`detect_dead_code`、`audit_config_tree`、`ReadWriteAsymmetryAnalyzer` 等）。它只读取已存在的索引数据库（`<data-dir>/index.db`），不会创建索引也不会触发任何索引构建。
+
+```
+java -jar java-code-indexer-3.1.0.jar audit <dead-code|config|half-wired|all> [选项]
+
+选项:
+  --project-root <dir>    项目根目录（默认：当前目录；必须已存在）
+  --data-dir <dir>        包含 index.db 的数据目录（默认：<project>/.jindexer）
+  --format <md|json|both> 报告格式。默认：all → both；其他审计类型 → json
+  --out <dir>             报告输出目录（默认：<project>/.jindexer/reports）
+  --include-fields        仅死代码审计：把字段也纳入候选（等价 MCP detect_dead_code include_fields=true）
+  --help, -h              显示帮助
+```
+
+示例：
+
+```powershell
+# 死代码 JSON 报告，写到默认目录（<project>/.jindexer/reports/<ts>-dead-code.json）
+java -jar java-code-indexer-3.1.0.jar audit dead-code --project-root D:\work\my-app
+
+# 全部审计，同时生成 Markdown 与 JSON，指定输出目录
+java -jar java-code-indexer-3.1.0.jar audit all --project-root D:\work\my-app --data-dir D:\work\my-app\.jindexer --format both --out D:\work\reports
+
+# 配置审计，只生成 Markdown
+java -jar java-code-indexer-3.1.0.jar audit config --project-root D:\work\my-app --format md
+```
+
+审计类型与 MCP 结果对应关系：`dead-code` = `dead_code`（确定为候选的条目）+ `dead_code_uncertain`；`half-wired` = `read_write_asymmetry` 组件；`config` = `config_unbound` + `config_bound_but_unread`；`all` = dead-code + half-wired + config。不确定条目总是展开（等价 `include_uncertain=true`）；死代码审计默认遵循 `detect_dead_code` 的 `include_fields=false`，可用 `--include-fields` 打开。
+
+报告文件命名为 `<out>/<yyyyMMdd-HHmmss-SSS>-<kind>.{json,md}`（本地时间戳；同时输出两种格式时共用同一前缀）。成功时 stdout 打印一行 JSON 回执 `{ok:true, exit_code:0, kind, format, report_schema_version, files:[...], findings_total, message:""}`，其中 `files` 是已写出的报告绝对路径。失败时 stderr 打印 `[audit] <原因>`（参数错误时附带用法），且非 Markdown 输出时 stdout 还会打印失败回执 `{ok:false, exit_code, error:"index_unavailable"|"audit_failed", message}`。
+
+退出码：
+
+| 退出码 | 含义 |
+|--------|------|
+| `0` | 报告生成成功 |
+| `2` | 参数错误：未知/缺少审计类型、未知参数、选项缺值、非法 `--format`、`--project-root` 不存在，或配置无效（`ConfigException`） |
+| `3` | 索引不可用：数据库不存在、索引为空、索引为旧格式（legacy）、AST 用法证据不完整，或无法评估索引状态。不生成报告；错误信息提示先运行 `java -jar java-code-indexer-3.1.0.jar --project-root <dir> --data-dir <dir> --index`（或通过 MCP `initialize`/`reindex`） |
+| `1` | 其他运行时错误（例如写报告失败） |
+
+报告 schema（JSON，`report_schema_version: 1`）：
+
+- `metadata` — `tool_version`、`generated_at`（ISO-8601 UTC）、`project_root`、`data_dir`、`git {commit, dirty, dirty_digest, dirty_files}`、`index {state, detection, message, ...}`（索引健康度评估，去掉变更路径列表）。
+- `summary` — `findings_total`、`by_type {dead_code, dead_code_uncertain, read_write_asymmetry, config_unbound, config_bound_but_unread}`（只填充本次范围内的类型），以及各审计明细：`dead_code`（MCP `detect_dead_code` 的 summary）、`half_wired {components_total}`、`config`（MCP `audit_config_tree` 的 summary）。
+- `findings[]` — `{id, type, name, qualified_name, file, line, confidence, reason, verify_commands[], evidence[], details}`；每条候选/目标一项，原始 MCP 条目完整保存在 `details` 中。
+- `evidence[]` — 扁平的 `{finding_id, type, file, line, role, location}`，`location` 为 `file:line`（`role` 如 `definition`、`usage_sample`、`write_method`、`read_method`、`prod_call`、`occurrence`）。
+- `verify_commands[]` — 汇总所有 finding 的核实命令，去重保序。
+- `coverage` — 本次范围内各项：`dead_code {statement, include_fields, include_uncertain, usage_evidence_complete, usages_indexed, ast_usage_version, usage_status}`、`half_wired {statement}`、`config {statement}`。
+- `limits[]` — 覆盖范围限制与注意事项（始终包含“静态候选不是证明”；索引为 stale 时给出提示）。审计是静态分析：反射、动态代理、SpEL/EL、模板、生成代码与未索引的外部调用方不在覆盖范围内，删除或修改前必须逐条核实。
+
+Markdown 报告包含相同数据，章节为 `摘要`、`发现`、`证据表（file:line）`、`核实命令（全部去重）`、`coverage（覆盖范围）`、`limits（限制）`。stale 索引仍可审计，报告会在 `limits` 中注明状态；建议先 `reindex` 再重新生成。
+
 ---
 
 ## MCP 工具（full 档 34 个；core 档 6 个任务型 facade）
@@ -309,6 +363,9 @@ data_dir: .jindexer
 # 索引线程数
 indexing_threads: 4
 
+# MCP 工具调用时，若索引为空/过期/旧格式则在后台自动刷新（不阻塞当次调用）
+auto_refresh: true
+
 # 最大文件大小（KB）
 max_file_size_kb: 512
 
@@ -403,6 +460,12 @@ auto_discover: true
 
 `auto_index_on_start` 还可用 `INDEXER_AUTO_INDEX_ON_START`（`true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`）或 CLI 参数 `--auto-index-on-start` / `--no-auto-index-on-start` 覆盖。
 
+`auto_refresh`（3.1.0 新增，默认 `true`）可在 `config.yaml` 中设置，或用环境变量 `INDEXER_AUTO_REFRESH` 覆盖（环境变量优先）。取值严格校验：YAML 必须是真正的布尔值（`"true"`、`1` 等字符串/数字不合法）；环境变量只接受 `true`/`false`（大小写不敏感）；非法值在加载配置时抛 `ConfigException`（`config_error`），不会静默回退。没有对应的 CLI 参数。
+
+启用后，当 MCP 查询类工具（full 档查询工具，以及 core 档业务 facade；状态/控制类工具 `health`、`index_status`、`list_projects`、`list_modules`、`reindex`、`search_all_projects` 与 core 的 `jcode_index` 不触发）在调用入口发现索引为 `stale`/`empty`/`legacy` 时，当次调用基于当前索引立即返回，同时通过 `MaintenanceCoordinator`/`ReindexJob` 在后台调度刷新：**单飞**（同一项目同时只允许一个活动刷新任务，已有任务时不重复提交）、**冷却**（生产默认 15 秒/项目，从成功提交调度算起；窗口内被拒绝的尝试不重置时间戳）、**增量优先**（只有 `IndexHealthAssessor` 能给出完整变更路径的 mtime/git/worktree 型 stale 才增量），`legacy`、扫描范围变化（`scope_changed`）、空/无索引、无法确定变更集时走全量。
+
+当次响应中：full 档查询结果的 `index` 对象为 `{state, refreshing, detection, last_indexed_commit, head_commit}`，并在顶层带 `refreshing` 布尔值；core facade 的信封 `index` 为 `{state, commit, head, committed_line, refreshing}`。刚提交自动刷新（或项目已有后台任务在运行）时 `refreshing: true`，`state` 为调用时观察到的状态（结果基于刷新前的索引）；空/过期/legacy/索引中时附带 `index_notice` 结构化提示（原有 notice 机制）。刷新完成后后续调用基于更新后的索引，恢复 fresh 后 stale/empty 提示消失。设为 `false` 只关闭入口后台调度：显式 `reindex`/`initialize` 与 HTTP 控制面仍可用，`auto_index_on_start` 保持原有启动语义。
+
 ### 完整配置项说明
 
 | 配置项 | 类型 | 默认值 | 说明 |
@@ -415,6 +478,7 @@ auto_discover: true
 | `follow_symlinks` | bool | `false` | 跟随符号链接 |
 | `respect_gitignore` | bool | `true` | 索引、增量索引、清理与 `search_code` 工作区扫描服从 `.gitignore`（根/嵌套、`!` 取反、`.git/info/exclude`）；设为 `false` 可纳入被忽略的路径 |
 | `auto_index_on_start` | bool | `true` | MCP 启动且索引为空时是否后台自动索引；可被环境变量/CLI 参数覆盖 |
+| `auto_refresh` | bool | `true` | MCP 查询工具调用入口检测到 `stale`/`empty`/`legacy` 索引时，后台调度刷新（`MaintenanceCoordinator`/`ReindexJob`：单飞、冷却、增量优先，仅 legacy/范围变化/空索引等走全量）；当次调用立即返回并带 `index.state`，刚调度或刷新进行中时 `refreshing:true`，绝不阻塞。严格校验；可用 `INDEXER_AUTO_REFRESH` 覆盖（`true`/`false`，大小写不敏感）；非法值抛 `ConfigException`；无 CLI 参数 |
 | `max_result_bytes` | int | `32768` | 整形后 MCP 列表响应的默认 UTF-8 字节预算（加载时钳制到 `1024..524288`；必须为整数，否则配置校验失败）。单次调用可用 `max_result_bytes` 参数在同一范围内覆盖 |
 | `index_non_java_sources` | bool | `false` | 是否额外索引 Kotlin/Scala/Shell 源文件。默认 `false` 避免解析噪声（如 `innerdoc/` 下 shell 脚本）把 AST 证据标为不完整；已有索引需完整 `reindex` 才应用变更 |
 | `include_patterns` | list | `["**/*.java", "**/*.kt", "**/*.kts", "**/*.scala", "**/*.sc", "**/*.sh", "**/*.bash", "**/*.zsh", "**/*.ksh", "**/*.fish", "**/*.yml", "**/*.yaml", "**/*.properties", "**/*.env", "**/pom.xml", "**/build.gradle", "**/build.gradle.kts", "**/build.xml", "**/ivy.xml"]` | 要索引的文件模式（只限制索引；`search_code` 文本扫描不受其限制） |
