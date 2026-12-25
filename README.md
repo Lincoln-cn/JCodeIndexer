@@ -203,6 +203,8 @@ When running as an MCP server, Java Code Indexer exposes these tools:
 
 Since 3.0.0, the `tool_profile` setting (`config.yaml` root `tool_profile` or the `JINDEX_TOOL_PROFILE` environment variable) selects the MCP tool surface:
 
+**3.3.0 token economy on the core facades (defaults tightened, opt-in to broaden):** facade `limit` now defaults to **5** (max 200), and the brief response byte budget defaults to `min(server max_result_bytes, 12288)` — pass an explicit `max_result_bytes` or `detail=full` / `verbose=true` to widen it. Every facade accepts `summary_only=true`, which returns only `answer`, `counts` (`total`/`returned`/`has_more`/`summary`), `verify`, `next`, `index`, `truncated` — no `evidence`/`report`/lists — so you can look at the counts first and drill down only when needed. Brief responses now also carry `verify` (up to two next-step commands: `git grep -n -F '<symbol>'` and `read <file>:<line>`); zero-reference answers add an evidence-mode caveat, and `index.fresh` / `index.negative_claim_safe` (false while rebuilding or when stale) gate negative claims — answers for non-fresh indexes append an explicit unreliability warning. The legacy `full` profile contract and its 32/34 tool count are unchanged.
+
 - `full` (default): the legacy tools described below are unchanged (32 tools in single-project mode; `list_projects` / `search_all_projects` are added in multi-project mode, 34 total). Calling a `jcode_*` facade returns `tool_not_available_in_full_profile`.
 - `core`: `tools/list` exposes exactly six task facades and the legacy tools (including `search_code`) are rejected with `tool_not_available_in_core_profile`.
 

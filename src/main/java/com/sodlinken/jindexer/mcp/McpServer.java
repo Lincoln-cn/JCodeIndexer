@@ -4100,7 +4100,8 @@ public class McpServer {
     }
 
     private static void facilityCommonParams(Map<String, Object> props, boolean multiProject, Map<String, Object> projectParam) {
-        fpPut(props, "limit", "integer", "每页条数（默认 10，上限 200）", 10);
+        fpPut(props, "limit", "integer", "每页条数（默认 5，上限 200；先用 summary_only 看数量再决定）", 5);
+        fpPut(props, "summary_only", "boolean", "true 时只返回 answer+counts+verify+index（不返回 evidence/report/列表），用于先看数量与结论再决定是否下钻", false);
         fpPut(props, "cursor", "string", "不透明分页游标：把上一次返回的 next.cursor 原样传入，不要修改或自行构造");
         fpPut(props, "verbose", "boolean", "true 时附带底层完整整形结果（等价 detail=full）；默认 brief 只返回 answer/evidence/next/index/report", false);
         fpPut(props, "detail", "string", "brief（默认）或 full（完整底层结果）", "brief");
@@ -4125,7 +4126,7 @@ public class McpServer {
         fpPut(impact, "class_name", "string", "overrides / tests 模式：类名（tests 可用 name 代替）");
         facilityCommonParams(impact, multiProject, projectParam);
         out.add(createTool("jcode_impact",
-            "【影响分析】改签名/改字段前先查：谁引用了它（references）、有哪些实现类（implementations）、被子类重写（overrides）、影响哪些测试（tests）。默认 brief：answer+evidence+next.cursor；分页时把 next.cursor 原样传入。",
+            "【影响分析】改签名/改字段前先查：谁引用了它（references）、有哪些实现类（implementations）、被子类重写（overrides）、影响哪些测试（tests）。默认 brief（每页 5 条）：answer+evidence+verify+next.cursor；只要数量时传 summary_only=true；分页时把 next.cursor 原样传入。",
             impact));
 
         Map<String, Object> routes = new LinkedHashMap<>();
@@ -4134,7 +4135,7 @@ public class McpServer {
         fpPut(routes, "http_method", "string", "HTTP 方法过滤：GET/POST/PUT/DELETE...");
         facilityCommonParams(routes, multiProject, projectParam);
         out.add(createTool("jcode_routes",
-            "【Spring 路由】列出或定位 HTTP 路由（find_api_routes 的 answer-first 封装）：返回匹配的路由路径、HTTP 方法、控制器与文件行号。",
+            "【Spring 路由】列出或定位 HTTP 路由（find_api_routes 的 answer-first 封装）：返回匹配的路由路径、HTTP 方法、控制器与文件行号。默认每页 5 条；只要数量时传 summary_only=true。",
             routes));
 
         Map<String, Object> beans = new LinkedHashMap<>();
@@ -4192,6 +4193,7 @@ public class McpServer {
         boolean autoRefreshTriggered = autoRefreshOnEntry(toolName, args);
         boolean verbose = (args.has("verbose") && !args.get("verbose").isJsonNull() && args.get("verbose").getAsBoolean())
             || (args.has("detail") && !args.get("detail").isJsonNull() && "full".equalsIgnoreCase(args.get("detail").getAsString()));
+        boolean summaryOnly = args.has("summary_only") && !args.get("summary_only").isJsonNull() && args.get("summary_only").getAsBoolean();
         String queryHash = facadeQueryHash(toolName, args);
         int offset = 0;
         if (args.has("cursor") && !args.get("cursor").isJsonNull() && !args.get("cursor").getAsString().isBlank()) {
@@ -4201,7 +4203,7 @@ public class McpServer {
             }
             offset = c.get("o").getAsInt();
         }
-        int pageSize = args.has("limit") && !args.get("limit").isJsonNull() ? args.get("limit").getAsInt() : 10;
+        int pageSize = args.has("limit") && !args.get("limit").isJsonNull() ? args.get("limit").getAsInt() : 5;
         if (pageSize < 1) pageSize = 1;
 
         JsonObject base = args.deepCopy();
@@ -4309,7 +4311,12 @@ public class McpServer {
         shapeArgs.addProperty("limit", pageSize);
         shapeArgs.addProperty("detail", verbose ? "full" : "compact");
         if (args.has("fields") && !args.get("fields").isJsonNull()) shapeArgs.add("fields", args.get("fields"));
-        if (args.has("max_result_bytes") && !args.get("max_result_bytes").isJsonNull()) shapeArgs.add("max_result_bytes", args.get("max_result_bytes"));
+        if (args.has("max_result_bytes") && !args.get("max_result_bytes").isJsonNull()) {
+            shapeArgs.add("max_result_bytes", args.get("max_result_bytes"));
+        } else {
+            // brief 默认收紧到 12KB；需要更多可显式传 max_result_bytes 或 verbose/full
+            shapeArgs.addProperty("max_result_bytes", Math.min(config.getMaxResultBytes(), 12288));
+        }
         Map<String, Object> shaped = OutputShaper.shape(underlying, raw, shapeArgs, config.getMaxResultBytes());
 
         Map<String, Object> reportExtra = new LinkedHashMap<>();
@@ -4338,7 +4345,10 @@ public class McpServer {
         if (nextOffset < 0) nextOffset = offset + pageSize;
         String stopReason = shaped.get("stop_reason") != null ? String.valueOf(shaped.get("stop_reason"))
             : (pag != null && pag.get("stop_reason") != null ? String.valueOf(pag.get("stop_reason")) : null);
-        String answer = facadeAnswer(toolName, mode, primaryKey, shapedForAnswer, reportExtra, hasMore);
+        Map<String, Object> indexStamp = facadeIndexStamp(args, autoRefreshTriggered);
+        boolean indexFresh = "fresh".equals(indexStamp.get("state")) && !Boolean.TRUE.equals(indexStamp.get("refreshing"));
+        String answer = facadeAnswer(toolName, mode, primaryKey, shapedForAnswer, reportExtra, hasMore, indexFresh, String.valueOf(indexStamp.get("state")));
+        List<String> verify = facadeVerify(toolName, mode, primaryKey, args, shapedForAnswer);
 
         Map<String, Object> report = new LinkedHashMap<>();
         if (shaped.get("summary") != null) report.put("summary", shaped.get("summary"));
@@ -4358,14 +4368,28 @@ public class McpServer {
         }
         report.putAll(reportExtra);
 
+        if (summaryOnly) {
+            Map<String, Object> envelope = new LinkedHashMap<>();
+            envelope.put("answer", answer);
+            envelope.put("counts", facadeCounts(shapedForAnswer, primaryKey));
+            envelope.put("verify", verify);
+            envelope.put("next", hasMore ? Map.of("cursor", encodeFacadeCursor(toolName, nextOffset, queryHash)) : JsonNull.INSTANCE);
+            envelope.put("index", indexStamp);
+            Map<String, Object> noticeOnly = facadeIndexNotice(args, autoRefreshTriggered);
+            if (noticeOnly != null) envelope.put("index_notice", noticeOnly);
+            envelope.put("truncated", hasMore || "byte_budget".equals(stopReason));
+            sendFacadeToolResult(id, envelope);
+            return;
+        }
         Map<String, Object> envelope = new LinkedHashMap<>();
         if (verbose) {
             envelope.putAll(shaped);
         }
         envelope.put("answer", answer);
         envelope.put("evidence", facadeEvidence(shaped, primaryKey));
+        envelope.put("verify", verify);
         envelope.put("next", hasMore ? Map.of("cursor", encodeFacadeCursor(toolName, nextOffset, queryHash)) : JsonNull.INSTANCE);
-        envelope.put("index", facadeIndexStamp(args, autoRefreshTriggered));
+        envelope.put("index", indexStamp);
         Map<String, Object> indexNotice = facadeIndexNotice(args, autoRefreshTriggered);
         if (indexNotice != null) envelope.put("index_notice", indexNotice);
         envelope.put("truncated", hasMore || "byte_budget".equals(stopReason));
@@ -4450,12 +4474,16 @@ public class McpServer {
             Map<String, Object> health = assessor != null ? assessor.assess(indexing) : new LinkedHashMap<>();
             stamp.put("state", health.get("state") != null ? health.get("state") : "unknown");
             stamp.put("refreshing", indexing);
+            stamp.put("fresh", "fresh".equals(stamp.get("state")) && !indexing);
+            stamp.put("negative_claim_safe", Boolean.TRUE.equals(stamp.get("fresh")));
             stamp.put("commit", health.get("last_indexed_commit") != null ? health.get("last_indexed_commit") : JsonNull.INSTANCE);
             stamp.put("head", health.get("head_commit") != null ? health.get("head_commit") : JsonNull.INSTANCE);
             stamp.put("committed_line", indexCommitLine(health));
         } catch (Exception e) {
             stamp.put("state", "unknown");
             stamp.put("refreshing", false);
+            stamp.put("fresh", false);
+            stamp.put("negative_claim_safe", false);
             stamp.put("error", e.getMessage());
         }
         return stamp;
@@ -4549,7 +4577,68 @@ public class McpServer {
         return v == null ? null : String.valueOf(v);
     }
 
-    private static String facadeAnswer(String toolName, String mode, String primaryKey, Map<String, Object> shaped, Map<String, Object> extra, boolean hasMore) {
+    private static Map<String, Object> facadeCounts(Map<String, Object> shaped, String primaryKey) {
+        Map<String, Object> counts = new LinkedHashMap<>();
+        if (shaped.get("error") != null) counts.put("error", shaped.get("error"));
+        if (shaped.get("summary") instanceof Map<?, ?> sm) {
+            for (Map.Entry<?, ?> e : sm.entrySet()) {
+                Object v = e.getValue();
+                if (v instanceof Number || v instanceof Boolean || v instanceof String) counts.put(String.valueOf(e.getKey()), v);
+            }
+        }
+        if (shaped.get("total") != null) counts.put("total", shaped.get("total"));
+        if (shaped.get("returned") != null) counts.put("returned", shaped.get("returned"));
+        int page = shaped.get(primaryKey) instanceof List<?> l ? l.size() : 0;
+        counts.putIfAbsent("returned", page);
+        counts.put("has_more", Boolean.TRUE.equals(shaped.get("has_more")));
+        if (shaped.get("pagination") instanceof Map<?, ?> pag) counts.put("pagination", pag);
+        return counts;
+    }
+
+    private static List<String> facadeVerify(String toolName, String mode, String primaryKey, JsonObject args, Map<String, Object> shaped) {
+        List<String> out = new ArrayList<>();
+        String symbol = null;
+        Object shapedSymbol = firstVal(shaped, "symbol", "interface", "method", "source_class", "bean", "annotation", "config_key");
+        if (shapedSymbol != null) symbol = String.valueOf(shapedSymbol);
+        if ((symbol == null || symbol.isBlank()) && args.has("name") && !args.get("name").isJsonNull()) symbol = args.get("name").getAsString();
+        if ((symbol == null || symbol.isBlank()) && args.has("symbol_name") && !args.get("symbol_name").isJsonNull()) symbol = args.get("symbol_name").getAsString();
+        if ((symbol == null || symbol.isBlank()) && args.has("key") && !args.get("key").isJsonNull()) symbol = args.get("key").getAsString();
+        if ((symbol == null || symbol.isBlank()) && args.has("config_key") && !args.get("config_key").isJsonNull()) symbol = args.get("config_key").getAsString();
+        if ((symbol == null || symbol.isBlank()) && args.has("path") && !args.get("path").isJsonNull()) symbol = args.get("path").getAsString();
+        if ((symbol == null || symbol.isBlank()) && args.has("query") && !args.get("query").isJsonNull()) symbol = args.get("query").getAsString();
+        if (symbol != null) {
+            symbol = symbol.replaceAll("[\\r\\n\\t]", " ").trim();
+            if (symbol.length() > 120) symbol = symbol.substring(0, 120);
+            if (!symbol.isEmpty() && !symbol.contains(" ")) {
+                out.add("git grep -n -F '" + symbol.replace("'", "'\\''") + "'");
+            }
+        }
+        List<Map<String, Object>> evidence = facadeEvidence(shaped, primaryKey);
+        if (!evidence.isEmpty()) {
+            Map<String, Object> first = evidence.get(0);
+            if (first.get("file") != null && !String.valueOf(first.get("file")).isBlank()) {
+                out.add("read " + first.get("file") + ":" + first.get("line"));
+            }
+        }
+        return out.size() <= 2 ? out : new ArrayList<>(out.subList(0, 2));
+    }
+
+    private static String facadeAnswer(String toolName, String mode, String primaryKey, Map<String, Object> shaped, Map<String, Object> extra, boolean hasMore, boolean fresh, String state) {
+        String base = facadeAnswerCore(toolName, mode, primaryKey, shaped, extra, hasMore);
+        if (!fresh) {
+            return base + " 索引状态=" + state + "（非 fresh/refreshing：零结果与「未使用」类结论不可靠，请先 jcode_index status 并重建索引后再判断）";
+        }
+        if ("references".equals(primaryKey)) {
+            int total = shaped.get("total") instanceof Number n ? n.intValue() : -1;
+            if (total == 0) {
+                Object em = shaped.get("evidence_mode");
+                return base + " 证据模式=" + (em == null ? "未知" : em) + "；零结果请用 verify 的 git grep 复核，ambiguous/unresolved 不能当未使用。";
+            }
+        }
+        return base;
+    }
+
+    private static String facadeAnswerCore(String toolName, String mode, String primaryKey, Map<String, Object> shaped, Map<String, Object> extra, boolean hasMore) {
         if (shaped.get("error") != null) return "查询失败：" + shaped.get("error");
         Map<String, Object> summary = shaped.get("summary") instanceof Map<?, ?> m ? castMap(m) : Map.of();
         int total = shaped.get("total") instanceof Number n ? n.intValue() : -1;

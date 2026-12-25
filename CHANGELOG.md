@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.3.0] - 2026-12-25
+
+### Added
+- **facade 省 token 三件套（core 档 6 个 `jcode_*` 工具）**：
+  - `summary_only=true`：只返回 `answer`、`counts`（含 `total/returned/has_more/summary`）、`verify`、`next`、`index`、`truncated`，不返回 `evidence`/`report`/列表；用于先看数量与结论再决定是否下钻。
+  - `verify[]`：自动给出下一步核实命令——`git grep -n -F '<符号>'` 与 `read <file>:<line>`（最多 2 条），减少使用者二次推理；零引用（`total==0`）的引用类回答会追加证据模式与「ambiguous/unresolved 不能当未使用」的提醒。
+  - `index.fresh` 与 `index.negative_claim_safe`：布尔标记，只有 `state=="fresh"` 且未在重建时为 true；非 fresh 的 facade `answer` 会追加「零结果与未使用类结论不可靠，请先看 jcode_index status 并重建索引」。
+- 新增 `FacadeTokenEconomyTest`（2 个用例）：默认页 5、`summary_only` 不返回 evidence/report 且有 counts/verify、零引用回答含证据模式提醒。
+
+### Changed
+- core 档 facade（`jcode_impact`/`jcode_routes`/`jcode_beans`/`jcode_config`/`jcode_audit`/`jcode_index`）默认 `limit` 从 10 降到 **5**；brief 默认响应字节预算收紧为 `min(服务端 max_result_bytes, 12288)`（显式传 `max_result_bytes` 或 `detail=full`/`verbose=true` 仍可放宽）。
+- full 档 32/34 个工具契约、`search_code` 及底层分页/字段契约保持不变；新增字段均为向后兼容的可选键。
+
 ## [3.2.0] - 2026-12-25
 
 ### Added

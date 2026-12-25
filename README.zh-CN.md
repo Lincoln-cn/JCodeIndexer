@@ -194,6 +194,8 @@ Markdown 报告包含相同数据，章节为 `摘要`、`发现`、`证据表�
 
 自 3.0.0 起，`tool_profile`（`config.yaml` 根级 `tool_profile` 或环境变量 `JINDEX_TOOL_PROFILE`）决定 MCP 暴露的工具面：
 
+**3.3.0 核心 facade 的省 token 默认值（默认收紧，需要时显式放宽）：** facade 的 `limit` 默认降为 **5**（上限 200），brief 响应字节预算默认 `min(服务端 max_result_bytes, 12288)`——显式传 `max_result_bytes` 或 `detail=full`/`verbose=true` 可放宽。所有 facade 都接受 `summary_only=true`：只返回 `answer`、`counts`（`total`/`returned`/`has_more`/`summary`）、`verify`、`next`、`index`、`truncated`，不返回 `evidence`/`report`/列表，用于先看数量与结论再决定是否下钻。brief 响应新增 `verify`（最多 2 条下一步命令：`git grep -n -F '<符号>'` 与 `read <文件>:<行号>`）；零引用回答追加证据模式提醒；`index.fresh` / `index.negative_claim_safe`（重建中或过期时为 false）用于标注否定性结论是否可靠——索引非 fresh 时 answer 会追加不可靠警告。`full` 档既有 32/34 个工具契约保持不变。
+
 - `full`（默认）：下表的既有工具保持不变（单项目 32 个；多项目额外有 `list_projects` / `search_all_projects`，共 34 个）。full 档调用任何 `jcode_*` 返回 `tool_not_available_in_full_profile`。
 - `core`：`tools/list` 只暴露 6 个任务型 facade；调用既有工具（包括 `search_code`）返回 `tool_not_available_in_core_profile`。
 
