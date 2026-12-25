@@ -76,7 +76,7 @@ public class ReindexJob {
         this.total = total;
     }
 
-    void succeed(IndexResult result) {
+    synchronized void succeed(IndexResult result) {
         this.filesProcessed = result.totalFiles();
         this.filesUpdated = result.updatedFiles();
         this.symbolsCount = result.symbolCount();
@@ -89,18 +89,20 @@ public class ReindexJob {
         this.phase = "done";
         this.finishedAt = System.currentTimeMillis();
         this.status = "succeeded";
+        notifyAll();
     }
 
-    void markFailed(String message) {
+    synchronized void markFailed(String message) {
         this.error = message;
         this.durationMs = System.currentTimeMillis() - startedAt;
         this.phase = "failed";
         this.finishedAt = System.currentTimeMillis();
         this.status = "failed";
+        notifyAll();
     }
 
     /** 增量刷新任务成功收尾：只处理了检测出的变更文件，符号总数为刷新后索引内符号总数。 */
-    void succeedIncremental(int filesProcessed, int symbolsCount) {
+    synchronized void succeedIncremental(int filesProcessed, int symbolsCount) {
         this.filesProcessed = filesProcessed;
         this.filesUpdated = filesProcessed;
         this.symbolsCount = symbolsCount;
@@ -112,6 +114,22 @@ public class ReindexJob {
         this.phase = "done";
         this.finishedAt = System.currentTimeMillis();
         this.status = "succeeded";
+        notifyAll();
+    }
+
+    /**
+     * 等待任务进入终态（succeeded/failed）或超时。返回 true 表示任务已终止；false 表示预算耗尽且任务仍在运行。
+     * 只等待不取消：超时后后台任务继续运行，调用方不得在此重复提交同一项目的任务。
+     */
+    public synchronized boolean awaitCompletion(long timeoutMs) throws InterruptedException {
+        long nanos = java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(Math.max(0L, timeoutMs));
+        long deadline = System.nanoTime() + nanos;
+        while (isActive()) {
+            if (nanos <= 0L) return false;
+            java.util.concurrent.TimeUnit.NANOSECONDS.timedWait(this, nanos);
+            nanos = deadline - System.nanoTime();
+        }
+        return true;
     }
 
     /** 可序列化为 JSON 的快照 */

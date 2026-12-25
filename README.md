@@ -638,6 +638,17 @@ multi-project / `auto_discover` mode each project's own database lives in `<modu
 
 ### Maintenance and storage metrics
 
+- **Project-scoped facades and pre-edit impact (3.4.2)**: in multi-project mode, business tools no longer fall back
+  to the first configured project. A missing, `null` or blank `project` fails with `PROJECT_REQUIRED` and the error
+  lists the available projects; explicit names still work and single-project mode stays compatible. `jcode_impact`
+  accepts `mode:"precheck"` with `name` to return static `references`, `implementations` and `related_tests` summaries,
+  `risks`, `verify`, `next_steps` and index/refresh metadata in one call. Compact with `summary_only:true`; precheck is
+  non-paginated (`next:null`). Zero results or a stale/refreshing/unsafe index are not proof of no impact: dynamic
+  proxies, reflection, runtime wiring and unindexed modules are outside static coverage. For a core-facade first
+  query that triggers an incremental auto-refresh with 1–8 changed files, the core waits up to 3 seconds for that job:
+  when it succeeds the same response is `fresh`, includes the newly indexed code and omits `index_notice`; on timeout,
+  failure or full/large refresh it returns the non-blocking `stale`/`refreshing` view with `job_id` and a notice.
+  The task is not cancelled or duplicated after a wait. See `doc/plugin-integration-3.4.2.md`.
 - **SQLite write serialization and busy retry (3.4.1)**: the single SQLite connection is shared behind one
   `ReentrantLock`. Statements obtained through `DatabaseManager.getConnection()` hold the lock from creation until
   `close()`; `executeInTransaction` holds it for the whole transaction, rejects nested/re-entrant transactions, and

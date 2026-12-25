@@ -50,12 +50,19 @@ public class McpServer {
     private final Map<String, ReindexJob> activeJobsByProject = new ConcurrentHashMap<>();
     /** 自动刷新冷却：同一项目两次自动调度尝试的最小间隔（毫秒）。 */
     static final long DEFAULT_AUTO_REFRESH_COOLDOWN_MS = 15_000L;
+    /** core 档入口对“小增量”自动刷新可吸收的默认等待预算（毫秒）。 */
+    static final long DEFAULT_CORE_INCREMENTAL_WAIT_MS = 3_000L;
+    /** 超过该等待预算上限的配置会被截断，避免单次工具调用被长时间阻塞。 */
+    static final long MAX_CORE_INCREMENTAL_WAIT_MS = 30_000L;
+    /** 只对变更文件数不超过该上限的增量刷新做有限等待；更大改动仍走非阻塞后台刷新。 */
+    static final int CORE_INCREMENTAL_WAIT_MAX_CHANGED_FILES = 8;
     /** 后台任务因 SQLite 忙锁整体重跑的最大尝试次数（含首次）。 */
     private static final int JOB_BUSY_MAX_ATTEMPTS = 3;
     /** 后台任务忙锁重跑的基础退避毫秒数，按已失败次数线性递增。 */
     private static final long JOB_BUSY_BACKOFF_MS = 250L;
     private final long autoRefreshCooldownMs;
     private final java.util.function.LongSupplier autoRefreshClock;
+    private final long coreIncrementalWaitMs;
     private final Map<String, Long> autoRefreshLastAttemptAt = new ConcurrentHashMap<>();
     /** detection 取值中可以用增量刷新覆盖的类型；其余（legacy/scope_changed/ast 元数据缺失等）走全量。 */
     private static final Set<String> INCREMENTAL_REFRESH_DETECTIONS = Set.of(
@@ -81,9 +88,16 @@ public class McpServer {
 
     /** 测试用：可注入自动刷新冷却时长与时钟（包级可见）。 */
     McpServer(Config config, long autoRefreshCooldownMs, java.util.function.LongSupplier autoRefreshClock) {
+        this(config, autoRefreshCooldownMs, autoRefreshClock, DEFAULT_CORE_INCREMENTAL_WAIT_MS);
+    }
+
+    /** 测试用：额外注入 core 档小增量刷新的有限等待预算（毫秒，内部有硬上限）。 */
+    McpServer(Config config, long autoRefreshCooldownMs, java.util.function.LongSupplier autoRefreshClock,
+              long coreIncrementalWaitMs) {
         this.config = config;
         this.autoRefreshCooldownMs = autoRefreshCooldownMs;
         this.autoRefreshClock = autoRefreshClock;
+        this.coreIncrementalWaitMs = Math.max(0L, Math.min(coreIncrementalWaitMs, MAX_CORE_INCREMENTAL_WAIT_MS));
 
         if (config.isMultiProject()) {
             // 多项目模式：每个项目使用自己的 .jindexer/ 作为数据目录
@@ -385,7 +399,7 @@ public class McpServer {
      * 从 arguments 中解析目标项目，返回 ProjectContext
      */
     private ProjectContext resolveProject(JsonObject args) {
-        String projectName = args.has("project") ? args.get("project").getAsString() : defaultProjectName;
+        String projectName = resolveProjectName(args);
         ProjectContext ctx = projects.get(projectName);
         if (ctx == null) {
             throw new IllegalArgumentException("项目不存在: " + projectName + "，可用项目: " + projects.keySet());
@@ -478,11 +492,11 @@ public class McpServer {
 
         boolean multiProject = projects.size() > 1;
 
-        // 项目参数定义（多项目时所有工具均可选此参数）
-        Map<String, Object> projectParam = Map.of(
-            "type", "string",
-            "description", "目标项目名称（多项目模式下必需，单项目模式可省略）"
-        );
+        // 项目参数定义（多项目时所有项目作用域工具必须显式传入；不允许静默回退到第一个项目）
+        Map<String, Object> projectParam = new LinkedHashMap<>();
+        projectParam.put("type", "string");
+        projectParam.put("description", "目标项目名称（多项目模式下必需：必须显式传当前工作区对应的名字；单项目模式可省略）。缺失/空白会返回 PROJECT_REQUIRED 并列出可用项目。");
+        projectParam.put("required", Boolean.TRUE);
 
         // 1. list_projects（仅多项目模式下可用）
         if (multiProject) {
@@ -3195,37 +3209,53 @@ public class McpServer {
      * 绝不阻塞、绝不抛出异常影响当次工具调用。
      */
     private boolean autoRefreshOnEntry(String toolName, JsonObject args) {
-        if (!config.isAutoRefresh()) return false;
-        if (NO_NOTICE_TOOLS.contains(toolName)) return false;
+        return autoRefreshOutcomeOnEntry(toolName, args).triggered();
+    }
+
+    /** 入口自动刷新的结果；job 仅在本次新提交了 auto_refresh 任务时非空。 */
+    private record AutoRefreshOutcome(boolean triggered, ReindexJob job, boolean smallIncremental) {
+        static final AutoRefreshOutcome NONE = new AutoRefreshOutcome(false, null, false);
+    }
+
+    private AutoRefreshOutcome autoRefreshOutcomeOnEntry(String toolName, JsonObject args) {
+        if (!config.isAutoRefresh()) return AutoRefreshOutcome.NONE;
+        if (NO_NOTICE_TOOLS.contains(toolName)) return AutoRefreshOutcome.NONE;
         try {
             String projectName = resolveProjectName(args);
             ProjectContext ctx = projects.get(projectName);
             IndexHealthAssessor assessor = healthAssessors.get(projectName);
-            if (ctx == null || assessor == null) return false;
+            if (ctx == null || assessor == null) return AutoRefreshOutcome.NONE;
             // 已有任务（启动自动索引 / 手动 reindex / 自动刷新）在跑：单飞，直接跳过
-            if (isProjectIndexing(projectName, ctx)) return false;
+            if (isProjectIndexing(projectName, ctx)) return AutoRefreshOutcome.NONE;
             Map<String, Object> health = assessor.assess(false);
-            return maybeScheduleAutoRefresh(projectName, ctx, health);
+            ReindexJob job = maybeScheduleAutoRefresh(projectName, ctx, health);
+            if (job == null) return AutoRefreshOutcome.NONE;
+            boolean small = "incremental".equals(job.mode());
+            if (small) {
+                int changed = changedPathsOf(ctx, health).size();
+                small = changed > 0 && changed <= CORE_INCREMENTAL_WAIT_MAX_CHANGED_FILES;
+            }
+            return new AutoRefreshOutcome(true, job, small);
         } catch (Exception e) {
             // 例如多项目模式下缺少 project 参数：不自动刷新，交由工具本身返回参数错误
             log.debug("自动刷新入口检测跳过 tool={}: {}", toolName, e.getMessage());
-            return false;
+            return AutoRefreshOutcome.NONE;
         }
     }
 
     @SuppressWarnings("unchecked")
-    private synchronized boolean maybeScheduleAutoRefresh(String projectName, ProjectContext ctx, Map<String, Object> health) {
-        if (!config.isAutoRefresh()) return false;
+    private synchronized ReindexJob maybeScheduleAutoRefresh(String projectName, ProjectContext ctx, Map<String, Object> health) {
+        if (!config.isAutoRefresh()) return null;
         String state = health.get("state") == null ? "unknown" : String.valueOf(health.get("state"));
         String detection = health.get("detection") == null ? "" : String.valueOf(health.get("detection"));
-        if (!"stale".equals(state) && !"empty".equals(state)) return false;
+        if (!"stale".equals(state) && !"empty".equals(state)) return null;
         // 配置非法 / 评估失败（state=unknown）不自动刷新：刷新也不能修复，交由 notice 提示人工处理
-        if ("config_error".equals(detection) || "error".equals(detection) || "unknown".equals(state)) return false;
+        if ("config_error".equals(detection) || "error".equals(detection) || "unknown".equals(state)) return null;
         ReindexJob active = activeJobsByProject.get(projectName);
-        if (active != null && active.isActive()) return false; // single-flight
+        if (active != null && active.isActive()) return null; // single-flight
         long now = autoRefreshClock.getAsLong();
         Long last = autoRefreshLastAttemptAt.get(projectName);
-        if (last != null && now - last < autoRefreshCooldownMs) return false; // 冷却中
+        if (last != null && now - last < autoRefreshCooldownMs) return null; // 冷却中
 
         String mode;
         List<Path> changedPaths = List.of();
@@ -3241,7 +3271,7 @@ public class McpServer {
         ReindexJob job = submitReindexJob(projectName, null, "auto_refresh", mode, changedPaths);
         log.info("项目 '{}' 命中 auto_refresh：state={} detection={} mode={} job_id={}",
             projectName, state, detection, mode, job.jobId());
-        return true;
+        return job;
     }
 
     /** 从健康度评估结果中取出本次检测到的完整变更路径（相对路径 → 绝对路径）。 */
@@ -4177,7 +4207,29 @@ public class McpServer {
     }
 
     private String resolveProjectName(JsonObject args) {
-        return args.has("project") ? args.get("project").getAsString() : defaultProjectName;
+        String explicit = null;
+        if (args.has("project") && !args.get("project").isJsonNull()) {
+            JsonElement raw = args.get("project");
+            if (!raw.isJsonPrimitive() || !raw.getAsJsonPrimitive().isString()) {
+                throw new IllegalArgumentException("project 必须是项目名字符串；可用项目: " + projects.keySet());
+            }
+            explicit = raw.getAsString().trim();
+        }
+        if (explicit == null || explicit.isEmpty()) {
+            // #13：多项目/多模块模式绝不再静默落到配置里的第一个项目；必须由调用方给出当前工作区对应的项目。
+            if (projects.size() > 1) {
+                throw new IllegalArgumentException("PROJECT_REQUIRED: 多项目模式必须显式传 project（缺失、null 或空白均不接受）；可用项目: "
+                    + String.join(", ", projects.keySet()));
+            }
+            if (defaultProjectName == null || !projects.containsKey(defaultProjectName)) {
+                throw new IllegalArgumentException("PROJECT_REQUIRED: 没有可用项目: " + projects.keySet());
+            }
+            return defaultProjectName;
+        }
+        if (!projects.containsKey(explicit)) {
+            throw new IllegalArgumentException("项目不存在: " + explicit + "，可用项目: " + projects.keySet());
+        }
+        return explicit;
     }
 
     // ==================== Response Helpers ====================
@@ -4288,8 +4340,8 @@ public class McpServer {
         JsonArray out = new JsonArray();
 
         Map<String, Object> impact = new LinkedHashMap<>();
-        fpPut(impact, "mode", "string", "references（默认，引用）| implementations（实现类）| overrides（重写）| tests（相关测试）", "references");
-        fpPut(impact, "name", "string", "符号名（按 mode 自动映射到 symbol_name / interface_name / method_name / class_name）");
+        fpPut(impact, "mode", "string", "references（默认，引用）| implementations（实现类）| overrides（重写）| tests（相关测试）| precheck（改动前一次返回 references+implementations+related_tests 摘要、风险、验证命令与下钻建议）", "references");
+        fpPut(impact, "name", "string", "符号名（按 mode 自动映射到 symbol_name / interface_name / method_name / class_name）；precheck 需要要改动的符号/接口/类名");
         fpPut(impact, "symbol_name", "string", "references 模式：符号名或限定名（支持 * 通配）");
         fpPut(impact, "symbol_id", "integer", "references 模式：符号 ID（精确）");
         fpPut(impact, "interface_name", "string", "implementations 模式：接口名");
@@ -4297,7 +4349,7 @@ public class McpServer {
         fpPut(impact, "class_name", "string", "overrides / tests 模式：类名（tests 可用 name 代替）");
         facilityCommonParams(impact, multiProject, projectParam);
         out.add(createTool("jcode_impact",
-            "【影响分析】改签名/改字段前先查：谁引用了它（references）、有哪些实现类（implementations）、被子类重写（overrides）、影响哪些测试（tests）。默认 brief（每页 5 条）：answer+evidence+verify+next.cursor；只要数量时传 summary_only=true；分页时把 next.cursor 原样传入。",
+            "【影响分析】改签名/改字段前先查：谁引用了它（references）、有哪些实现类（implementations）、被子类重写（overrides）、影响哪些测试（tests）；或 mode=precheck 一次拿三类摘要、risks、verify 与 next_steps（先看数量再决定是否下钻）。默认 brief（每页 5 条）：answer+evidence+verify+next.cursor；只要数量时传 summary_only=true；分页时把 next.cursor 原样传入。",
             impact));
 
         Map<String, Object> routes = new LinkedHashMap<>();
@@ -4360,8 +4412,26 @@ public class McpServer {
             sendFacadeToolResult(id, handleCoreIndexFacade(args, progressToken));
             return;
         }
-        // 工具调用入口：core 档的业务 facade 同样触发入口自动刷新（控制类 jcode_index 不触发），当次调用不阻塞
-        boolean autoRefreshTriggered = autoRefreshOnEntry(toolName, args);
+        // 多项目下在进入任何业务查询/刷新逻辑前先校验项目，缺失 project 时不产生任何索引结论。
+        resolveProject(args);
+        // 工具调用入口：core 档业务 facade 同样触发自动刷新；仅对变更数有界的小增量做有限等待（#14），
+        // 全量/空索引/大改动仍立即返回旧索引并标记 refreshing。
+        AutoRefreshOutcome refreshOutcome = autoRefreshOutcomeOnEntry(toolName, args);
+        boolean waitedTerminal = false;
+        if (refreshOutcome.triggered() && refreshOutcome.smallIncremental() && coreIncrementalWaitMs > 0L) {
+            try {
+                waitedTerminal = refreshOutcome.job().awaitCompletion(coreIncrementalWaitMs);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+            if (waitedTerminal) {
+                IndexHealthAssessor waitedAssessor = healthAssessors.get(refreshOutcome.job().project());
+                if (waitedAssessor != null) waitedAssessor.invalidate();
+            }
+        }
+        // 等待成功：不强行额外标 refreshing，让本次查询直接看到新索引并返回 fresh。
+        // 超时/全量/空索引：保持原有非阻塞标记；已终止但失败：不谎称 refreshing，由真实的 stale/notice 表达。
+        boolean pendingAutoRefresh = refreshOutcome.triggered() && !waitedTerminal;
         boolean verbose = (args.has("verbose") && !args.get("verbose").isJsonNull() && args.get("verbose").getAsBoolean())
             || (args.has("detail") && !args.get("detail").isJsonNull() && "full".equalsIgnoreCase(args.get("detail").getAsString()));
         boolean summaryOnly = args.has("summary_only") && !args.get("summary_only").isJsonNull() && args.get("summary_only").getAsBoolean();
@@ -4383,6 +4453,10 @@ public class McpServer {
         String mode = args.has("mode") && !args.get("mode").isJsonNull() ? args.get("mode").getAsString().trim().toLowerCase(Locale.ROOT) : "";
         String nameArg = args.has("name") && !args.get("name").isJsonNull() ? args.get("name").getAsString() : null;
         String keyArg = args.has("key") && !args.get("key").isJsonNull() ? args.get("key").getAsString() : null;
+        if ("jcode_impact".equals(toolName) && "precheck".equals(mode)) {
+            sendFacadeToolResult(id, buildImpactPrecheck(args, refreshOutcome, pendingAutoRefresh, summaryOnly, verbose));
+            return;
+        }
         String underlying;
         String primaryKey;
         switch (toolName) {
@@ -4516,7 +4590,7 @@ public class McpServer {
         if (nextOffset < 0) nextOffset = offset + pageSize;
         String stopReason = shaped.get("stop_reason") != null ? String.valueOf(shaped.get("stop_reason"))
             : (pag != null && pag.get("stop_reason") != null ? String.valueOf(pag.get("stop_reason")) : null);
-        Map<String, Object> indexStamp = facadeIndexStamp(args, autoRefreshTriggered);
+        Map<String, Object> indexStamp = facadeIndexStamp(args, pendingAutoRefresh, refreshOutcome);
         boolean indexFresh = "fresh".equals(indexStamp.get("state")) && !Boolean.TRUE.equals(indexStamp.get("refreshing"));
         String answer = facadeAnswer(toolName, mode, primaryKey, shapedForAnswer, reportExtra, hasMore, indexFresh, String.valueOf(indexStamp.get("state")));
         List<String> verify = facadeVerify(toolName, mode, primaryKey, args, shapedForAnswer);
@@ -4546,7 +4620,7 @@ public class McpServer {
             envelope.put("verify", verify);
             envelope.put("next", hasMore ? Map.of("cursor", encodeFacadeCursor(toolName, nextOffset, queryHash)) : JsonNull.INSTANCE);
             envelope.put("index", indexStamp);
-            Map<String, Object> noticeOnly = facadeIndexNotice(args, autoRefreshTriggered);
+            Map<String, Object> noticeOnly = facadeIndexNotice(args, pendingAutoRefresh, refreshOutcome);
             if (noticeOnly != null) envelope.put("index_notice", noticeOnly);
             envelope.put("truncated", hasMore || "byte_budget".equals(stopReason));
             sendFacadeToolResult(id, envelope);
@@ -4561,11 +4635,258 @@ public class McpServer {
         envelope.put("verify", verify);
         envelope.put("next", hasMore ? Map.of("cursor", encodeFacadeCursor(toolName, nextOffset, queryHash)) : JsonNull.INSTANCE);
         envelope.put("index", indexStamp);
-        Map<String, Object> indexNotice = facadeIndexNotice(args, autoRefreshTriggered);
+        Map<String, Object> indexNotice = facadeIndexNotice(args, pendingAutoRefresh, refreshOutcome);
         if (indexNotice != null) envelope.put("index_notice", indexNotice);
         envelope.put("truncated", hasMore || "byte_budget".equals(stopReason));
         envelope.put("report", report);
         sendFacadeToolResult(id, envelope);
+    }
+
+    /**
+     * jcode_impact precheck：一次调用同时做 references、implementations、related_tests 的静态预检。
+     * 它不是“安全证明”：答案明确区分数量、解析质量、覆盖限制与索引新鲜度，并给出可执行的 verify 与下钻路线。
+     */
+    private Map<String, Object> buildImpactPrecheck(JsonObject args, AutoRefreshOutcome refreshOutcome,
+                                                    boolean pendingAutoRefresh, boolean summaryOnly, boolean verbose) throws Exception {
+        String name = firstNonBlank(args, "name", "symbol_name", "interface_name", "class_name");
+        if (name == null) throw new IllegalArgumentException("jcode_impact precheck 需要 name（要检查的符号/接口/类名）");
+        String refQuery = firstNonBlank(args, "symbol_name", "name");
+        String implQuery = firstNonBlank(args, "interface_name", "name");
+        String testClass = firstNonBlank(args, "class_name", "name");
+        int pageSize = args.has("limit") && !args.get("limit").isJsonNull() ? args.get("limit").getAsInt() : 5;
+        if (pageSize < 1) pageSize = 1;
+        if (pageSize > 200) pageSize = 200;
+        int perSectionProbeLimit = 201; // 足以识别“本页之后还有”，并把 total 标为下界而不是假装精确
+
+        JsonObject shared = new JsonObject();
+        if (args.has("project")) shared.add("project", args.get("project"));
+        JsonObject refArgs = shared.deepCopy();
+        refArgs.addProperty("symbol_name", refQuery);
+        Map<String, Object> rawRefs = callFindReferences(refArgs);
+        if (rawRefs.get("error") != null) throw new IllegalArgumentException(String.valueOf(rawRefs.get("error")));
+
+        JsonObject implArgs = shared.deepCopy();
+        implArgs.addProperty("interface_name", implQuery);
+        implArgs.addProperty("limit", perSectionProbeLimit);
+        Map<String, Object> rawImpls = callFindImplementations(implArgs);
+
+        JsonObject testArgs = shared.deepCopy();
+        testArgs.addProperty("class_name", testClass);
+        testArgs.addProperty("limit", perSectionProbeLimit);
+        Map<String, Object> rawTests = callFindRelatedTests(testArgs);
+
+        JsonObject shapeArgs = shared.deepCopy();
+        shapeArgs.addProperty("offset", 0);
+        shapeArgs.addProperty("limit", pageSize);
+        shapeArgs.addProperty("detail", verbose ? "full" : "compact");
+        int defaultBudget = Math.min(config.getMaxResultBytes(), 12288);
+        if (args.has("max_result_bytes") && !args.get("max_result_bytes").isJsonNull()) {
+            shapeArgs.addProperty("max_result_bytes", args.get("max_result_bytes").getAsInt());
+        } else {
+            shapeArgs.addProperty("max_result_bytes", defaultBudget);
+        }
+        Map<String, Object> shapedRefs = OutputShaper.shape("find_references", rawRefs, shapeArgs.deepCopy(), config.getMaxResultBytes());
+        Map<String, Object> shapedImpls = OutputShaper.shape("find_implementations", rawImpls, shapeArgs.deepCopy(), config.getMaxResultBytes());
+        Map<String, Object> shapedTests = OutputShaper.shape("find_related_tests", rawTests, shapeArgs.deepCopy(), config.getMaxResultBytes());
+
+        int refTotal = toIntOr(rawRefs.get("total"), refListSize(shapedRefs));
+        int implTotal = toIntOr(rawImpls.get("total"), listSize(shapedImpls, "implementations"));
+        int testTotal = toIntOr(rawTests.get("total"), listSize(shapedTests, "related_tests"));
+        int refReturned = refListSize(shapedRefs);
+        int implReturned = listSize(shapedImpls, "implementations");
+        int testReturned = listSize(shapedTests, "related_tests");
+        boolean refMore = refTotal > refReturned;
+        boolean implMore = implTotal > implReturned;
+        boolean testMore = testTotal > testReturned;
+        boolean implTotalLowerBound = implTotal >= perSectionProbeLimit;
+        boolean testTotalLowerBound = testTotal >= perSectionProbeLimit;
+        boolean truncated = refMore || implMore || testMore
+            || "byte_budget".equals(String.valueOf(shapedRefs.get("stop_reason")))
+            || "byte_budget".equals(String.valueOf(shapedImpls.get("stop_reason")))
+            || "byte_budget".equals(String.valueOf(shapedTests.get("stop_reason")));
+
+        Map<String, Object> refSection = new LinkedHashMap<>();
+        refSection.put("total", refTotal);
+        refSection.put("returned", refReturned);
+        refSection.put("has_more", refMore);
+        refSection.put("exact_count", toIntOr(rawRefs.get("exact_count"), 0));
+        refSection.put("ambiguous_count", toIntOr(rawRefs.get("ambiguous_count"), 0));
+        refSection.put("unresolved_same_name_usages", toIntOr(rawRefs.get("unresolved_same_name_usages"), 0));
+        refSection.put("evidence_mode", rawRefs.get("evidence_mode") != null ? rawRefs.get("evidence_mode") : "unknown");
+        if (rawRefs.get("symbols_matched") instanceof List<?> matched) refSection.put("symbols_matched_count", matched.size());
+
+        Map<String, Object> implSection = new LinkedHashMap<>();
+        implSection.put("total", implTotal);
+        implSection.put("returned", implReturned);
+        implSection.put("has_more", implMore);
+        implSection.put("interface", implQuery);
+        implSection.put("total_is_lower_bound", implTotalLowerBound);
+
+        Map<String, Object> testSection = new LinkedHashMap<>();
+        testSection.put("total", testTotal);
+        testSection.put("returned", testReturned);
+        testSection.put("has_more", testMore);
+        testSection.put("source_class", testClass);
+        testSection.put("total_is_lower_bound", testTotalLowerBound);
+        testSection.put("mapping_note", "related_tests 来自静态测试命名/实现映射；零命中不代表无需回归测试，也不覆盖动态/参数化/端到端测试。");
+
+        Map<String, Object> indexStamp = facadeIndexStamp(args, pendingAutoRefresh, refreshOutcome);
+        boolean indexFresh = "fresh".equals(indexStamp.get("state")) && !Boolean.TRUE.equals(indexStamp.get("refreshing"));
+
+        List<String> risks = new ArrayList<>();
+        risks.add("静态 AST/命名索引无法覆盖反射、动态代理、字符串/SpEL/配置驱动的调用；fresh 只代表索引与 HEAD 同步，不是运行时影响证明。");
+        if (!indexFresh) {
+            risks.add("索引状态=" + indexStamp.get("state") + "（非 fresh 或正在刷新）：当前零结果与引用数量不可作为影响范围的确定性结论；请先查看 index/job_id，等待刷新成功后重试。");
+        }
+        if (refTotal == 0) {
+            risks.add("references 零命中可能来自符号名写法/匹配范围、动态调用或索引覆盖不足；请用 verify 的 git grep 复核，不能据此判断“无引用/可安全修改”。");
+        }
+        if (toIntOr(rawRefs.get("ambiguous_count"), 0) > 0) {
+            risks.add("存在 " + toIntOr(rawRefs.get("ambiguous_count"), 0) + " 条 ambiguous 引用：同名重载/接收者未能唯一解析，实际受影响目标可能多于当前摘要。");
+        }
+        if (toIntOr(rawRefs.get("unresolved_same_name_usages"), 0) > 0) {
+            risks.add("存在 " + toIntOr(rawRefs.get("unresolved_same_name_usages"), 0) + " 条同名未解析用法，其中可能包含真实调用者，需人工复核。");
+        }
+        if ("code_references".equals(String.valueOf(rawRefs.get("evidence_mode")))) {
+            risks.add("当前引用证据是旧格式 code_references（名称级匹配），无法区分重载/同名，建议完整 reindex 升级后再判断。");
+        }
+        if (implTotal == 0) {
+            risks.add("implementations 零命中：可能确实无实现、传入的是方法/具体类而非接口名，或实现由动态代理/反射/框架生成，静态索引覆盖不到。");
+        }
+        if (testTotal == 0) {
+            risks.add("related_tests 零命中：可能没有直接命名测试、测试命名不符合 XxxTest/Tests/Spec 映射，或只存在集成/动态测试；不能省略回归验证。");
+        }
+        if (implTotalLowerBound || testTotalLowerBound) {
+            risks.add("implementations/related_tests 仅探测了前 " + perSectionProbeLimit + " 条，total 是下界；请下钻查看完整分页。");
+        }
+        if (refMore || implMore || testMore) {
+            risks.add("本次为分页/预算后的摘要（truncated=true），不要用 returned 当 total；按 next_steps 下钻后再下结论。");
+        }
+
+        List<String> verify = new ArrayList<>();
+        String grepSymbol = refQuery.replaceAll("[\\r\\n\\t]", " ").trim();
+        if (grepSymbol.length() > 120) grepSymbol = grepSymbol.substring(0, 120);
+        if (!grepSymbol.isEmpty() && !grepSymbol.contains(" ")) {
+            verify.add("git grep -n -F '" + grepSymbol.replace("'", "'\\''") + "'");
+        }
+        List<Map<String, Object>> evidence = new ArrayList<>();
+        appendPrecheckEvidence(evidence, shapedRefs, "references", "references");
+        appendPrecheckEvidence(evidence, shapedImpls, "implementations", "implementations");
+        appendPrecheckEvidence(evidence, shapedTests, "related_tests", "related_tests");
+        if (!evidence.isEmpty()) {
+            Map<String, Object> first = evidence.get(0);
+            if (first.get("file") != null && !String.valueOf(first.get("file")).isBlank()) {
+                verify.add("read " + first.get("file") + ":" + first.get("line"));
+            }
+        }
+        if (verify.size() > 2) verify = new ArrayList<>(verify.subList(0, 2));
+
+        List<Map<String, Object>> nextSteps = new ArrayList<>();
+        Map<String, Object> stepRefs = new LinkedHashMap<>();
+        stepRefs.put("tool", "jcode_impact");
+        stepRefs.put("mode", "references");
+        stepRefs.put("name", refQuery);
+        stepRefs.put("reason", refMore ? "分页下钻全部引用，核实 exact/ambiguous 与调用上下文" : "核对引用上下文与同名歧义");
+        if (args.has("project")) stepRefs.put("project", args.get("project").getAsString());
+        nextSteps.add(stepRefs);
+        Map<String, Object> stepImpl = new LinkedHashMap<>();
+        stepImpl.put("tool", "jcode_impact");
+        stepImpl.put("mode", "implementations");
+        stepImpl.put("name", implQuery);
+        stepImpl.put("reason", implTotal == 0 ? "用接口全限定名/类名复核实现覆盖（零结果不等于无实现）" : "分页核对其余实现类与子类");
+        if (args.has("project")) stepImpl.put("project", args.get("project").getAsString());
+        nextSteps.add(stepImpl);
+        Map<String, Object> stepTests = new LinkedHashMap<>();
+        stepTests.put("tool", "jcode_impact");
+        stepTests.put("mode", "tests");
+        stepTests.put("name", testClass);
+        stepTests.put("reason", testTotal == 0 ? "改用测试类名/模块全限定名或手工查找相关测试" : "查看相关测试并安排回归验证");
+        if (args.has("project")) stepTests.put("project", args.get("project").getAsString());
+        nextSteps.add(stepTests);
+
+        String answer = "改动前体检 " + name + "：references 共 " + refTotal + " 条（exact=" + refSection.get("exact_count")
+            + "，ambiguous=" + refSection.get("ambiguous_count") + "，未解析同名=" + refSection.get("unresolved_same_name_usages")
+            + "；本页 " + refReturned + " 条）；implementations " + implTotal + " 个（本页 " + implReturned + "）；related_tests "
+            + testTotal + " 个（本页 " + testReturned + "）。";
+        if (indexFresh) {
+            if (refTotal == 0) answer += " references 零命中须用 verify 的 git grep 复核，不能据此判定无影响。";
+            else if (toIntOr(rawRefs.get("ambiguous_count"), 0) > 0 || toIntOr(rawRefs.get("unresolved_same_name_usages"), 0) > 0
+                || implTotal == 0 || testTotal == 0 || truncated) {
+                answer += " 请先处理 risks 中的歧义/零命中/截断项，再决定改动方案。";
+            } else {
+                answer += " 引用已唯一解析且测试映射有命中；仍需按 risks/verify 复核静态覆盖边界后再改动。";
+            }
+        } else {
+            answer += " 索引状态=" + indexStamp.get("state") + "（非 fresh 或正在刷新）：零结果与引用数量不可作为确定性影响结论，请先按 index/job_id 等待刷新并重试。";
+        }
+        if (truncated) answer += " 本次摘要已截断，请按 next_steps 下钻。";
+        if (implTotalLowerBound || testTotalLowerBound) answer += " implementations/related_tests 的 total 为下界（最多探测 " + perSectionProbeLimit + " 条）。";
+
+        Map<String, Object> counts = new LinkedHashMap<>();
+        counts.put("references", refSection);
+        counts.put("implementations", implSection);
+        counts.put("related_tests", testSection);
+        counts.put("references_total", refTotal);
+        counts.put("references_exact", refSection.get("exact_count"));
+        counts.put("references_ambiguous", refSection.get("ambiguous_count"));
+        counts.put("unresolved_same_name_usages", refSection.get("unresolved_same_name_usages"));
+        counts.put("implementations_total", implTotal);
+        counts.put("related_tests_total", testTotal);
+        counts.put("has_more", refMore || implMore || testMore);
+        counts.put("risks_count", risks.size());
+
+        Map<String, Object> envelope = new LinkedHashMap<>();
+        envelope.put("answer", answer);
+        if (!summaryOnly) envelope.put("evidence", evidence);
+        envelope.put("counts", counts);
+        envelope.put("references", refSection);
+        envelope.put("implementations", implSection);
+        envelope.put("related_tests", testSection);
+        envelope.put("risks", risks);
+        envelope.put("verify", verify);
+        envelope.put("next_steps", nextSteps);
+        envelope.put("next", JsonNull.INSTANCE);
+        envelope.put("index", indexStamp);
+        Map<String, Object> notice = facadeIndexNotice(args, pendingAutoRefresh, refreshOutcome);
+        if (notice != null) envelope.put("index_notice", notice);
+        envelope.put("truncated", truncated);
+        if (!summaryOnly) {
+            Map<String, Object> report = new LinkedHashMap<>();
+            report.put("references", shapedRefs);
+            report.put("implementations", shapedImpls);
+            report.put("related_tests", shapedTests);
+            envelope.put("report", report);
+        }
+        return envelope;
+    }
+
+    private static String firstNonBlank(JsonObject args, String... keys) {
+        for (String k : keys) {
+            if (!args.has(k) || args.get(k).isJsonNull() || !args.get(k).isJsonPrimitive()) continue;
+            String s = args.get(k).getAsString().trim();
+            if (!s.isEmpty()) return s;
+        }
+        return null;
+    }
+
+    private static int toIntOr(Object value, int fallback) {
+        return value instanceof Number n ? n.intValue() : fallback;
+    }
+
+    private static int listSize(Map<String, Object> shaped, String key) {
+        return shaped.get(key) instanceof List<?> l ? l.size() : 0;
+    }
+
+    private static int refListSize(Map<String, Object> shapedRefs) {
+        return listSize(shapedRefs, "references");
+    }
+
+    private void appendPrecheckEvidence(List<Map<String, Object>> out, Map<String, Object> shaped, String key, String section) {
+        for (Map<String, Object> ev : facadeEvidence(shaped, key)) {
+            Map<String, Object> copy = new LinkedHashMap<>(ev);
+            copy.put("section", section);
+            out.add(copy);
+        }
     }
 
     private void sendFacadeToolResult(JsonElement id, Object result) {
@@ -4632,10 +4953,10 @@ public class McpServer {
     }
 
     private Map<String, Object> facadeIndexStamp(JsonObject args) {
-        return facadeIndexStamp(args, false);
+        return facadeIndexStamp(args, false, null);
     }
 
-    private Map<String, Object> facadeIndexStamp(JsonObject args, boolean extraRefreshing) {
+    private Map<String, Object> facadeIndexStamp(JsonObject args, boolean extraRefreshing, AutoRefreshOutcome refresh) {
         Map<String, Object> stamp = new LinkedHashMap<>();
         try {
             String projectName = resolveProjectName(args);
@@ -4650,21 +4971,32 @@ public class McpServer {
             stamp.put("commit", health.get("last_indexed_commit") != null ? health.get("last_indexed_commit") : JsonNull.INSTANCE);
             stamp.put("head", health.get("head_commit") != null ? health.get("head_commit") : JsonNull.INSTANCE);
             stamp.put("committed_line", indexCommitLine(health));
+            attachRefreshInfo(stamp, refresh);
         } catch (Exception e) {
             stamp.put("state", "unknown");
             stamp.put("refreshing", false);
             stamp.put("fresh", false);
             stamp.put("negative_claim_safe", false);
             stamp.put("error", e.getMessage());
+            attachRefreshInfo(stamp, refresh);
         }
         return stamp;
+    }
+
+    /** 把本次入口刷新任务的 job_id/终态写入 index 戳与一次性 notice，供超时/失败后继续追踪。 */
+    private static void attachRefreshInfo(Map<String, Object> target, AutoRefreshOutcome refresh) {
+        if (refresh == null || refresh.job() == null || target == null) return;
+        ReindexJob job = refresh.job();
+        target.put("job_id", job.jobId());
+        target.put("refresh_status", job.status());
+        if (job.error() != null) target.put("refresh_error", job.error());
     }
 
     /**
      * core 档 facade 的 index_notice：复用 full 档 buildIndexNotice，空/过期/刷新中时与 full 档同义。
      * 索引新鲜且无刷新时不返回（不改变既有响应字段）。
      */
-    private Map<String, Object> facadeIndexNotice(JsonObject args, boolean autoRefreshTriggered) {
+    private Map<String, Object> facadeIndexNotice(JsonObject args, boolean autoRefreshTriggered, AutoRefreshOutcome refresh) {
         try {
             String projectName = resolveProjectName(args);
             ProjectContext ctx = resolveProject(args);
@@ -4673,7 +5005,9 @@ public class McpServer {
             boolean indexing = isProjectIndexing(projectName, ctx) || autoRefreshTriggered;
             Map<String, Object> health = assessor.assess(indexing);
             if (!assessor.needsNotice(health)) return null;
-            return buildIndexNotice(health, indexing);
+            Map<String, Object> notice = buildIndexNotice(health, indexing);
+            attachRefreshInfo(notice, refresh);
+            return notice;
         } catch (Exception e) {
             log.debug("core facade 附加索引提示失败: {}", e.getMessage());
             return null;

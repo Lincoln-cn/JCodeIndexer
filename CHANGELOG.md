@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.4.2] - 2026-12-26
+
+### Added
+- **#15 `jcode_impact` `mode:"precheck"`：改动前一次调用同时返回三类静态影响**。以 `name`（符号、接口或类名）为入口，一次聚合 `references`、`implementations`、`related_tests` 的证据与计数，附 `risks[]`、`verify[]`、`next_steps[]` 和 `next`（预检不分页，恒为 `null`）。沿用 facade 的 `summary_only`、`limit`、`max_result_bytes` 与索引/刷新旁路；`summary_only:true` 保留可行动摘要而省略大列表。空结果、非 fresh 索引、刷新中或索引安全标记不可靠时，明示这是静态线索而非“无影响”的安全证明；动态代理、反射、运行态装配与未索引模块仍需验证。core 档仍为 6 个 facade，不新增工具名。
+
+### Changed
+- **#13 多项目模式下业务工具强制显式 `project`**：facade、full 档旧工具和配置/Bean/路由等查询在缺失、`null` 或空白 `project` 时返回 `PROJECT_REQUIRED`，错误消息列出可用项目，不再静默回落到字典序第一个项目。`project` 参数说明、工具 schema 与单项目模式默认行为同步；`list_projects`、`health` 等无项目上下文工具保持兼容。插件主动提示推荐的工具调用统一携带当前工作区对应的 `project`。
+- **#14 core facade 首查对小增量做有限等待**：自动刷新入口计算出可增量的变更路径、且变更文件数为 1–8 个时，本次查询最多等待任务 3 秒（`DEFAULT_CORE_INCREMENTAL_WAIT_MS`，等待实现有 30 秒硬上限）。成功则失效健康度缓存，本次响应直接使用新索引并返回 `fresh`、无 `index_notice`，业务结果包含刚改的代码；预算耗尽、任务失败、全量/空索引/大改动仍保持非阻塞，返回真实的 `stale`/`refreshing`、`job_id` 与 `index_notice`，不谎称 fresh。等待超时不取消、不重复提交任务；single-flight、15 秒自动刷新冷却和 full 档原有非阻塞语义不变。`ReindexJob` 的终态写入与 `awaitCompletion` 使用同一监视器，避免漏唤醒。
+
+### Tests
+- 新增 `ImpactPrecheckFacadeTest`（三类证据聚合与分页限制、`summary_only` 与参数校验、非 fresh 风险声明）、`McpProjectRequiredTest`（facade/full 旧工具缺省、`null`、空白 project 均拒绝，显式 project 可用，单项目兼容，schema 声明），并扩充 `AutoRefreshMcpTest`（小增量预算内首查 fresh 且见新符号；零预算非阻塞并返回 job_id，任务完成后恢复 fresh）。相关定向测试 27 个用例通过；全量 `mvn -o test` 通过。
+
+### Compatibility
+- MCP 工具清单不变（full 档单项目 32 / 多项目 34，core 档 6 个 facade）；索引格式 4、数据库 schema、OutputShaper 字段与 `/v1/refresh` 契约不变。`jcode_impact` 新增 mode 值 `precheck`。多项目调用方若过去省略 `project` 并依赖首个项目，需要显式传入工作区对应的项目名；单项目模式不受影响。对接说明见 `doc/plugin-integration-3.4.2.md`。
+
 ## [3.4.1] - 2026-12-26
 
 ### Fixed

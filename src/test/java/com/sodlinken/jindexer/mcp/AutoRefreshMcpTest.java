@@ -309,6 +309,80 @@ class AutoRefreshMcpTest {
         assertEquals(1, autoJobs().size(), "jcode_index 控制入口不应触发业务刷新");
     }
 
+    @Test
+    void coreSmallIncrementalWaitsWithinBudgetAndReturnsFreshNewIndex() throws Exception {
+        Config cfg = baseConfig(true);
+        cfg.setToolProfile("core");
+        writeApp("");
+        indexNow(cfg);
+        startServer(cfg, 60_000L, () -> 60_000L, 3_000L);
+
+        JsonObject warm = tool("jcode_routes", "{}");
+        assertEquals("fresh", warm.getAsJsonObject("index").get("state").getAsString(), warm.toString());
+        assertFalse(warm.getAsJsonObject("index").get("refreshing").getAsBoolean(), warm.toString());
+        assertFalse(warm.has("index_notice"), warm.toString());
+
+        Thread.sleep(50);
+        writeApp("    public void addedAfterEdit() { }\n");
+        invalidateHealth();
+        long t0 = System.nanoTime();
+        JsonObject res = tool("jcode_routes", "{}");
+        long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+
+        assertEquals("fresh", res.getAsJsonObject("index").get("state").getAsString(), res.toString());
+        assertFalse(res.getAsJsonObject("index").get("refreshing").getAsBoolean(), res.toString());
+        assertFalse(res.has("index_notice"), "等待成功后的当次响应应直接 fresh、无刷新中 notice: " + res);
+        assertTrue(elapsedMs < 5_000L, "1 文件小增量应在有限预算内完成，实际 " + elapsedMs + "ms");
+        List<ReindexJob> jobs = autoJobs();
+        assertEquals(1, jobs.size(), "应只触发一次自动刷新: " + jobs);
+        ReindexJob job = jobs.get(0);
+        assertEquals("auto_refresh", job.trigger());
+        assertEquals("incremental", job.mode(), "小增量不应退化成全量");
+        assertEquals("succeeded", job.status(), "响应返回时任务应已终态成功: " + job.toMap());
+
+        // 业务结果必须来自刷新后的索引，而不只是状态字段变成 fresh。
+        JsonObject audit = tool("jcode_audit", "{\"mode\":\"dead_code\",\"limit\":50,\"verbose\":true}");
+        assertTrue(audit.toString().contains("addedAfterEdit"), "当次业务查询应看到刚新增的方法: " + audit);
+    }
+
+    @Test
+    void coreSmallIncrementalWithExhaustedBudgetStillReturnsNonBlockingRefreshInfo() throws Exception {
+        Config cfg = baseConfig(true);
+        cfg.setToolProfile("core");
+        writeApp("");
+        indexNow(cfg);
+        startServer(cfg, 60_000L, () -> 70_000L, 0L);
+
+        JsonObject warm = tool("jcode_routes", "{}");
+        assertEquals("fresh", warm.getAsJsonObject("index").get("state").getAsString(), warm.toString());
+        Thread.sleep(50);
+        writeApp("    public void deferredMethod() { }\n");
+        invalidateHealth();
+        long t0 = System.nanoTime();
+        JsonObject res = tool("jcode_routes", "{}");
+        long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+
+        assertTrue(elapsedMs < 2_000L, "预算为 0 时不得等待后台任务，实际 " + elapsedMs + "ms");
+        JsonObject index = res.getAsJsonObject("index");
+        assertTrue(index.get("refreshing").getAsBoolean(), "预算耗尽仍应有 refreshing 标记: " + res);
+        assertTrue(res.has("index_notice"), "预算耗尽仍应有 notice: " + res);
+        assertTrue(index.has("job_id") && !index.get("job_id").getAsString().isBlank(), "必须附 job_id 供追踪: " + index);
+        assertEquals(index.get("job_id").getAsString(), res.getAsJsonObject("index_notice").get("job_id").getAsString(), res.toString());
+        assertTrue(index.has("refresh_status"), "必须附 refresh_status: " + index);
+        assertFalse("fresh".equals(index.get("state").getAsString()), "旧索引结果不得谎称 fresh: " + index);
+
+        List<ReindexJob> jobs = autoJobs();
+        assertEquals(1, jobs.size());
+        ReindexJob job = jobs.get(0);
+        assertEquals("incremental", job.mode());
+        waitJob(job.jobId());
+        invalidateHealth();
+        JsonObject after = tool("jcode_routes", "{}");
+        assertEquals("fresh", after.getAsJsonObject("index").get("state").getAsString(), after.toString());
+        assertFalse(after.getAsJsonObject("index").get("refreshing").getAsBoolean(), after.toString());
+        assertFalse(after.has("index_notice"), "任务成功后下一次查询应恢复 fresh 且无 notice: " + after);
+    }
+
     // ==================== 基础设施 ====================
 
     @Test
@@ -474,9 +548,13 @@ class AutoRefreshMcpTest {
     }
 
     private void startServer(Config cfg, long cooldownMs, LongSupplier clock) throws Exception {
+        startServer(cfg, cooldownMs, clock, McpServer.DEFAULT_CORE_INCREMENTAL_WAIT_MS);
+    }
+
+    private void startServer(Config cfg, long cooldownMs, LongSupplier clock, long coreWaitBudgetMs) throws Exception {
         outBuffer = new ByteArrayOutputStream();
         System.setOut(new PrintStream(outBuffer, true, StandardCharsets.UTF_8));
-        server = new McpServer(cfg, cooldownMs, clock);
+        server = new McpServer(cfg, cooldownMs, clock, coreWaitBudgetMs);
     }
 
     private String invoke(String json) throws Exception {
