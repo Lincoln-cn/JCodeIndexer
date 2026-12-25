@@ -77,6 +77,17 @@ class IndexControlServerTest {
         }
 
         @Override
+        public Map<String, Object> refresh(String project) {
+            calls.add("refresh:" + project);
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("status", "accepted");
+            out.put("decision", "incremental_refresh");
+            out.put("mode", "incremental");
+            out.put("trigger", "control_refresh");
+            return out;
+        }
+
+        @Override
         public Map<String, Object> maintenance(String project, String action) {
             calls.add("maintenance:" + project + ":" + action);
             if ("busy_action".equals(action)) {
@@ -183,6 +194,25 @@ class IndexControlServerTest {
         assertTrue(calls.contains("status:null:null"));
         assertTrue(calls.contains("reindex:demo"));
         assertTrue(calls.contains("reindex:null"));
+    }
+
+    @Test
+    void refreshRouteIsPostOnlyPassesProjectAndDefaultsToCoreProject() throws Exception {
+        String token = token();
+        HttpResponse<String> named = post("/v1/refresh", token, "{\"project\":\"demo\"}");
+        assertEquals(200, named.statusCode(), named.body());
+        JsonObject body = JsonParser.parseString(named.body()).getAsJsonObject();
+        assertEquals("accepted", body.get("status").getAsString());
+        assertEquals("incremental_refresh", body.get("decision").getAsString());
+        assertEquals("control_refresh", body.get("trigger").getAsString());
+
+        HttpResponse<String> emptyBody = post("/v1/refresh", token, "");
+        assertEquals(200, emptyBody.statusCode(), emptyBody.body());
+        assertTrue(calls.contains("refresh:demo"));
+        assertTrue(calls.contains("refresh:null"), "空 body 应以 project=null 交给核心使用默认项目");
+
+        HttpResponse<String> wrongMethod = get("/v1/refresh", token);
+        assertEquals(405, wrongMethod.statusCode());
     }
 
     @Test

@@ -468,6 +468,8 @@ auto_discover: true
 
 当次响应中：full 档查询结果的 `index` 对象为 `{state, refreshing, detection, last_indexed_commit, head_commit}`，并在顶层带 `refreshing` 布尔值；core facade 的信封 `index` 为 `{state, commit, head, committed_line, refreshing}`。刚提交自动刷新（或项目已有后台任务在运行）时 `refreshing: true`，`state` 为调用时观察到的状态（结果基于刷新前的索引）；空/过期/legacy/索引中时附带 `index_notice` 结构化提示（原有 notice 机制）。刷新完成后后续调用基于更新后的索引，恢复 fresh 后 stale/empty 提示消失。设为 `false` 只关闭入口后台调度：显式 `reindex`/`initialize` 与 HTTP 控制面仍可用，`auto_index_on_start` 保持原有启动语义。
 
+**策略感知刷新（3.4.0）**：HTTP 控制面新增 `POST /v1/refresh`（body 可选 `{"project":"<name>"}`，空 body = 默认项目）。这是给插件/面板后台轮询用的入口，调用方不再自己判断刷新模式，由核心评估新鲜度后返回 `status`：`accepted`（已提交后台任务，含 `mode` `incremental`/`full`、`decision` `incremental_refresh`/`full_rebuild`、`changed_files`、`job_id`、`job`）、`fresh`（`decision:"noop"`，不建任务）、`already_running`（复用已有任务或索引器正在运行）、`cooldown`（含 `retry_after_ms`）、`disabled`（`auto_refresh=false` 时 `decision:"auto_refresh_disabled"`）、`manual_attention_required`（`unknown`/`error`/`config_error` 需人工处理）。已受理任务 `trigger` 固定为 `control_refresh`，与入口 `auto_refresh` 共用 single-flight、冷却与增量优先规则；不会把非 fresh 索引无条件全量重建（强制重建仍走 `POST /v1/reindex` 或 MCP `reindex`）。`auto_refresh=false` 同时关闭入口调度与该策略刷新入口，显式控制面重建/维护不受影响。插件侧应移除自己的刷新决策与 `--no-auto-index-on-start` 硬编码，只调用本接口；启动策略由核心配置（`auto_index_on_start`/`auto_refresh`/文件监听）决定。
+
 ### 完整配置项说明
 
 | 配置项 | 类型 | 默认值 | 说明 |

@@ -34,6 +34,17 @@ public interface IndexControlApi {
     Map<String, Object> reindex(String project) throws Exception;
 
     /**
+     * 策略感知刷新（异步，立即返回决策结果）。由核心根据索引健康度自行决定
+     * 增量刷新、全量重建、跳过（fresh）或复用进行中的任务；与手动强制重建的
+     * {@link #reindex(String)} 区分，客户端（插件/面板）不需要自己判断索引模式。
+     *
+     * @param project 项目名；为 {@code null} 时使用默认项目
+     */
+    default Map<String, Object> refresh(String project) throws Exception {
+        throw new UnsupportedOperationException("该控制面实现不支持 refresh");
+    }
+
+    /**
      * 执行一次项目维护动作并同步返回回执（当前仅支持 {@code checkpoint_truncate}）。
      * <p>与重建/增量索引共用项目维护锁；项目忙时实现应抛出
      * {@link com.sodlinken.jindexer.indexer.ProjectBusyException}，由 HTTP 层转为 409 project_busy。</p>

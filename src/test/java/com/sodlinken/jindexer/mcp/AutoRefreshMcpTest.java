@@ -311,6 +311,48 @@ class AutoRefreshMcpTest {
 
     // ==================== 基础设施 ====================
 
+    @Test
+    void controlRefreshSchedulesPolicyRefreshAndReturnsFreshAfterCompletion() throws Exception {
+        Config cfg = baseConfig(true);
+        writeApp("");
+        ensureDb(cfg);
+        startServer(cfg, 60_000L, () -> 10_000L);
+
+        Map<String, Object> first = server.controlRefresh(projectName());
+        assertEquals("accepted", first.get("status"), "empty 索引应被核心接受刷新: " + first);
+        assertEquals("full_rebuild", first.get("decision"));
+        assertEquals("full", first.get("mode"), "无索引时只能全量");
+        assertEquals("control_refresh", first.get("trigger"));
+        List<ReindexJob> jobs = controlJobs();
+        assertEquals(1, jobs.size());
+        ReindexJob job = jobs.get(0);
+        assertEquals("control_refresh", job.trigger());
+        assertEquals(job.jobId(), first.get("job_id"));
+        assertTrue(first.containsKey("message"));
+        waitJob(job.jobId());
+        invalidateHealth();
+
+        Map<String, Object> after = server.controlRefresh(projectName());
+        assertEquals("fresh", after.get("status"), "刷新完成后应返回 fresh: " + after);
+        assertEquals("noop", after.get("decision"));
+        assertEquals(1, controlJobs().size(), "fresh 时不得重复创建任务");
+    }
+
+    @Test
+    void controlRefreshRespectsAutoRefreshDisabledAndNeverForcesFullReindex() throws Exception {
+        Config cfg = baseConfig(false);
+        writeApp("");
+        ensureDb(cfg);
+        startServer(cfg, 60_000L, () -> 10_000L);
+
+        Map<String, Object> res = server.controlRefresh(projectName());
+        assertEquals("disabled", res.get("status"));
+        assertEquals("auto_refresh_disabled", res.get("decision"));
+        assertFalse(res.containsKey("job_id"));
+        assertEquals(0, activeJobs().size(), "auto_refresh=false 时控制面策略刷新不应排队");
+        assertTrue(controlJobs().isEmpty());
+    }
+
     private String projectName() {
         return projectDir.getFileName().toString();
     }
@@ -427,6 +469,12 @@ class AutoRefreshMcpTest {
     private List<ReindexJob> autoJobs() throws Exception {
         Map<String, ReindexJob> jobs = (Map<String, ReindexJob>) fieldValue("reindexJobs");
         return jobs.values().stream().filter(j -> "auto_refresh".equals(j.trigger())).toList();
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<ReindexJob> controlJobs() throws Exception {
+        Map<String, ReindexJob> jobs = (Map<String, ReindexJob>) fieldValue("reindexJobs");
+        return jobs.values().stream().filter(j -> "control_refresh".equals(j.trigger())).toList();
     }
 
     @SuppressWarnings("unchecked")

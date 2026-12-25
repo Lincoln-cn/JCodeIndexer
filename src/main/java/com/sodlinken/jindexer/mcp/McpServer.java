@@ -3535,6 +3535,13 @@ public class McpServer {
         boolean indexing = isProjectIndexing(projectName, ctx);
         IndexHealthAssessor assessor = healthAssessors.get(projectName);
         Map<String, Object> health = assessor != null ? assessor.assess(indexing) : new LinkedHashMap<>();
+        // 并发轮询可能在任务刚进入终态的瞬间读到 indexing=true。若短暂之后活动标记已消失，
+        // 立即丢弃“索引中”的快照并重新评估，避免把一次瞬时读取固化成 3 秒的 stale 缓存。
+        if (assessor != null && indexing && !isProjectIndexing(projectName, ctx)) {
+            indexing = false;
+            assessor.invalidate();
+            health = assessor.assess(false);
+        }
         // 任务刚成功的瞬间，并发轮询可能把“仍在索引中”的旧快照重新写进 3 秒缓存；非索引中却读到 stale 时强制失效重算一次。
         if (assessor != null && !indexing && "stale".equals(health.get("state"))) {
             assessor.invalidate();
@@ -3835,6 +3842,11 @@ public class McpServer {
                 }
 
                 @Override
+                public Map<String, Object> refresh(String project) {
+                    return controlRefresh(project);
+                }
+
+                @Override
                 public Map<String, Object> maintenance(String project, String action) {
                     return controlMaintenance(project, action);
                 }
@@ -3892,6 +3904,101 @@ public class McpServer {
         out.put("job", job.toMap());
         out.put("message", "索引已在后台启动（由本地控制面触发，与 MCP 工具 reindex 共享同一任务表）。请轮询 GET /v1/status 或 MCP 工具 index_status，直到 job.status 变为 succeeded 或 failed。");
         out.put("poll_with", "index_status");
+        return out;
+    }
+
+    /**
+     * 控制面：策略感知刷新。由核心根据新鲜度评估结果自行决定行为，供插件/面板在
+     * 后台或轮询时调用，不再由调用方直接触发强制全量重建：
+     * <ul>
+     *   <li>已有进行中的任务 / 索引器忙碌 → {@code already_running}，复用同一任务；</li>
+     *   <li>{@code fresh} → 不创建任务；{@code config_error/error/unknown} → 需人工处理；</li>
+     *   <li>{@code stale/empty} → 按与查询入口 {@code auto_refresh} 相同的策略选择增量或全量，
+     *       受同一 single-flight 与冷却约束，任务 trigger 记为 {@code control_refresh}。</li>
+     * </ul>
+     */
+    Map<String, Object> controlRefresh(String project) {
+        String name = requireProjectName(project);
+        ProjectContext ctx = resolveProjectContextByName(name);
+        IndexHealthAssessor assessor = healthAssessors.get(name);
+        boolean indexing = isProjectIndexing(name, ctx);
+        Map<String, Object> health = assessor != null ? assessor.assess(indexing) : new LinkedHashMap<>();
+        String state = health.get("state") == null ? "unknown" : String.valueOf(health.get("state"));
+        String detection = health.get("detection") == null ? "" : String.valueOf(health.get("detection"));
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("project", name);
+        out.put("trigger", "control_refresh");
+        out.put("state", state);
+        out.put("detection", detection);
+
+        if (!config.isAutoRefresh()) {
+            out.put("status", "disabled");
+            out.put("decision", "auto_refresh_disabled");
+            out.put("message", "auto_refresh=false，未执行自动刷新；如需强制重建请调用 reindex 或 POST /v1/reindex。");
+            return out;
+        }
+
+        ReindexJob active = activeJobsByProject.get(name);
+        if (active != null && active.isActive()) {
+            out.put("status", "already_running");
+            out.put("decision", "already_running");
+            out.put("mode", active.mode());
+            out.put("job_id", active.jobId());
+            out.put("job", active.toMap());
+            out.put("message", "索引任务正在进行，复用已有任务。");
+            return out;
+        }
+        if (indexing) {
+            out.put("status", "already_running");
+            out.put("decision", "already_running");
+            out.put("message", "索引器正在执行任务（文件监听或其他索引流程），本次不重复提交。");
+            return out;
+        }
+        if ("unknown".equals(state) || "error".equals(state) || "config_error".equals(detection) || "error".equals(detection)) {
+            out.put("status", "manual_attention_required");
+            out.put("decision", "manual_attention_required");
+            out.put("message", "索引健康度无法自动修复（配置错误或评估异常），请检查 index_status 后手动处理。");
+            return out;
+        }
+        if (!"stale".equals(state) && !"empty".equals(state)) {
+            out.put("status", "fresh");
+            out.put("decision", "noop");
+            out.put("message", "索引已是最新，无需刷新。");
+            return out;
+        }
+
+        long now = autoRefreshClock.getAsLong();
+        Long last = autoRefreshLastAttemptAt.get(name);
+        if (last != null && now - last < autoRefreshCooldownMs) {
+            out.put("status", "cooldown");
+            out.put("decision", "cooldown");
+            out.put("retry_after_ms", Math.max(0L, autoRefreshCooldownMs - (now - last)));
+            out.put("message", "自动刷新冷却中，稍后重试。");
+            return out;
+        }
+
+        String mode;
+        List<Path> changedPaths = List.of();
+        if ("stale".equals(state) && INCREMENTAL_REFRESH_DETECTIONS.contains(detection)) {
+            changedPaths = changedPathsOf(ctx, health);
+            mode = changedPaths.isEmpty() ? "full" : "incremental";
+        } else {
+            mode = "full";
+        }
+        autoRefreshLastAttemptAt.put(name, now);
+        ReindexJob job = submitReindexJob(name, null, "control_refresh", mode, changedPaths);
+        out.put("status", "accepted");
+        out.put("decision", "incremental".equals(mode) ? "incremental_refresh" : "full_rebuild");
+        out.put("mode", mode);
+        out.put("changed_files", changedPaths.size());
+        out.put("job_id", job.jobId());
+        out.put("job", job.toMap());
+        out.put("message", "incremental".equals(mode)
+            ? "已提交增量刷新任务，索引已在后台更新。"
+            : "已提交全量重建任务，索引已在后台更新。");
+        log.info("项目 '{}' 命中 control_refresh：state={} detection={} mode={} job_id={}",
+            name, state, detection, mode, job.jobId());
         return out;
     }
 

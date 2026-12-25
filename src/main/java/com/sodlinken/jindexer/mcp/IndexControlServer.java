@@ -59,6 +59,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *   <li>{@code GET /v1/status?project=&job_id=} → 项目状态/最新任务（参数可省略）</li>
  *   <li>{@code POST /v1/reindex}，body 可空或 {@code {"project":"..."}} →
  *       异步任务，立即返回 {@code {"status":"accepted","job":{...}}}</li>
+ *   <li>{@code POST /v1/refresh}，body 可空或 {@code {"project":"..."}} →
+ *       核心策略感知刷新（fresh 跳过 / stale 增量优先 / 需要时全量 / 复用进行中任务），
+ *       返回 {@code status}（accepted|fresh|already_running|cooldown|manual_attention_required）、
+ *       {@code decision}、{@code mode} 与可选 {@code job}</li>
  *   <li>{@code POST /v1/maintenance}，body {@code {"project":"...","action":"checkpoint_truncate"}}
  *       → 同步执行维护并返回回执（status=done|partial|failed）；项目忙时返回
  *       {@code 409 {"error":"project_busy","status":"busy","message":"..."}}</li>
@@ -248,6 +252,11 @@ public class IndexControlServer implements AutoCloseable {
                 if (!requireMethod(exchange, "POST")) return;
                 String project = readProjectFromBody(exchange);
                 handleApi(exchange, () -> api.reindex(project));
+            }
+            case "/v1/refresh" -> {
+                if (!requireMethod(exchange, "POST")) return;
+                String project = readProjectFromBody(exchange);
+                handleApi(exchange, () -> api.refresh(project));
             }
             case "/v1/maintenance" -> {
                 if (!requireMethod(exchange, "POST")) return;

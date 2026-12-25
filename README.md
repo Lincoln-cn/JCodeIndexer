@@ -586,6 +586,15 @@ multi-project / `auto_discover` mode each project's own database lives in `<modu
   files_updated, symbols_count, error}`, `message`, `poll_with:"index_status"`. Top-level `status:"accepted"` only
   means the request was accepted — **poll `job.status` (or `GET /v1/status` / MCP `index_status`) until it becomes
   `succeeded` or `failed`**. It is asynchronous and never blocks for the indexing duration.
+- `POST /v1/refresh` with the same optional body is the **policy-aware refresh** for the plugin/panel background loop.
+  The caller does not decide why an index is stale: core evaluates freshness and answers with `status`:
+  `accepted` (a background job was submitted, with `mode:"incremental"|"full"`, `decision:"incremental_refresh"|"full_rebuild"`,
+  `changed_files`, `job_id` and nested `job`), `fresh` (`decision:"noop"`, no job), `already_running`
+  (`decision:"already_running"`, reusing the active job or reporting the running indexer), `cooldown`
+  (`decision:"cooldown"`, `retry_after_ms`), `disabled` (`decision:"auto_refresh_disabled"` when `auto_refresh=false`),
+  or `manual_attention_required` for `unknown`/`error`/`config_error`. Accepted jobs use trigger `control_refresh`
+  and follow the same single-flight, cooldown and incremental-first rules as entry-time `auto_refresh`. This endpoint
+  never turns a non-fresh index into an unconditional full rebuild; explicit force rebuilds keep using `POST /v1/reindex`.
 - `POST /v1/maintenance` with a JSON body `{"action":"checkpoint_truncate"}` (optional `"project":"<name>"`, default
   project when omitted/empty) → `200`: the receipt fields at top level plus `"project"`: `action`, `trigger:"manual"`,
   `status` (`done` | `partial` | `failed`), `busy`, `logFrames`, `checkpointedFrames`, `durationMs`,
@@ -1127,7 +1136,7 @@ measured from the moment a refresh is successfully scheduled (rejected attempts 
 complete changed-path list for an mtime/git/worktree-based stale index, otherwise full — always full for
 `legacy`, scope changes, an empty/missing index, or unavailable change information. When the refresh finishes, later
 calls see the updated index; the stale/empty notice disappears once the index is fresh. Setting `auto_refresh` to
-`false` disables only this scheduling: explicit `reindex`/`initialize` and the HTTP control plane still work, and
+`false` disables entry-time and `POST /v1/refresh` policy scheduling (the latter returns `status:"disabled"`): explicit `reindex`/`initialize` and the forced HTTP control routes (`/v1/reindex`, `/v1/maintenance`) still work, and
 `auto_index_on_start` keeps its own startup semantics.
 
 ### All Configuration Options

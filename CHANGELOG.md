@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.4.0] - 2026-12-25
+
+### Added
+- **策略感知刷新控制面 `POST /v1/refresh`**：核心根据 `IndexHealthAssessor` 的状态/判定自行决策刷新方式，返回 `status`（`accepted`/`fresh`/`already_running`/`cooldown`/`disabled`/`manual_attention_required`）、`decision`、`mode`、`changed_files`、`retry_after_ms`、`job_id`/`job` 与 `message`。仅 `stale`/`empty` 且 `auto_refresh=true` 时提交任务；`stale` 且 detection 属于可增量集合（`git_commit_and_mtime`/`worktree_changed`/`mtime`）且有变更路径→`incremental`，其余→`full`；已有活动任务或索引器忙碌→`already_running`（复用同一任务）；冷却内→`cooldown`；`unknown`/`error`/`config_error`→`manual_attention_required`。提交任务 `trigger="control_refresh"`，与入口 `auto_refresh` 共享 single-flight/冷却。默认项目的省略语义、错误码、Bearer 校验与既有控制面一致；新增 `IndexControlApi.refresh(String)` default 方法（未实现的自定义控制面显式报不支持）。
+- `AutoRefreshMcpTest` 增补 2 个用例（策略刷新 empty→full→fresh noop；`auto_refresh=false`→disabled 不排队）；`IndexControlServerTest` 增补 `/v1/refresh` POST-only、项目透传与空 body 默认项目用例。
+
+### Changed
+- 插件集成契约（核心侧）：插件后台/面板轮询发现非 fresh 项目后应调用 `POST /v1/refresh`，不再直接调用强制全量的 `POST /v1/reindex`，也不在插件内维护 60s/2 次的刷新决策；启动时不再传 `--no-auto-index-on-start`，启动自动索引策略由核心配置决定。README/README.zh-CN 控制面章节已记录该接口。
+
+### Compatibility
+- 索引格式、数据库 schema、full 档 32/34 工具、core 档 6 个 facade 与 `OutputShaper` 契约均不变；`/v1/reindex` 及所有既有控制面路由保持原语义。`auto_refresh=false` 时 `/v1/refresh` 返回 `disabled`，显式强制路由仍可用。
+- 核心 `McpServer.controlRefresh` 与 HTTP 路由测试 17 个用例通过；全量测试与随包插件适配见后续发布记录。
+
 ## [3.3.0] - 2026-12-25
 
 ### Added
