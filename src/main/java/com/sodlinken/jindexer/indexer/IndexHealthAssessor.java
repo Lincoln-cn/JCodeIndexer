@@ -66,6 +66,14 @@ public final class IndexHealthAssessor {
         }
         base = new LinkedHashMap<>(snapshot);
         base.put("indexing", indexing);
+        // 正在索引时不能宣称 fresh：索引收尾阶段（元数据已写入、但 Indexer 尚未清 indexing / 任务尚未终态）
+        // 无法在单次无锁读里与 writer 原子对齐，因此读路径统一降级为 stale + detection=indexing。
+        // 注意只修改本次返回的副本，不污染缓存的底层快照（评估器内部与后续 assess(false) 仍可复用它）。
+        if (indexing && "fresh".equals(base.get("state"))) {
+            base.put("state", "stale");
+            base.put("detection", "indexing");
+            base.put("message", "后台索引任务正在运行，当前索引快照可能随重建或收尾而变化；请等待任务结束后重新评估。");
+        }
         return base;
     }
 

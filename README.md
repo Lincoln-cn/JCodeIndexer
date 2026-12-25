@@ -481,7 +481,7 @@ the index is empty, a background index job is triggered automatically.
 | `changed_files` / `changed_paths_sample` | Count (and up to 10 example paths) of index-relevant files changed: `git diff --name-only` between the recorded commit and `HEAD` when they differ, plus files whose mtime is newer than `last_indexed_at`. `null` when meaningless/unavailable (e.g. `git` executable missing while commits differ, or empty index) |
 | `detection` | How freshness was determined: `none` (empty index) · `legacy` (index created by an older index format) · `scope_changed` (effective scan scope differs from the indexed fingerprint) · `worktree_changed` (same `HEAD` but the dirty/untracked path digest changed: uncommitted edits, staged/deleted files, stash/pop, new untracked files) · `git_commit_and_mtime` (git project with a recorded commit; when the recorded commit differs from `HEAD` — branch switch, merge, rebase or new commits — `state` is `stale` and the message says 索引落后于 git HEAD) · `mtime` (no recorded commit; working-tree mtime only) · `unknown` (index lacks `last_indexed_at`) · `config_error` (scan-scope config is invalid; last valid scope kept) · `error` |
 | `state` | `empty` (0 symbols and 0 files) · `stale` (legacy format, missing timestamp, scan scope changed, commit behind `HEAD`, dirty-worktree digest changed, or files modified after indexing) · `fresh` · `unknown` (assessment failed or scan-scope config invalid) |
-| `indexing` | Whether a reindex job is currently active |
+| `indexing` | Whether the `Indexer` is currently writing or a background reindex/refresh job is queued or running. While true the reported `state` is never `fresh` (see the consistency note below); `refreshing` in `index_status` is the same boolean |
 | `notice` | Human-readable warning when the index is empty/stale; empty results returned in that state are not evidence of “no references / no calls” |
 | `job` | Latest (or requested) background job: `status`, `phase`, `current`, `total`, `error`, … |
 | `scope_fingerprint` / `current_scope_fingerprint` | SHA-256 (`scope-v1:…`) of the scope the index was built with vs. the effective scope now (include_patterns, exclude_patterns, respect_gitignore, effective `.gitignore` / `.git/info/exclude` content) — `null` when never recorded |
@@ -526,6 +526,16 @@ Notes:
   job finishes. Empty/stale/legacy notices are attached as `index_notice` to query tool results that carry `project`
   (`health`, `index_status`, `reindex`, `list_*` and `search_all_projects` are excluded; `search_all_projects` attaches
   an `index_notice` to each **unready project's own entry** instead).
+- **Freshness vs. in-progress consistency (3.4.1)**: an index is never reported as `fresh` while it is being indexed or
+  refreshed. `IndexHealthAssessor.assess(indexing=true)` downgrades a cached `fresh` snapshot to `state:"stale"`,
+  `detection:"indexing"` for that response only (the underlying cache is not polluted), and `index_status` aligns the
+  health snapshot with the selected job before answering: an active job forces `assess(true)`, while an activity flag
+  that vanished before the job became terminal triggers a re-assessment. `state`, `indexing` and `refreshing` in
+  `index_status`, `health.project_stats[]`, `list_projects`, `index_status.health`, and the `index` stamp attached to
+  query results all come from that one assessment, so callers never see `state:"fresh"` together with
+  `indexing:true`/`refreshing:true`. After the job reaches a terminal state (`job.status` is `succeeded` or `failed`),
+  the next read converges to `fresh` with `indexing:false`/`refreshing:false` (when the index is actually fresh).
+  Poll `job.status` for task completion rather than treating `state != "fresh"` as a manual-intervention signal.
 - **Readiness aggregation for panels**: `health.project_stats[]` entries and each `list_projects.projects[]` entry carry
   `state`, `indexing`, `last_indexed_commit`, `head_commit`, `changed_files`, `detection`, `index_format_version`,
   `notice` and (when a notice is needed) `index_notice`. `health` additionally exposes top-level `ready_projects`
@@ -612,6 +622,13 @@ multi-project / `auto_discover` mode each project's own database lives in `<modu
   `POST /v1/reindex` for a project that already has an active job returns that same job instead of starting a second
   one, and `index_status`/`/v1/status`/`/v1/overview` all report it. CLI processes (`--index`) are separate processes
   and their locks do not coordinate with either the job table or MCP indexing.
+- **Status consistency (3.4.1)**: `GET /v1/status`, `GET /v1/overview` and MCP `index_status`/`health`
+  answer from the same aligned snapshot, so `state`, `indexing`, `refreshing` and `job.status` cannot contradict each
+  other: while a refresh is still finishing (`job.status:"running"`), the project never reports `state:"fresh"`
+  (a would-be `fresh` snapshot is reported as `stale` with `detection:"indexing"` and `refreshing:true`), and once
+  the job reaches `succeeded` it reports `state:"fresh"` with `indexing:false`/`refreshing:false` when the index is
+  actually fresh. `POST /v1/refresh` therefore answers `already_running` for a still-finishing job rather than
+  duplicating it. See `doc/plugin-integration-3.4.1.md`.
 - `POST /v1/maintenance` uses the same `Indexer` maintenance lock: full `index()` (CLI or background) and explicit
   maintenance exclude each other; a full index that cannot get the lock fails fast with `ProjectBusyException`
   instead of waiting, while incremental indexing (`watch` events) is skipped with a warning. An unexpected failure
@@ -621,6 +638,13 @@ multi-project / `auto_discover` mode each project's own database lives in `<modu
 
 ### Maintenance and storage metrics
 
+- **SQLite write serialization and busy retry (3.4.1)**: the single SQLite connection is shared behind one
+  `ReentrantLock`. Statements obtained through `DatabaseManager.getConnection()` hold the lock from creation until
+  `close()`; `executeInTransaction` holds it for the whole transaction, rejects nested/re-entrant transactions, and
+  retries a `SQLITE_BUSY`/`SQLITE_LOCKED` failure (error code 5/6) after rolling back, up to 3 attempts with 100 ms/
+  200 ms backoff. Background reindex jobs that still fail with a busy error are re-run as a whole up to 3 times
+  (250 ms/500 ms backoff) while staying `running`, so transient contention no longer fails the job outright.
+  Non-busy errors are never swallowed; after retries are exhausted the job fails with the original error.
 - **After a full index/reindex** the `Indexer` runs `PRAGMA wal_checkpoint(TRUNCATE)` (best effort) through
   `MaintenanceCoordinator` and returns the receipt as `IndexResult.maintenance`. The MCP `reindex` job keeps it in
   `index_status.maintenance.last` (the job object's `maintenance` field also carries the receipt after success).

@@ -286,9 +286,13 @@ class StorageServiceTest {
         assertEquals(1, bindings.size());
         assertEquals("src/A.java", bindings.get(0).filePath());
         assertEquals(0, bindings.get(0).symbolId());
-        assertTrue(db.getConnection().prepareStatement(
-            "SELECT symbol_id FROM config_bindings WHERE config_key = 'app.unknown'")
-            .executeQuery().getObject(1) == null);
+        var conn = db.getConnection();
+        try (var stmt = conn.prepareStatement(
+                 "SELECT symbol_id FROM config_bindings WHERE config_key = 'app.unknown'");
+             var rs = stmt.executeQuery()) {
+            assertTrue(rs.next());
+            assertTrue(rs.getObject(1) == null);
+        }
     }
 
     @Test

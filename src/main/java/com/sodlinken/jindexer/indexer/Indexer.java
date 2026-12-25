@@ -216,12 +216,13 @@ public class Indexer {
 
             // 3. 删除已不存在的文件
             dbManager.executeInTransactionVoid(conn -> {
-                var stmt = conn.prepareStatement("SELECT file_path FROM file_meta");
-                var rs = stmt.executeQuery();
-                while (rs.next()) {
-                    String indexedPath = rs.getString("file_path");
-                    if (!currentFiles.contains(indexedPath)) {
-                        toDelete.add(indexedPath);
+                try (var stmt = conn.prepareStatement("SELECT file_path FROM file_meta");
+                     var rs = stmt.executeQuery()) {
+                    while (rs.next()) {
+                        String indexedPath = rs.getString("file_path");
+                        if (!currentFiles.contains(indexedPath)) {
+                            toDelete.add(indexedPath);
+                        }
                     }
                 }
                 return null;
@@ -1178,6 +1179,10 @@ public class Indexer {
                         return null;
                     });
                 } catch (Exception e) {
+                    if (DatabaseManager.isBusyError(e)) {
+                        // 忙锁不是可跳过的单文件错误：静默继续会让任务以“成功”收尾但索引缺文件，交给 job 级重试
+                        throw busyDuringIncremental(e);
+                    }
                     log.error("写入符号失败: {}", result.relativePath(), e);
                 }
             }
@@ -1188,6 +1193,9 @@ public class Indexer {
                         return null;
                     });
                 } catch (Exception e) {
+                    if (DatabaseManager.isBusyError(e)) {
+                        throw busyDuringIncremental(e);
+                    }
                     log.error("写入文件失败: {}", result.relativePath(), e);
                 }
             }
@@ -1218,6 +1226,9 @@ public class Indexer {
                     storage.upsertIndexMetadata(META_AST_USAGE_VERSION, AST_USAGE_VERSION);
                 }
             } catch (Exception e) {
+                if (DatabaseManager.isBusyError(e)) {
+                    throw busyDuringIncremental(e);
+                }
                 log.warn("更新索引时间戳失败", e);
             }
             // 注意：增量更新不执行 TRUNCATE checkpoint（文件监听/IDE 常驻连接下会频繁 busy），
@@ -1229,6 +1240,11 @@ public class Indexer {
             maintenanceLock.unlock();
         }
         return scopedCount;
+    }
+
+    /** 增量刷新中的 SQLite 忙锁不能仅记录日志后继续，否则会以“成功”收尾；转为运行时异常交给后台 job 重试。 */
+    private static RuntimeException busyDuringIncremental(Exception e) {
+        return new IllegalStateException("增量刷新遇到 SQLite 忙锁，需要重试: " + e.getMessage(), e);
     }
 
     /**

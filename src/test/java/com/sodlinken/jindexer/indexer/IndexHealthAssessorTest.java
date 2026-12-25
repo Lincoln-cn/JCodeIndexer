@@ -76,6 +76,30 @@ class IndexHealthAssessorTest {
     }
 
     @Test
+    void freshIndexAssessedAsIndexingIsDowngradedWithoutPollutingCache() throws Exception {
+        writeApp();
+        indexer.index();
+
+        Map<String, Object> fresh = assessor.assess(false);
+        assertEquals("fresh", fresh.get("state"), fresh.toString());
+        assertFalse(assessor.needsNotice(fresh));
+
+        // 即使底层元数据快照已被缓存为 fresh，索引进行中也不得向调用方报告 fresh
+        Map<String, Object> indexing = assessor.assess(true);
+        assertEquals(Boolean.TRUE, indexing.get("indexing"), indexing.toString());
+        assertEquals("stale", indexing.get("state"), indexing.toString());
+        assertEquals("indexing", indexing.get("detection"), indexing.toString());
+        assertTrue(assessor.needsNotice(indexing));
+        assertEquals("fresh", fresh.get("state"), "assess(true) 不得修改外部持有的快照或缓存中的底层快照");
+
+        // 只降级本次返回的副本：索引结束（indexing=false）时缓存中的真实新鲜度仍可直接复用，无需等待 TTL
+        Map<String, Object> afterIndexing = assessor.assess(false);
+        assertEquals("fresh", afterIndexing.get("state"), afterIndexing.toString());
+        assertEquals(Boolean.FALSE, afterIndexing.get("indexing"), afterIndexing.toString());
+        assertFalse(assessor.needsNotice(afterIndexing));
+    }
+
+    @Test
     void legacyIndexWithoutFormatVersionIsStale() throws Exception {
         writeApp();
         indexer.index();

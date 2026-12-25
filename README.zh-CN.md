@@ -470,6 +470,8 @@ auto_discover: true
 
 **策略感知刷新（3.4.0）**：HTTP 控制面新增 `POST /v1/refresh`（body 可选 `{"project":"<name>"}`，空 body = 默认项目）。这是给插件/面板后台轮询用的入口，调用方不再自己判断刷新模式，由核心评估新鲜度后返回 `status`：`accepted`（已提交后台任务，含 `mode` `incremental`/`full`、`decision` `incremental_refresh`/`full_rebuild`、`changed_files`、`job_id`、`job`）、`fresh`（`decision:"noop"`，不建任务）、`already_running`（复用已有任务或索引器正在运行）、`cooldown`（含 `retry_after_ms`）、`disabled`（`auto_refresh=false` 时 `decision:"auto_refresh_disabled"`）、`manual_attention_required`（`unknown`/`error`/`config_error` 需人工处理）。已受理任务 `trigger` 固定为 `control_refresh`，与入口 `auto_refresh` 共用 single-flight、冷却与增量优先规则；不会把非 fresh 索引无条件全量重建（强制重建仍走 `POST /v1/reindex` 或 MCP `reindex`）。`auto_refresh=false` 同时关闭入口调度与该策略刷新入口，显式控制面重建/维护不受影响。插件侧应移除自己的刷新决策与 `--no-auto-index-on-start` 硬编码，只调用本接口；启动策略由核心配置（`auto_index_on_start`/`auto_refresh`/文件监听）决定。
 
+**并发写与状态一致性（3.4.1）**：SQLite 单连接改为互斥访问——写事务全程独占连接、拒绝嵌套/重入；语句从创建到 `close()` 持有连接锁；事务遇 `SQLITE_BUSY`/`SQLITE_LOCKED` 回滚后按 100/200 ms 退避，最多尝试 3 次；后台索引任务仍遇忙锁时整体重跑至多 3 次（250/500 ms 退避，期间 `job.status` 保持 `running`），非忙锁错误不吞。状态侧，`index_status`、MCP `health`、`list_projects`、`GET /v1/status`、`GET /v1/overview` 与查询结果附带的 `index` 戳在后台索引/刷新进行中（`indexing`/`refreshing` 为 true 或 `job.status` 为 `queued`/`running`）绝不报告 `state:"fresh"`：收尾窗口（元数据已写完但任务尚未终态、此前健康度缓存为 `fresh`）统一返回 `state:"stale"`、`detection:"indexing"`，且 `indexing`/`refreshing` 与 `state` 来自同一份评估快照；任务进入 `succeeded`/`failed` 后下一次读取收敛为 `fresh` 且 `indexing:false`/`refreshing:false`（若索引确实新鲜）。调用方应以 `job.status` 终态判断任务完成，不要把 `stale` + `refreshing:true` 当作需要人工重建的信号。详见 [doc/plugin-integration-3.4.1.md](doc/plugin-integration-3.4.1.md)。
+
 ### 完整配置项说明
 
 | 配置项 | 类型 | 默认值 | 说明 |

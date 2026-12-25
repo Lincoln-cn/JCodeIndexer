@@ -15,6 +15,7 @@ import com.sodlinken.jindexer.model.*;
 import com.sodlinken.jindexer.parser.ConfigBindingExtractor;
 import com.sodlinken.jindexer.search.CodeSearchEngine;
 import com.sodlinken.jindexer.search.SearchProvider;
+import com.sodlinken.jindexer.storage.DatabaseManager;
 import com.sodlinken.jindexer.storage.StorageService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -49,6 +50,10 @@ public class McpServer {
     private final Map<String, ReindexJob> activeJobsByProject = new ConcurrentHashMap<>();
     /** 自动刷新冷却：同一项目两次自动调度尝试的最小间隔（毫秒）。 */
     static final long DEFAULT_AUTO_REFRESH_COOLDOWN_MS = 15_000L;
+    /** 后台任务因 SQLite 忙锁整体重跑的最大尝试次数（含首次）。 */
+    private static final int JOB_BUSY_MAX_ATTEMPTS = 3;
+    /** 后台任务忙锁重跑的基础退避毫秒数，按已失败次数线性递增。 */
+    private static final long JOB_BUSY_BACKOFF_MS = 250L;
     private final long autoRefreshCooldownMs;
     private final java.util.function.LongSupplier autoRefreshClock;
     private final Map<String, Long> autoRefreshLastAttemptAt = new ConcurrentHashMap<>();
@@ -3301,51 +3306,31 @@ public class McpServer {
         job.markRunning(incremental ? "incremental" : "starting");
         log.info("后台索引任务开始 job_id={} project={} trigger={} mode={}", job.jobId(), projectName, job.trigger(), job.mode());
         try {
-            if (incremental) {
-                int processed = ctx.indexer().incrementalRefresh(incrementalPaths == null ? List.of() : incrementalPaths);
-                IndexHealthAssessor successAssessor = healthAssessors.get(projectName);
-                if (successAssessor != null) successAssessor.invalidate();
-                if (processed == 0) {
-                    job.markFailed("增量刷新未处理任何文件（索引或维护进行中，变更文件可能已移出扫描范围）");
-                } else {
-                    int symbols = 0;
-                    try {
-                        symbols = ctx.storage().getProjectStats()[0];
-                    } catch (Exception ignore) {
-                        // 统计失败不影响任务成功
+            for (int attempt = 1; ; attempt++) {
+                try {
+                    executeReindexJob(job, ctx, progressToken, incrementalPaths, incremental);
+                    return;
+                } catch (Throwable e) {
+                    if (!DatabaseManager.isBusyError(e) || attempt >= JOB_BUSY_MAX_ATTEMPTS) {
+                        throw e;
                     }
-                    job.succeedIncremental(processed, symbols);
-                    log.info("后台增量刷新完成 job_id={} project={} files={} duration_ms={}",
-                        job.jobId(), projectName, processed, System.currentTimeMillis() - job.startedAt());
+                    // 写事务层已做过短退避重试；仍冒泡到这里的忙锁（例如长事务耗尽事务级重试，或自动提交写入
+                    // 等待 busy_timeout 后失败）由后台任务整体重跑。索引写入全部是幂等的，重跑会重新比对哈希。
+                    long delayMs = JOB_BUSY_BACKOFF_MS * attempt;
+                    log.warn("后台索引任务遇到 SQLite 忙锁，等待 {} ms 后重跑 job_id={} project={}（第 {}/{} 次）: {}",
+                            delayMs, job.jobId(), projectName, attempt, JOB_BUSY_MAX_ATTEMPTS, e.getMessage());
+                    IndexHealthAssessor retryAssessor = healthAssessors.get(projectName);
+                    if (retryAssessor != null) retryAssessor.invalidate();
+                    job.update("等待数据库写锁重试（第 " + (attempt + 1) + "/" + JOB_BUSY_MAX_ATTEMPTS + " 次）", 0, 0);
+                    try {
+                        Thread.sleep(delayMs);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        e.addSuppressed(interrupted);
+                        throw e;
+                    }
                 }
-                return;
             }
-            IndexResult result = ctx.indexer().index(new ProgressListener() {
-                @Override
-                public void onPhaseStart(String phase, int total) {
-                    job.update(phase, 0, total);
-                    sendProgressNotification(progressToken, projectName, phase, 0, total);
-                }
-                @Override
-                public void onProgress(String phase, int current, int total) {
-                    job.update(phase, current, total);
-                    sendProgressNotification(progressToken, projectName, phase, current, total);
-                }
-                @Override
-                public void onPhaseEnd(String phase) {
-                    // 阶段内的进度已由 onProgress 上报，这里不重复发送
-                }
-                @Override
-                public void onError(String message) {
-                    log.warn("后台索引项目 '{}' 报告错误: {}", projectName, message);
-                }
-            });
-            // 先让健康度缓存失效，再把任务标记为 succeeded，避免状态轮询在成功瞬间读到索引中的旧缓存快照。
-            IndexHealthAssessor successAssessor = healthAssessors.get(projectName);
-            if (successAssessor != null) successAssessor.invalidate();
-            job.succeed(result);
-            log.info("后台索引任务完成 job_id={} project={} files={} symbols={} duration_ms={}",
-                job.jobId(), projectName, result.totalFiles(), result.symbolCount(), System.currentTimeMillis() - job.startedAt());
         } catch (Throwable e) {
             String message = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
             log.error("后台索引任务失败 job_id={} project={}: {}", job.jobId(), projectName, message, e);
@@ -3357,6 +3342,59 @@ public class McpServer {
             IndexHealthAssessor assessor = healthAssessors.get(projectName);
             if (assessor != null) assessor.invalidate();
         }
+    }
+
+    /**
+     * 执行一次后台索引/增量刷新。全量与增量刷新写入均具备幂等性，允许忙锁时由调用方整体重跑。
+     */
+    private void executeReindexJob(ReindexJob job, ProjectContext ctx, String progressToken,
+                                   List<Path> incrementalPaths, boolean incremental) throws Exception {
+        String projectName = job.project();
+        if (incremental) {
+            int processed = ctx.indexer().incrementalRefresh(incrementalPaths == null ? List.of() : incrementalPaths);
+            IndexHealthAssessor successAssessor = healthAssessors.get(projectName);
+            if (successAssessor != null) successAssessor.invalidate();
+            if (processed == 0) {
+                job.markFailed("增量刷新未处理任何文件（索引或维护进行中，变更文件可能已移出扫描范围）");
+            } else {
+                int symbols = 0;
+                try {
+                    symbols = ctx.storage().getProjectStats()[0];
+                } catch (Exception ignore) {
+                    // 统计失败不影响任务成功
+                }
+                job.succeedIncremental(processed, symbols);
+                log.info("后台增量刷新完成 job_id={} project={} files={} duration_ms={}",
+                    job.jobId(), projectName, processed, System.currentTimeMillis() - job.startedAt());
+            }
+            return;
+        }
+        IndexResult result = ctx.indexer().index(new ProgressListener() {
+            @Override
+            public void onPhaseStart(String phase, int total) {
+                job.update(phase, 0, total);
+                sendProgressNotification(progressToken, projectName, phase, 0, total);
+            }
+            @Override
+            public void onProgress(String phase, int current, int total) {
+                job.update(phase, current, total);
+                sendProgressNotification(progressToken, projectName, phase, current, total);
+            }
+            @Override
+            public void onPhaseEnd(String phase) {
+                // 阶段内的进度已由 onProgress 上报，这里不重复发送
+            }
+            @Override
+            public void onError(String message) {
+                log.warn("后台索引项目 '{}' 报告错误: {}", projectName, message);
+            }
+        });
+        // 先让健康度缓存失效，再把任务标记为 succeeded，避免状态轮询在成功瞬间读到索引中的旧缓存快照。
+        IndexHealthAssessor successAssessor = healthAssessors.get(projectName);
+        if (successAssessor != null) successAssessor.invalidate();
+        job.succeed(result);
+        log.info("后台索引任务完成 job_id={} project={} files={} symbols={} duration_ms={}",
+            job.jobId(), projectName, result.totalFiles(), result.symbolCount(), System.currentTimeMillis() - job.startedAt());
     }
 
     private boolean isProjectIndexing(String projectName, ProjectContext ctx) {
@@ -3548,6 +3586,29 @@ public class McpServer {
             health = assessor.assess(false);
         }
 
+        // 先选任务，再把健康度与任务快照对齐：上面读完健康度之后，可能刚好有任务被提交（job 变 running），
+        // 或所选任务仍在运行而健康度是在它提交前算出的 fresh。此时以活动任务为准重评，宁可报告 stale+刷新中，
+        // 也不能返回 state=fresh 却 refreshing=false、job=running 的矛盾组合。
+        String requestedJobId = args.has("job_id") && !args.get("job_id").isJsonNull() ? args.get("job_id").getAsString() : null;
+        ReindexJob job = selectReindexJob(projectName, requestedJobId);
+        if (job != null && job.isActive()) {
+            if (assessor != null && (!indexing || "fresh".equals(health.get("state")))) {
+                indexing = true;
+                health = assessor.assess(true);
+            }
+        } else if (indexing && !isProjectIndexing(projectName, ctx)) {
+            // 任务已进入终态/被移除，但活动标记读取发生在终态之前：丢弃索引中快照，按当前真实状态复评。
+            indexing = false;
+            if (assessor != null) {
+                assessor.invalidate();
+                health = assessor.assess(false);
+            }
+        }
+        if (assessor != null) {
+            // state 与 refreshing 必须来自同一份健康度快照（assess 保证 indexing=true 时不返回 fresh）。
+            indexing = Boolean.TRUE.equals(health.get("indexing"));
+        }
+
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("project", projectName);
         out.put("last_indexed_at", lastIndexed);
@@ -3597,24 +3658,27 @@ public class McpServer {
             log.debug("读取项目 '{}' 维护状态失败: {}", projectName, e.getMessage());
         }
 
-        // 最近一次（或指定 job_id 对应的）后台索引任务
-        ReindexJob job = null;
-        String requestedJobId = args.has("job_id") && !args.get("job_id").isJsonNull() ? args.get("job_id").getAsString() : null;
-        if (requestedJobId != null && !requestedJobId.isBlank()) {
-            job = reindexJobs.get(requestedJobId);
-        } else {
-            for (ReindexJob candidate : reindexJobs.values()) {
-                if (candidate.project().equals(projectName)
-                    && (job == null || candidate.startedAt() > job.startedAt())) {
-                    job = candidate;
-                }
-            }
-        }
+        // 最近一次（或指定 job_id 对应的）后台索引任务（job 在健康度对齐前已选好）
         out.put("job", job == null ? null : job.toMap());
         if (requestedJobId != null && !requestedJobId.isBlank() && job == null) {
             out.put("job_error", "未找到 job_id: " + requestedJobId);
         }
         return out;
+    }
+
+    /** 选择指定 job_id 的任务；未指定时选择该项目 startedAt 最新的后台任务。 */
+    private ReindexJob selectReindexJob(String projectName, String requestedJobId) {
+        if (requestedJobId != null && !requestedJobId.isBlank()) {
+            return reindexJobs.get(requestedJobId);
+        }
+        ReindexJob job = null;
+        for (ReindexJob candidate : reindexJobs.values()) {
+            if (candidate.project().equals(projectName)
+                && (job == null || candidate.startedAt() > job.startedAt())) {
+                job = candidate;
+            }
+        }
+        return job;
     }
 
     private Map<String, Object> callSearchSymbols(JsonObject args) throws Exception {

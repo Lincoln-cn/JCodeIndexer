@@ -5,6 +5,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.4.1] - 2026-12-26
+
+### Fixed
+- **#11 并发写下的 SQLite 事务竞态**（`[SQLITE_BUSY] The database file is locked (cannot commit transaction - SQL statements in progress)`、后台 job 内 `[SQLITE_ERROR] SQL error or missing database (cannot start a transaction within a transaction)`）：
+  - 根因：整个进程共用 `DatabaseManager` 的**单个 JDBC Connection**。`StorageService` 等读/写入口直接 `getConnection()` 后在调用线程上执行语句，而 `Indexer` 的 `executeInTransaction` 只对事务入口加 `synchronized`，`commit()`/`rollback()` 不在连接互斥内。自动索引持事务期间，其他线程提交的语句或自动提交写入会落到同一连接上，导致 SQLite 报「提交时有语句在进行」；该事务失败后连接仍可能残留 `autoCommit=false`，下一次入口在未提交事务上再次 `setAutoCommit(false)` 即报「事务内不能开启事务」。并发触发（入口自动索引 + 控制面 `POST /v1/reindex` / watcher 增量刷新）即可复现。
+  - 修复（`DatabaseManager`）：引入 `ReentrantLock accessLock` 串行化单连接访问。`getConnection()` 返回受保护的 `Connection` 代理，语句从创建到 `close()` 持锁（`Statement.close()` 释放本线程持有的锁）；`executeInTransaction` 全程持锁执行 `setAutoCommit(false)`→ 动作 → `commit()`/`rollback()` → 恢复 `autoCommit(true)`，用 `transactionDepth` **显式拒绝嵌套/重入事务**（抛 `IllegalStateException`，不再依赖 SQLite 报错）；`checkpointWalTruncate`、`storageMetrics`、`close`、`initialize*` 同锁，避免维护/初始化与事务/语句交错。`executeInTransactionVoid` 复用同一实现。`rawConnection()` 仅供内部事务/维护逻辑使用。
+  - 忙锁恢复：`executeInTransaction` 仅在 `rollback` + 恢复 `autoCommit` 成功后、且仅对 SQLite 忙/锁错误（错误码 5/6、SQLState、错误消息、`nextException` 链）退避重试，共最多尝试 3 次（退避 100 ms / 200 ms）；非忙锁错误立即抛出，不吞异常。回滚/恢复自身失败时不再重试并保留原始异常，附加失败作为 suppressed。事务一旦提交成功即视为完成：此后恢复 `autoCommit` 失败直接抛出，绝不再整段重跑写动作。
+  - 后台任务：`McpServer.runReindexJob` 对整体因忙锁失败的执行最多重跑 3 次（250 ms / 500 ms 退避，期间 `job.status` 保持 `running`，`phase` 更新为等待数据库写锁重试）；重试耗尽或非忙锁错误才 `markFailed`，消息保留原始错误。`Indexer` 增量单文件/元数据写入遇忙锁错误改为向上抛出交由 job 重试，不再仅记 `log.error` 后当成功继续，避免索引静默漏文件；其他异常维持原有容错。
+  - 附带：`Indexer` 全量解析清理与 `StorageServiceTest` 中两处未关闭的 JDBC 语句改为 try-with-resources（受保护连接下语句未 `close()` 会永久占锁）。
+- **#12 `index_status` 收尾窗口状态不一致**（`state:"fresh"` 与 `indexing:true`/`refreshing:true`/`job.status:"running"` 同时出现）：
+  - 根因：`IndexHealthAssessor` 对健康度做约 3 秒 TTL 缓存，读取 `indexing` 参数只在缓存副本上覆写 `indexing`，不会因为后台仍在刷新而把缓存里的 `fresh` 降级；同时 `McpServer.callIndexStatus` 先按 `isProjectIndexing` 取健康度、再读 job，后台刷新在元数据写完但 job 尚未 `succeed` 的收尾窗口里 `isIndexing()==false` 而 job 仍 `running`，于是返回 `state:"fresh"` + `refreshing:true` + `job.status:"running"`。
+  - 修复：`IndexHealthAssessor.assess(indexing=true)` 对 `state=="fresh"` 的返回副本统一降级为 `state:"stale"`、`detection:"indexing"`，并把 `message` 更新为提示后台索引仍在运行、请等待任务结束后重新评估，不污染缓存；`McpServer.callIndexStatus` 先确定 job，再对齐健康度：活动 job 存在但 `indexing` 为假（或 health 仍为 fresh）时强制 `assess(true)`，活动标记消失而 job 仍活动时若 `isProjectIndexing()` 已为假则降回 `assess(false)`，并以 `health.indexing` 回写 `indexing`/`refreshing`，保证 `state`、`indexing`、`refreshing` 与 `job.status` 同向；job 进入 `succeeded` 后下一次读取收敛为 `fresh` + `indexing:false`/`refreshing:false`。查询结果的 `index` 戳、`health.project_stats[]`、`list_projects`、`/v1/status`、`/v1/overview` 均经同一 `assess(indexing)` 入口，因此一致。这是读模型的收尾窗口，不改变任务状态机：`job.status` 仍是任务完成的权威信号（`queued`/`running` → `succeeded`/`failed`）。
+
+### Tests
+- `DatabaseManagerTest` +5 用例（共 16）：`concurrentRawReadsAndWriteTransactionsAreSerialized`（并发原始读取/写入与显式写事务全部成功，最终行数完整）；`nestedTransactionIsRejectedAndOuterTransactionSurvives`（外层事务内嵌套 `executeInTransaction`/`executeInTransactionVoid` 被拒绝，行数不受影响）；`transientBusyLockIsRetriedUntilWriterReleases`（独立原生连接持写锁、`busy_timeout=100`，锁释放后写事务经退避重试成功提交）；`exhaustedBusyLockRollsBackAndConnectionRemainsUsable`（`busy_timeout=50` 持续占锁，重试耗尽后异常仍被分类为忙锁、连接恢复可用且无半成品行）；`isBusyErrorClassifiesSqliteBusyAndLockedOnly`（仅错误码 5/6、SQLState、消息或包装链命中忙锁才算，`SQLITE_ERROR` 与其他异常不算）。测试中用独立原生连接持有写锁复现真实 `SQLITE_BUSY`。
+- `IndexHealthAssessorTest` +1 用例（共 13）`freshIndexAssessedAsIndexingIsDowngradedWithoutPollutingCache`：`fresh` 索引在 `indexing=true` 时降级为 `stale`/`detection:"indexing"`，且后续 `assess(false)` 仍返回 `fresh`（外部快照与缓存均未被污染），活动标记消失后恢复 `fresh`。
+- `AutoRefreshMcpTest` +1 用例（共 11）`freshIndexWithActiveJobNeverReportsFreshAndConvergesAfterJobSucceeds`：先预热 `fresh` 健康度缓存，再注入一个 `running` 的假任务（模拟元数据已写完、任务尚未终态的收尾窗口）；断言 `index_status`、`controlStatus`、`controlOverview` 都返回 `stale` + `indexing/refreshing:true` + `job.status:"running"`；随后对任务调用 `succeedIncremental`（此时活动 job 表尚未清理），断言下一次 `index_status` 立即收敛为 `state:"fresh"`、`indexing:false`、`refreshing:false`、`job.status:"succeeded"`。
+- 全量 `mvn -o -q test`：**97 个测试类 / 735 个用例，0 失败、0 错误、0 跳过**（日志见发布记录；`target` 不提交）。
+
+### Changed
+- 只读语句/写事务的并发代价从「偶发 SQLite 竞态」变为「锁内排队」；读语句从创建到 `close()` 持锁，调用方必须关闭语句（`try (PreparedStatement ps = db.getConnection().prepareStatement(...))`），否则会阻塞其他线程。这与既有代码风格一致。
+- 后台 `reindex` / `refresh` job 在 SQLite 忙锁时会停留 `running` 并自动重试，耗时可能长于此前；调用方仍以 `job.status` 终态为准，无需因 `stale`+`refreshing:true` 重新提交（重复提交会复用同一任务）。
+
+### Compatibility
+- 索引格式、数据库 schema、MCP 工具清单（full 档 32/34、core 档 6 facade）与 `OutputShaper` 契约均不变；`GET /v1/status`、`/v1/overview`、`POST /v1/reindex`、`/v1/refresh` 的请求/响应结构不变，仅上述状态组合不再出现。
+- 插件对接说明见 `doc/plugin-integration-3.4.1.md`；插件侧无需改动代码，只需保持「轮询 `/v1/refresh`，以 `job.status` 终态为准」的推荐做法。
+
 ## [3.4.0] - 2026-12-25
 
 ### Added

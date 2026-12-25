@@ -353,6 +353,72 @@ class AutoRefreshMcpTest {
         assertTrue(controlJobs().isEmpty());
     }
 
+    /**
+     * #12 收尾窗口回归：健康度缓存已是 fresh 时，后台刷新任务（job.status=running）仍在进行，
+     * index_status / 控制面 status / overview 都不得返回 state=fresh；任务终态后必须收敛为
+     * state=fresh、indexing/refreshing=false、job.status=succeeded。
+     */
+    @Test
+    void freshIndexWithActiveJobNeverReportsFreshAndConvergesAfterJobSucceeds() throws Exception {
+        Config cfg = baseConfig(true);
+        writeApp("");
+        ensureDb(cfg);
+        indexNow(cfg);
+        startServer(cfg, 60_000L, () -> 10_000L);
+
+        // 先预热健康度缓存：此刻索引新鲜、无任务
+        JsonObject warm = tool("index_status", "{}");
+        assertEquals("fresh", warm.get("state").getAsString(), warm.toString());
+        assertFalse(warm.get("indexing").getAsBoolean(), warm.toString());
+        assertFalse(warm.get("refreshing").getAsBoolean(), warm.toString());
+        assertTrue(warm.get("job") == null || warm.get("job").isJsonNull(), warm.toString());
+
+        // 模拟真实收尾窗口：索引文件/元数据已写完（评估器会算出 fresh），但后台任务仍是 running
+        ReindexJob job = new ReindexJob("job-finish-window", projectName(), "control_refresh");
+        job.markRunning("indexing");
+        jobsMap().put(job.jobId(), job);
+        activeJobs().put(projectName(), job);
+        try {
+            JsonObject during = tool("index_status", "{}");
+            assertEquals("stale", during.get("state").getAsString(), "后台任务仍 running 时不能报告 fresh: " + during);
+            assertEquals("indexing", during.get("detection").getAsString(), during.toString());
+            assertTrue(during.get("indexing").getAsBoolean(), during.toString());
+            assertTrue(during.get("refreshing").getAsBoolean(), during.toString());
+            assertEquals("running", during.getAsJsonObject("job").get("status").getAsString(), during.toString());
+            assertEquals("stale", during.getAsJsonObject("health").get("state").getAsString(), during.toString());
+
+            // 本地控制面与 MCP 工具走同一状态入口，必须给出一致的组合
+            Map<String, Object> control = server.controlStatus(projectName(), null);
+            assertEquals("stale", control.get("state"), control.toString());
+            assertEquals(Boolean.TRUE, control.get("refreshing"), control.toString());
+            assertEquals("running", ((Map<?, ?>) control.get("job")).get("status"), control.toString());
+
+            Map<String, Object> overview = server.controlOverview();
+            Map<?, ?> overviewItem = (Map<?, ?>) ((List<?>) overview.get("projects")).get(0);
+            assertEquals("stale", overviewItem.get("state"), overviewItem.toString());
+            assertEquals(Boolean.TRUE, overviewItem.get("refreshing"), overviewItem.toString());
+            assertEquals("running", ((Map<?, ?>) overviewItem.get("job")).get("status"), overviewItem.toString());
+
+            // 任务刚置为 succeeded、activeJobsByProject 尚未来得及清理的瞬间：活动标记以 job.status 为准，
+            // 必须立即收敛，不能因为健康度缓存中是 fresh 而继续报告 refreshing=true。
+            job.succeedIncremental(1, 0);
+            JsonObject converged = tool("index_status", "{}");
+            assertEquals("fresh", converged.get("state").getAsString(), converged.toString());
+            assertFalse(converged.get("indexing").getAsBoolean(), converged.toString());
+            assertFalse(converged.get("refreshing").getAsBoolean(), converged.toString());
+            assertEquals("succeeded", converged.getAsJsonObject("job").get("status").getAsString(), converged.toString());
+        } finally {
+            activeJobs().remove(projectName(), job);
+            invalidateHealth();
+        }
+
+        JsonObject after = tool("index_status", "{}");
+        assertEquals("fresh", after.get("state").getAsString(), after.toString());
+        assertFalse(after.get("indexing").getAsBoolean(), after.toString());
+        assertFalse(after.get("refreshing").getAsBoolean(), after.toString());
+        assertEquals("succeeded", after.getAsJsonObject("job").get("status").getAsString(), after.toString());
+    }
+
     private String projectName() {
         return projectDir.getFileName().toString();
     }
