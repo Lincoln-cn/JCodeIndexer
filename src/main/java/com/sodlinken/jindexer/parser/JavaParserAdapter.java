@@ -112,7 +112,7 @@ public class JavaParserAdapter {
             // 提取类声明
             cu.findAll(ClassOrInterfaceDeclaration.class).forEach(clazz -> {
                 String className = clazz.getNameAsString();
-                String qualifiedName = packageName.isEmpty() ? className : packageName + "." + className;
+                String qualifiedName = typeQualifiedName(packageName, clazz);
 
                 // 提取继承信息
                 String superClass = clazz.getExtendedTypes().isEmpty()
@@ -213,7 +213,7 @@ public class JavaParserAdapter {
             // 提取 Record 声明
             cu.findAll(RecordDeclaration.class).forEach(record -> {
                 String recordName = record.getNameAsString();
-                String qualifiedName = packageName.isEmpty() ? recordName : packageName + "." + recordName;
+                String qualifiedName = typeQualifiedName(packageName, record);
 
                 // 提取 Record 实现的接口
                 List<String> recordInterfaces = record.getImplementedTypes().stream()
@@ -374,6 +374,29 @@ public class JavaParserAdapter {
 
         return new ParseResult(symbols, references, calls, annotations, errors,
             apiRoutes, beanDependencies, testMappings, annotationRefs, beanSources, cu, lines, symbolUsages);
+    }
+
+    /**
+     * 类型限定名：顶层类型为 pkg.Name；成员嵌套类型使用 JVM 二进制名 pkg.Outer$Inner
+     * （枚举内部类等亦然），这样 @Nested 测试的 test_class/selector 是可运行的
+     * Surefire 选择器，方法的 owner 也不会丢失外层类。局部类/方法内声明的类型没有
+     * 稳定的二进制名，保持旧的 pkg.Name 形式（仅沿纯类型声明祖先链拼接）。
+     */
+    private static String typeQualifiedName(String packageName, com.github.javaparser.ast.body.TypeDeclaration<?> type) {
+        java.util.List<String> names = new ArrayList<>();
+        names.add(type.getNameAsString());
+        com.github.javaparser.ast.Node cur = type.getParentNode().orElse(null);
+        while (cur != null && !(cur instanceof CompilationUnit)) {
+            if (cur instanceof com.github.javaparser.ast.body.TypeDeclaration<?> parent) {
+                names.add(0, parent.getNameAsString());
+                cur = parent.getParentNode().orElse(null);
+            } else {
+                // 局部类 / 匿名类 / switch 内声明等：退回旧的简单限定名
+                return packageName.isEmpty() ? type.getNameAsString() : packageName + "." + type.getNameAsString();
+            }
+        }
+        String binary = String.join("$", names);
+        return packageName.isEmpty() ? binary : packageName + "." + binary;
     }
 
     private String buildClassSignature(ClassOrInterfaceDeclaration clazz) {

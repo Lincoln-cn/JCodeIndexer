@@ -429,8 +429,7 @@ public class ImpactPathsAnalyzer {
         if (scope != null && !scope.isEmpty()) {
             String scopeSimple = lastSegment(scope);
             if ("this".equals(scopeSimple)) {
-                String owner = ownerQualified(from);
-                candidates = filterOwner(all, owner);
+                candidates = filterOwnerChain(all, ownerQualified(from));
             } else if ("super".equals(scopeSimple)) {
                 // 无法在不建类图时精确判定祖先：保守地按简单名全局候选处理
                 candidates = all;
@@ -474,10 +473,19 @@ public class ImpactPathsAnalyzer {
 
     /** from 所属类上名为 fieldName 的字段声明类型；没有该字段返回 null。 */
     private String fieldTypeOf(Graph g, String from, String fieldName) {
+        // 嵌套类（pkg.Outer$Inner）可直接访问外层类的字段：沿 enclosing class 链逐级查找。
         String owner = ownerQualified(from);
-        Map<String, String> fields = g.fieldsByOwner.get(owner);
-        if (fields == null) return null;
-        return fields.get(fieldName);
+        while (owner != null && !owner.isEmpty()) {
+            Map<String, String> fields = g.fieldsByOwner.get(owner);
+            if (fields != null) {
+                String type = fields.get(fieldName);
+                if (type != null) return type;
+            }
+            int dollar = owner.lastIndexOf('$');
+            if (dollar < 0) break;
+            owner = owner.substring(0, dollar);
+        }
+        return null;
     }
 
     /** 把字段类型文本规范为简单类型名（去掉泛型参数、数组与包前缀）。 */
@@ -509,6 +517,19 @@ public class ImpactPathsAnalyzer {
             if (owner.equals(ownerQualified(s.qualifiedName()))) out.add(s);
         }
         return out;
+    }
+
+    /** 先在本类找，再沿 enclosing class 链向外层类找（嵌套类里的 this.xxx() 可调用外层方法）。 */
+    private static List<Symbol> filterOwnerChain(List<Symbol> all, String owner) {
+        String cur = owner;
+        while (cur != null && !cur.isEmpty()) {
+            List<Symbol> out = filterOwner(all, cur);
+            if (!out.isEmpty()) return out;
+            int dollar = cur.lastIndexOf('$');
+            if (dollar < 0) break;
+            cur = cur.substring(0, dollar);
+        }
+        return List.of();
     }
 
     private static List<Symbol> filterByType(List<Symbol> all, String scope, String scopeSimple) {

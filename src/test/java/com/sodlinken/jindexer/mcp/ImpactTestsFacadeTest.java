@@ -196,6 +196,97 @@ class ImpactTestsFacadeTest {
                 @Test void usesBeta() { service.beta(); }
             }
             """);
+        // #39：@Nested 测试类使用外层 @InjectMocks 风格字段、两层嵌套使用内层自有字段
+        write("src/main/java/com/example/MonitoringController.java", """
+            package com.example;
+            public class MonitoringController {
+                public String getConfiguration() { return "cfg"; }
+                public String getMonitoringStatus() { return "ok"; }
+            }
+            """);
+        write("src/test/java/com/example/MonitoringControllerTest.java", """
+            package com.example;
+            import org.junit.jupiter.api.Nested;
+            import org.junit.jupiter.api.Test;
+            public class MonitoringControllerTest {
+                private MonitoringController controller = new MonitoringController();
+
+                @Nested
+                class GetConfigurationTests {
+                    @Test void returnsConfiguration() { controller.getConfiguration(); }
+                }
+
+                @Nested
+                class StatusTests {
+                    private MonitoringController inner = new MonitoringController();
+
+                    @Nested
+                    class DeepTests {
+                        @Test void status() { inner.getMonitoringStatus(); }
+                    }
+                }
+            }
+            """);
+
+        // #41：生命周期方法（外层/内层 @BeforeEach、@AfterEach、JUnit4 @Before、父类 @BeforeEach）
+        write("src/main/java/com/example/Billing.java", """
+            package com.example;
+            public class Billing {
+                public String audit() { return "a"; }
+                public String cleanup() { return "c"; }
+                public String innerSetup() { return "i"; }
+                public String baseSetup() { return "b"; }
+                public String charge() { return "x"; }
+            }
+            """);
+        write("src/test/java/com/example/BillingTest.java", """
+            package com.example;
+            import org.junit.jupiter.api.AfterEach;
+            import org.junit.jupiter.api.BeforeEach;
+            import org.junit.jupiter.api.Nested;
+            import org.junit.jupiter.api.Test;
+            public class BillingTest {
+                private Billing billing = new Billing();
+
+                @BeforeEach void setUp() { billing.audit(); }
+                @AfterEach void tearDown() { billing.cleanup(); }
+
+                @Test void charges() { billing.charge(); }
+                @Test void chargesAgain() { billing.charge(); }
+
+                @Nested
+                class InnerTests {
+                    @BeforeEach void innerSetUp() { billing.innerSetup(); }
+                    @Test void refunds() { billing.charge(); }
+                }
+            }
+            """);
+        write("src/test/java/com/example/LegacyBillingTest.java", """
+            package com.example;
+            import org.junit.Before;
+            import org.junit.Test;
+            public class LegacyBillingTest {
+                private Billing billing = new Billing();
+                @Before public void init() { billing.audit(); }
+                @Test public void legacyCharges() { billing.charge(); }
+            }
+            """);
+        write("src/test/java/com/example/AbstractBillingTest.java", """
+            package com.example;
+            import org.junit.jupiter.api.BeforeEach;
+            public abstract class AbstractBillingTest {
+                protected Billing billing = new Billing();
+                @BeforeEach void baseSetUp() { billing.baseSetup(); }
+            }
+            """);
+        write("src/test/java/com/example/ConcreteBillingTest.java", """
+            package com.example;
+            import org.junit.jupiter.api.Test;
+            public class ConcreteBillingTest extends AbstractBillingTest {
+                private Billing billing = new Billing();
+                @Test void concrete() { billing.charge(); }
+            }
+            """);
         server = startServer();
         awaitIndexed();
     }
@@ -554,6 +645,9 @@ class ImpactTestsFacadeTest {
         // 明确 files[]：整文件变更，alpha / delta 也算改动
         JsonObject all = tool("jcode_impact", "{\"mode\":\"tests\",\"files\":[\"src/main/java/com/example/AppService.java\"],\"depth\":3,\"limit\":50}");
         assertEquals(4, all.getAsJsonObject("counts").get("changes_total").getAsInt(), all.toString());
+        assertEquals(4, all.getAsJsonObject("counts").get("changes_analyzed").getAsInt(), all.toString());
+        assertEquals(4, all.getAsJsonArray("changes").size(), all.toString());
+        assertFalse(all.getAsJsonObject("counts").get("changes_truncated").getAsBoolean(), all.toString());
         Set<String> allSyms = new HashSet<>();
         for (JsonElement el : all.getAsJsonArray("changes")) allSyms.add(el.getAsJsonObject().get("symbol").getAsString());
         assertTrue(allSyms.contains("com.example.AppService.alpha"), all.toString());
@@ -566,12 +660,35 @@ class ImpactTestsFacadeTest {
         JsonObject tc = truncated.getAsJsonObject("counts");
         assertEquals(4, tc.get("changes_total").getAsInt(), truncated.toString());
         assertEquals(1, tc.get("changes_listed").getAsInt(), truncated.toString());
+        // #40：changes_analyzed 才是实际分析的符号数；状态计数只针对已分析集合
+        assertEquals(1, tc.get("changes_analyzed").getAsInt(), truncated.toString());
+        assertEquals(1, truncated.getAsJsonArray("changes").size(), truncated.toString());
+        assertEquals(1, truncated.getAsJsonObject("report").get("changes_analyzed").getAsInt(), truncated.toString());
+        assertEquals(4, truncated.getAsJsonObject("report").get("changes_total").getAsInt(), truncated.toString());
+        assertEquals(1, tc.get("covered_changes").getAsInt() + tc.get("weak_only_changes").getAsInt() + tc.get("uncovered_changes").getAsInt(),
+            "状态计数应等于已分析的变更数: " + truncated);
         assertTrue(tc.get("changes_truncated").getAsBoolean(), truncated.toString());
         assertEquals("changes_truncated", truncated.get("truncated_reason").getAsString(), truncated.toString());
         assertTrue(truncated.get("truncated").getAsBoolean(), truncated.toString());
         assertEquals("com.example.AppService.alpha", changeFor(truncated, "com.example.AppService.alpha").get("symbol").getAsString(), truncated.toString());
         assertTrue(truncated.getAsJsonArray("risks").toString().contains("max_changes"), truncated.toString());
-        assertTrue(truncated.get("answer").getAsString().contains("只列前 1 个"), truncated.toString());
+        String truncAnswer = truncated.get("answer").getAsString();
+        assertTrue(truncAnswer.contains("命中 4 个变更符号"), truncAnswer);
+        assertTrue(truncAnswer.contains("受 max_changes=1 上限仅分析前 1 个"), truncAnswer);
+        assertTrue(truncAnswer.contains("其余 3 个未纳入本次测试选择"), truncAnswer);
+        assertFalse(truncAnswer.contains("只列前"), "不应声称只列前 1 个（实际只分析了 1 个）: " + truncAnswer);
+        assertTrue(truncAnswer.contains("已分析集合的变更状态"), truncAnswer);
+
+        // 边界：max_changes=20（默认值）与 50（上限）都足以分析全部 4 个
+        JsonObject twenty = tool("jcode_impact", "{\"mode\":\"tests\",\"files\":[\"src/main/java/com/example/AppService.java\"],\"max_changes\":20,\"depth\":3,\"limit\":50}");
+        assertEquals(4, twenty.getAsJsonObject("counts").get("changes_analyzed").getAsInt(), twenty.toString());
+        assertEquals(4, twenty.getAsJsonObject("counts").get("changes_listed").getAsInt(), twenty.toString());
+        assertFalse(twenty.getAsJsonObject("counts").get("changes_truncated").getAsBoolean(), twenty.toString());
+        JsonObject fifty = tool("jcode_impact", "{\"mode\":\"tests\",\"files\":[\"src/main/java/com/example/AppService.java\"],\"max_changes\":50,\"depth\":3,\"limit\":50}");
+        assertEquals(4, fifty.getAsJsonObject("counts").get("changes_analyzed").getAsInt(), fifty.toString());
+        assertEquals(4, fifty.getAsJsonArray("changes").size(), fifty.toString());
+        assertFalse(fifty.getAsJsonObject("counts").get("changes_truncated").getAsBoolean(), fifty.toString());
+        assertTrue(fifty.get("answer").getAsString().contains("分析 4 个变更符号"), fifty.toString());
 
         // 两个提交之间比较
         git(projectDir, "add", "-A");
@@ -609,8 +726,10 @@ class ImpactTestsFacadeTest {
         assertTrue(page1.get("truncated").getAsBoolean(), page1.toString());
         assertEquals("limit", page1.get("truncated_reason").getAsString(), page1.toString());
         assertEquals("limit", page1.getAsJsonObject("report").get("stop_reason").getAsString(), page1.toString());
-        assertTrue(page1.get("next").isJsonPrimitive(), "应返回 next.cursor: " + page1);
-        String cursor = page1.get("next").getAsString();
+        assertTrue(page1.get("next").isJsonObject(), "应返回 next 对象（含 cursor）: " + page1);
+        JsonObject next1 = page1.getAsJsonObject("next");
+        assertTrue(next1.has("cursor") && next1.get("cursor").isJsonPrimitive(), "应返回 next.cursor: " + page1);
+        String cursor = next1.get("cursor").getAsString();
         Set<String> firstTests = new HashSet<>();
         for (JsonElement el : page1.getAsJsonArray("tests")) firstTests.add(el.getAsJsonObject().get("test").getAsString());
 
@@ -641,12 +760,29 @@ class ImpactTestsFacadeTest {
         assertEquals("limit", summary.get("truncated_reason").getAsString(), summary.toString());
         assertFalse(summary.get("expanded").getAsBoolean(), summary.toString());
         assertTrue(summary.get("detail_omitted").getAsBoolean(), summary.toString());
-        assertTrue(summary.get("next").isJsonPrimitive(), summary.toString());
+        assertTrue(summary.get("next").isJsonObject() && summary.getAsJsonObject("next").get("cursor").isJsonPrimitive(),
+            "summary_only 也应返回 next.cursor 对象: " + summary);
         String summaryAnswer = summary.get("answer").getAsString();
         assertFalse(summaryAnswer.contains("本页返回"), "summary_only 不应声称本页返回明细: " + summaryAnswer);
         assertTrue(summaryAnswer.contains("摘要模式"), summaryAnswer);
         assertTrue(summaryAnswer.contains("counts.returned=0"), summaryAnswer);
-        JsonObject expanded = tool("jcode_impact", "{\"mode\":\"tests\",\"name\":\"com.example.Chain.d\",\"limit\":2,\"depth\":4,\"cursor\":\"" + summary.get("next").getAsString() + "\"}");
+        // #42：summary_only 不返回 report/suggested_commands，answer 不得让模型直接去查看未返回字段
+        assertFalse(summaryAnswer.contains("请查看 risks 与 report"), summaryAnswer);
+        assertTrue(summaryAnswer.contains("去掉 summary_only 后可查看 report 与 tests 明细"), summaryAnswer);
+        assertTrue(summaryAnswer.contains("预计建议命令"), summaryAnswer);
+        assertTrue(summaryAnswer.contains("摘要模式不返回"), summaryAnswer);
+        assertTrue(summaryAnswer.contains("去掉 summary_only 后查看 suggested_commands"), summaryAnswer);
+        assertFalse(summaryAnswer.contains("建议命令 1 条（仅建议，未执行）"), summaryAnswer);
+
+        // #42：未截断的 summary_only 也不得引用未返回的 report
+        JsonObject summaryFull = tool("jcode_impact", "{\"mode\":\"tests\",\"name\":\"com.example.Chain.d\",\"depth\":4,\"limit\":50,\"summary_only\":true}");
+        String fullAnswer = summaryFull.get("answer").getAsString();
+        assertFalse(fullAnswer.contains("report"), fullAnswer);
+        assertFalse(summaryFull.has("report"), summaryFull.toString());
+        assertTrue(fullAnswer.contains("摘要模式（summary_only=true）不返回 tests 明细"), fullAnswer);
+        assertFalse(fullAnswer.contains("本页返回"), fullAnswer);
+
+        JsonObject expanded = tool("jcode_impact", "{\"mode\":\"tests\",\"name\":\"com.example.Chain.d\",\"limit\":2,\"depth\":4,\"cursor\":\"" + summary.getAsJsonObject("next").get("cursor").getAsString() + "\"}");
         assertEquals(2, expanded.getAsJsonArray("tests").size(), expanded.toString());
         assertEquals(2, expanded.getAsJsonObject("counts").get("returned").getAsInt(), expanded.toString());
         assertTrue(expanded.get("answer").getAsString().contains("本页返回 2 条"), expanded.toString());
@@ -677,5 +813,123 @@ class ImpactTestsFacadeTest {
         for (String token : new String[]{"files", "head", "max_changes", "tests", "weak_candidates", "suggested_commands", "class_name"}) {
             assertTrue(schema.contains(token), "schema 应包含 " + token + ": " + schema);
         }
+    }
+
+    @Test
+    void nestedTestsUseRunnableBinaryNamesAndResolveEnclosingFields() throws Exception {
+        // #39：@Nested 里的 @Test 用外层 @InjectMocks 风格字段调用被测方法
+        JsonObject r = tool("jcode_impact", "{\"mode\":\"tests\",\"name\":\"com.example.MonitoringController.getConfiguration\",\"depth\":3,\"limit\":50}");
+        assertEquals(1, r.getAsJsonObject("counts").get("tests_total").getAsInt(), r.toString());
+        JsonObject t = testFor(r, "com.example.MonitoringControllerTest$GetConfigurationTests.returnsConfiguration");
+        assertNotNull(t, r.toString());
+        assertEquals("com.example.MonitoringControllerTest$GetConfigurationTests", t.get("test_class").getAsString(), t.toString());
+        assertEquals("returnsConfiguration", t.get("method").getAsString(), t.toString());
+        assertEquals("com.example.MonitoringControllerTest$GetConfigurationTests#returnsConfiguration", t.get("selector").getAsString(), t.toString());
+        assertEquals("direct", t.get("bucket").getAsString(), t.toString());
+        assertEquals("inferred", t.get("confidence").getAsString(), t.toString());
+        assertEquals(1, t.get("depth").getAsInt(), t.toString());
+        JsonObject cover = t.getAsJsonArray("covers").get(0).getAsJsonObject();
+        assertEquals("com.example.MonitoringController.getConfiguration", cover.get("changed_symbol").getAsString(), cover.toString());
+        JsonObject edge = cover.getAsJsonArray("edges").get(0).getAsJsonObject();
+        assertEquals("com.example.MonitoringControllerTest$GetConfigurationTests.returnsConfiguration", edge.get("from").getAsString(), edge.toString());
+        assertEquals("com.example.MonitoringController.getConfiguration", edge.get("to").getAsString(), edge.toString());
+        assertEquals("direct_call", edge.get("kind").getAsString(), edge.toString());
+        assertEquals("inferred", edge.get("confidence").getAsString(), edge.toString());
+        assertEquals("src/test/java/com/example/MonitoringControllerTest.java", edge.get("file").getAsString(), edge.toString());
+        assertTrue(edge.get("line").getAsInt() > 0, edge.toString());
+        assertEquals("covered", changeFor(r, "com.example.MonitoringController.getConfiguration").get("status").getAsString(), r.toString());
+        assertFalse(r.getAsJsonArray("suggested_commands").isEmpty(), r.toString());
+        String command = r.getAsJsonArray("suggested_commands").get(0).getAsJsonObject().get("command").getAsString();
+        assertTrue(command.contains("MonitoringControllerTest$GetConfigurationTests#returnsConfiguration"), command);
+
+        // 两层 @Nested 且使用内层（直接外层）自有字段
+        JsonObject deep = tool("jcode_impact", "{\"mode\":\"tests\",\"name\":\"com.example.MonitoringController.getMonitoringStatus\",\"depth\":3,\"limit\":50}");
+        JsonObject dt = testFor(deep, "com.example.MonitoringControllerTest$StatusTests$DeepTests.status");
+        assertNotNull(dt, deep.toString());
+        assertEquals("com.example.MonitoringControllerTest$StatusTests$DeepTests", dt.get("test_class").getAsString(), dt.toString());
+        assertEquals("com.example.MonitoringControllerTest$StatusTests$DeepTests#status", dt.get("selector").getAsString(), dt.toString());
+        assertEquals("inferred", dt.get("confidence").getAsString(), dt.toString());
+        assertEquals("covered", changeFor(deep, "com.example.MonitoringController.getMonitoringStatus").get("status").getAsString(), deep.toString());
+        assertEquals(0, deep.getAsJsonObject("counts").get("weak_only_changes").getAsInt(), deep.toString());
+    }
+
+    @Test
+    void lifecycleMethodsCoverTheirTestClassesAsStrongCoverage() throws Exception {
+        // #41：改动 JUnit 生命周期方法本身（@BeforeEach/@AfterEach/@Before/父类 @BeforeEach）时，归属测试类的 @Test 是强关联
+        JsonObject before = tool("jcode_impact", "{\"mode\":\"tests\",\"name\":\"com.example.BillingTest.setUp\",\"depth\":2,\"limit\":50}");
+        JsonObject bc = before.getAsJsonObject("counts");
+        assertEquals(3, bc.get("tests_total").getAsInt(), before.toString());
+        assertEquals(0, bc.get("weak_only_changes").getAsInt(), before.toString());
+        assertEquals(0, bc.get("uncovered_changes").getAsInt(), before.toString());
+        assertEquals("covered", changeFor(before, "com.example.BillingTest.setUp").get("status").getAsString(), before.toString());
+        assertEquals(3, changeFor(before, "com.example.BillingTest.setUp").get("covered_by_tests").getAsInt(), before.toString());
+        JsonObject charges = testFor(before, "com.example.BillingTest.charges");
+        assertNotNull(charges, before.toString());
+        assertNotNull(testFor(before, "com.example.BillingTest.chargesAgain"), before.toString());
+        assertNotNull(testFor(before, "com.example.BillingTest$InnerTests.refunds"), before.toString());
+        assertEquals("direct", charges.get("bucket").getAsString(), charges.toString());
+        assertEquals("exact", charges.get("confidence").getAsString(), charges.toString());
+        assertEquals(0, charges.get("depth").getAsInt(), charges.toString());
+        JsonObject cover = null;
+        for (JsonElement el : charges.getAsJsonArray("covers")) {
+            if ("com.example.BillingTest.setUp".equals(el.getAsJsonObject().get("changed_symbol").getAsString())) cover = el.getAsJsonObject();
+        }
+        assertNotNull(cover, charges.toString());
+        String reason = cover.get("reason").getAsString();
+        assertTrue(reason.contains("lifecycle:@BeforeEach"), cover.toString());
+        assertTrue(reason.contains("com.example.BillingTest.setUp"), cover.toString());
+        JsonObject le = cover.getAsJsonArray("edges").get(0).getAsJsonObject();
+        assertEquals("com.example.BillingTest.charges", le.get("from").getAsString(), le.toString());
+        assertEquals("com.example.BillingTest.setUp", le.get("to").getAsString(), le.toString());
+        assertEquals("lifecycle", le.get("kind").getAsString(), le.toString());
+        assertEquals("exact", le.get("confidence").getAsString(), le.toString());
+        assertEquals("src/test/java/com/example/BillingTest.java", le.get("file").getAsString(), le.toString());
+        assertTrue(le.get("line").getAsInt() > 0, le.toString());
+        assertFalse(before.getAsJsonArray("suggested_commands").isEmpty(), before.toString());
+        assertEquals(3, before.getAsJsonArray("suggested_commands").get(0).getAsJsonObject().get("covers_tests").getAsInt(), before.toString());
+        String cmd = before.getAsJsonArray("suggested_commands").get(0).getAsJsonObject().get("command").getAsString();
+        assertTrue(cmd.contains("com.example.BillingTest#charges+chargesAgain"), cmd);
+        assertTrue(cmd.contains("com.example.BillingTest$InnerTests#refunds"), cmd);
+        assertTrue(before.get("answer").getAsString().contains("强关联测试 3 个"), before.toString());
+
+        // 外层 @AfterEach → 所属类及其 @Nested 的 @Test
+        JsonObject after = tool("jcode_impact", "{\"mode\":\"tests\",\"name\":\"com.example.BillingTest.tearDown\",\"depth\":2,\"limit\":50}");
+        assertEquals(3, after.getAsJsonObject("counts").get("tests_total").getAsInt(), after.toString());
+        JsonObject ac = testFor(after, "com.example.BillingTest$InnerTests.refunds");
+        assertNotNull(ac, after.toString());
+        assertTrue(ac.getAsJsonArray("covers").get(0).getAsJsonObject().get("reason").getAsString().contains("lifecycle:@AfterEach"), ac.toString());
+        assertEquals("covered", changeFor(after, "com.example.BillingTest.tearDown").get("status").getAsString(), after.toString());
+
+        // 内层 @BeforeEach 只覆盖内层 @Test
+        JsonObject inner = tool("jcode_impact", "{\"mode\":\"tests\",\"name\":\"com.example.BillingTest$InnerTests.innerSetUp\",\"depth\":2,\"limit\":50}");
+        assertEquals(1, inner.getAsJsonObject("counts").get("tests_total").getAsInt(), inner.toString());
+        assertNotNull(testFor(inner, "com.example.BillingTest$InnerTests.refunds"), inner.toString());
+        assertTrue(inner.get("answer").getAsString().contains("强关联测试 1 个"), inner.toString());
+        assertEquals("covered", changeFor(inner, "com.example.BillingTest$InnerTests.innerSetUp").get("status").getAsString(), inner.toString());
+
+        // 父类 @BeforeEach → 覆盖继承它的子类 @Test
+        JsonObject base = tool("jcode_impact", "{\"mode\":\"tests\",\"name\":\"com.example.AbstractBillingTest.baseSetUp\",\"depth\":2,\"limit\":50}");
+        assertEquals(1, base.getAsJsonObject("counts").get("tests_total").getAsInt(), base.toString());
+        JsonObject bt = testFor(base, "com.example.ConcreteBillingTest.concrete");
+        assertNotNull(bt, base.toString());
+        assertTrue(bt.getAsJsonArray("covers").get(0).getAsJsonObject().get("reason").getAsString().contains("lifecycle:@BeforeEach"), bt.toString());
+        assertEquals("covered", changeFor(base, "com.example.AbstractBillingTest.baseSetUp").get("status").getAsString(), base.toString());
+
+        // JUnit 4 @Before 同样计入所属类的 JUnit 4 测试
+        JsonObject legacy = tool("jcode_impact", "{\"mode\":\"tests\",\"name\":\"com.example.LegacyBillingTest.init\",\"depth\":2,\"limit\":50}");
+        assertEquals(1, legacy.getAsJsonObject("counts").get("tests_total").getAsInt(), legacy.toString());
+        JsonObject lt = testFor(legacy, "com.example.LegacyBillingTest.legacyCharges");
+        assertNotNull(lt, legacy.toString());
+        assertTrue(lt.getAsJsonArray("covers").get(0).getAsJsonObject().get("reason").getAsString().contains("lifecycle:@Before"), lt.toString());
+        assertEquals("covered", changeFor(legacy, "com.example.LegacyBillingTest.init").get("status").getAsString(), legacy.toString());
+
+        // 普通测试方法调用仍按调用图覆盖（未被生命周期逻辑打乱）
+        JsonObject charge = tool("jcode_impact", "{\"mode\":\"tests\",\"name\":\"com.example.Billing.charge\",\"depth\":2,\"limit\":50}");
+        assertEquals(5, charge.getAsJsonObject("counts").get("tests_total").getAsInt(), charge.toString());
+        JsonObject ct = testFor(charge, "com.example.BillingTest.charges");
+        assertNotNull(ct, charge.toString());
+        assertEquals("direct", ct.get("bucket").getAsString(), ct.toString());
+        assertTrue(ct.get("confidence").getAsString().equals("inferred") || ct.get("confidence").getAsString().equals("exact"), ct.toString());
+        assertTrue(charge.get("answer").getAsString().contains("强关联测试 5 个"), charge.toString());
     }
 }

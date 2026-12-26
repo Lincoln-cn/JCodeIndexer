@@ -425,8 +425,11 @@ class ImpactPathsFacadeTest {
         assertTrue(page1.getAsJsonObject("report").get("has_more").getAsBoolean(), page1.toString());
         assertTrue(page1.get("truncated").getAsBoolean(), page1.toString());
         assertEquals("limit", page1.get("truncated_reason").getAsString(), page1.toString());
-        assertTrue(page1.get("next").isJsonPrimitive(), "应返回 next.cursor: " + page1);
-        String cursor = page1.get("next").getAsString();
+        // #38：next 与 references/config/checks 等 facade 一致，是 {"cursor": "..."} 对象
+        assertTrue(page1.get("next").isJsonObject(), "应返回 next 对象（含 cursor）: " + page1);
+        JsonObject next1 = page1.getAsJsonObject("next");
+        assertTrue(next1.has("cursor") && next1.get("cursor").isJsonPrimitive(), "应返回 next.cursor: " + page1);
+        String cursor = next1.get("cursor").getAsString();
         Set<String> firstSymbols = new HashSet<>();
         for (JsonElement el : page1.getAsJsonArray("paths")) firstSymbols.add(el.getAsJsonObject().get("symbol").getAsString());
 
@@ -452,13 +455,13 @@ class ImpactPathsFacadeTest {
         assertEquals(0, summary.getAsJsonObject("counts").get("paths_returned").getAsInt(), summary.toString());
         assertEquals(7, summary.getAsJsonObject("counts").get("paths_total").getAsInt(), summary.toString());
         assertFalse(summary.get("expanded").getAsBoolean(), summary.toString());
-        assertTrue(summary.get("next").isJsonPrimitive(), summary.toString());
+        assertTrue(summary.get("next").isJsonObject() && summary.getAsJsonObject("next").get("cursor").isJsonPrimitive(), summary.toString());
         // #35：摘要模式的 answer 不得与 counts.returned/paths_returned=0 自相矛盾
         String summaryAnswer = summary.get("answer").getAsString();
         assertFalse(summaryAnswer.contains("本页返回"), "summary_only 不应声称本页返回明细: " + summaryAnswer);
         assertTrue(summaryAnswer.contains("摘要模式"), summaryAnswer);
         assertTrue(summaryAnswer.contains("counts.returned=0"), summaryAnswer);
-        JsonObject expanded = tool("jcode_impact", "{\"mode\":\"paths\",\"name\":\"com.example.Fan.target\",\"direction\":\"callers\",\"depth\":1,\"summary_only\":false,\"cursor\":\"" + summary.get("next").getAsString() + "\"}");
+        JsonObject expanded = tool("jcode_impact", "{\"mode\":\"paths\",\"name\":\"com.example.Fan.target\",\"direction\":\"callers\",\"depth\":1,\"summary_only\":false,\"cursor\":\"" + summary.getAsJsonObject("next").get("cursor").getAsString() + "\"}");
         // summary_only 默认 limit=5，next 指向 offset=5，展开后只返回剩余 2 条
         assertEquals(2, expanded.getAsJsonArray("paths").size(), expanded.toString());
         assertEquals(2, expanded.getAsJsonObject("counts").get("returned").getAsInt(), expanded.toString());
@@ -475,8 +478,8 @@ class ImpactPathsFacadeTest {
         assertEquals("limit", summarySmall.get("truncated_reason").getAsString(), summarySmall.toString());
         assertFalse(summarySmall.get("answer").getAsString().contains("本页返回"), summarySmall.toString());
         assertFalse(summarySmall.has("paths"), summarySmall.toString());
-        assertTrue(summarySmall.get("next").isJsonPrimitive(), summarySmall.toString());
-        JsonObject smallExpanded = tool("jcode_impact", "{\"mode\":\"paths\",\"name\":\"com.example.Fan.target\",\"direction\":\"callers\",\"depth\":1,\"limit\":2,\"cursor\":\"" + summarySmall.get("next").getAsString() + "\"}");
+        assertTrue(summarySmall.get("next").isJsonObject() && summarySmall.getAsJsonObject("next").get("cursor").isJsonPrimitive(), summarySmall.toString());
+        JsonObject smallExpanded = tool("jcode_impact", "{\"mode\":\"paths\",\"name\":\"com.example.Fan.target\",\"direction\":\"callers\",\"depth\":1,\"limit\":2,\"cursor\":\"" + summarySmall.getAsJsonObject("next").get("cursor").getAsString() + "\"}");
         assertEquals(2, smallExpanded.getAsJsonArray("paths").size(), smallExpanded.toString());
         assertEquals(2, smallExpanded.getAsJsonObject("counts").get("returned").getAsInt(), smallExpanded.toString());
         assertTrue(smallExpanded.get("answer").getAsString().contains("本页返回 2 条"), smallExpanded.toString());
@@ -515,6 +518,6 @@ class ImpactPathsFacadeTest {
         assertEquals("byte_budget", r.get("truncated_reason").getAsString(), r.toString());
         assertEquals("byte_budget", r.getAsJsonObject("report").get("stop_reason").getAsString(), r.toString());
         assertTrue(r.get("answer").getAsString().contains("节点预算"), r.toString());
-        assertTrue(r.get("next").isJsonPrimitive(), r.toString());
+        assertTrue(r.get("next").isJsonObject() && r.getAsJsonObject("next").get("cursor").isJsonPrimitive(), r.toString());
     }
 }

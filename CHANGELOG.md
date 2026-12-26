@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.8.1] - 2026-12-26
+
+### Fixed
+- **`jcode_impact` 的 `next` 改为统一对象（[#38](https://github.com/Lincoln-cn/JCodeIndexer/issues/38)）**：`tests` / `paths` 还有下一页时返回 `{"cursor":"…"}`、无下一页为 `null`，与其他 facade 及文档一致（3.8.0 曾返回裸字符串）；cursor 编码与查询哈希不变。
+- **`tests` / `paths` 摘要模式文案不再指向未返回字段（[#42](https://github.com/Lincoln-cn/JCodeIndexer/issues/42)）**：`summary_only:true` 时 `answer` 不再提示“请查看 report / suggested_commands”；建议命令写作“预计建议命令 N 条（摘要模式不返回，去掉 summary_only 后查看 suggested_commands；仅建议，未执行）”，截断时提示“请查看 risks；去掉 summary_only 后可查看 report 与 tests 明细”；`paths` 摘要引用 `unresolved` 时同样提示去掉 `summary_only` 后查看；弱候选只说明数量，不再指向未返回的 `weak_candidates`。
+- **`max_changes` 截断计数与文案拆分（[#40](https://github.com/Lincoln-cn/JCodeIndexer/issues/40)）**：`answer` 区分“命中 N 个变更符号”与“受 `max_changes=M` 上限仅分析前 M 个（方法…、字段…、类…），其余 N-M 个未纳入本次测试选择（提高 max_changes，上限 50，可纳入剩余变更）”；`counts` 与 `report` 新增 `changes_analyzed`（实际分析数，等于 `changes[]` 条数，≤`max_changes`）；`covered_changes + weak_only_changes + uncovered_changes == changes_analyzed`，截断时状态统计标注“已分析集合的变更状态”；`max_changes` 参数说明明确其为分析截止范围而非仅显示上限。
+- **生命周期方法变更映射到归属类强关联测试（[#41](https://github.com/Lincoln-cn/JCodeIndexer/issues/41)）**：改动符号本身是 `@BeforeEach`/`@AfterEach`/`@BeforeAll`/`@AfterAll`（JUnit 4 `@Before`/`@After`/`@BeforeClass`/`@AfterClass`）时，其归属测试类（同一个类、`owner$` 前缀的 `@Nested` 后代类，或继承该类的子类）内识别到的 `@Test` 方法计入 `tests[]`：`bucket:"direct"`、`confidence:"exact"`、`depth:0`，`covers[].reason` 形如 `lifecycle:@BeforeEach <生命周期方法限定名> (<file>:<line>) → test <测试方法限定名> (<file>:<line>)`，`edges[]` 为单条 `{from: 测试方法限定名, to: 改动符号, kind:"lifecycle", confidence:"exact", file, line}`（`file`/`line` 为生命周期方法声明位置）；`changes[].status` 为 `covered` 并正常给出 `suggested_commands[]`。字段/类级改动仍不进调用图。
+- **`@Nested` 测试命名与外层字段解析（[#39](https://github.com/Lincoln-cn/JCodeIndexer/issues/39)）**：成员嵌套类型改用 JVM 二进制名 `pkg.Outer$Inner`（局部类等无稳定二进制名者保持旧形式），`@Nested` 测试的 `test`/`test_class`/`selector` 可直接作为 Maven/Surefire/Gradle 选择器；嵌套类中的 `this`/`this.x()` 及外层字段访问沿 enclosing class 链解析字段类型，得到 `inferred` 强关联边而不再退化为 `name_only`；`this.foo()` 同类补全也沿外层类链查找。索引格式 `INDEX_FORMAT_VERSION` 由 `4` 升为 `5`，旧索引需要完整重建一次。
+
+### Tests
+- 新增 `ImpactTestsFacadeTest` 用例 `nestedTestsUseRunnableBinaryNamesAndResolveEnclosingFields`、`lifecycleMethodsCoverTheirTestClassesAsStrongCoverage`；更新 `next.cursor` 对象与 `changes_analyzed` 相关断言；全量 **772** 个测试通过（JDK 21，离线 `mvn -o test`）。
+
 ## [3.8.0] - 2026-12-26
 
 ### Added

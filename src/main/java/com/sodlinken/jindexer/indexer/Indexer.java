@@ -40,9 +40,12 @@ public class Indexer {
     /**
      * 当前索引格式版本。2 表示包含 last_indexed_commit、config_bindings（@ConfigurationProperties/@Value/
      * Environment 读取点）与方法引用调用边等数据；3 表示同时记录扫描范围指纹（scope_fingerprint）并按该范围清理
-     * 索引（不在范围内或不支持的文件类型不会被索引）。旧版本建立的索引缺少这些数据，需要完整重建一次。
+     * 索引（不在范围内或不支持的文件类型不会被索引）；5 表示嵌套类型改用 JVM 二进制名
+     * （pkg.Outer$Inner）作为限定名，@Nested 测试的 test_class/selector 可直接作为
+     * Surefire 选择器，方法/字段/注解/调用边的 owner 也保留外层类。旧版本建立的索引缺少
+     * 这些数据，需要完整重建一次。
      */
-    public static final String INDEX_FORMAT_VERSION = "4";
+    public static final String INDEX_FORMAT_VERSION = "5";
 
     /**
      * index_metadata 中记录 AST 用法数据版本（symbol_usages）的键。

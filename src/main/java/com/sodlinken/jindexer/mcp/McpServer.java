@@ -4717,7 +4717,7 @@ public class McpServer {
         JsonArray out = new JsonArray();
 
         Map<String, Object> impact = new LinkedHashMap<>();
-        fpPut(impact, "mode", "string", "references（默认，引用）| implementations（实现类）| overrides（重写）| tests（最小测试选择：只认 name/files[]/base/head；按调用图为每个变更符号给出强关联测试 tests[]（direct/transitive、confidence、逐跳 edges）、弱候选 weak_candidates[]、逐符号状态 changes[] 与建议命令 suggested_commands（仅建议，不执行）；无关联测试时明确声明，不能据此跳过测试）| precheck（改动前一次返回 references+implementations+related_tests 摘要、风险、验证命令与下钻建议；其中 related_tests 仅是类名弱映射）| changes（按 git 变更范围自动聚焦变更符号并逐个做 precheck 摘要）| paths（传递影响：多跳调用链，每跳带 kind/confidence/file:line，direction=callers|callees|both，depth 默认 3 上限 5）", "references");
+        fpPut(impact, "mode", "string", "references（默认，引用）| implementations（实现类）| overrides（重写）| tests（最小测试选择：只认 name/files[]/base/head；按调用图为每个变更符号给出强关联测试 tests[]（direct/transitive、confidence、逐跳 edges）、弱候选 weak_candidates[]、逐符号状态 changes[] 与建议命令 suggested_commands（仅建议，不执行）；无关联测试时明确声明，不能据此跳过测试；@Nested 测试的 test_class 用可运行的 Outer$Inner 全限定名，@BeforeEach 等生命周期方法变更覆盖同类/嵌套/子类的 @Test 方法）| precheck（改动前一次返回 references+implementations+related_tests 摘要、风险、验证命令与下钻建议；其中 related_tests 仅是类名弱映射）| changes（按 git 变更范围自动聚焦变更符号并逐个做 precheck 摘要）| paths（传递影响：多跳调用链，每跳带 kind/confidence/file:line，direction=callers|callees|both，depth 默认 3 上限 5）", "references");
         fpPut(impact, "name", "string", "符号名（按 mode 自动映射；tests 模式：改动的方法/类名或限定名；precheck 需要要改动的符号/接口/类名）");
         fpPut(impact, "direction", "string", "paths 模式：callers（默认，谁调用它）| callees（它调用了谁）| both（两个方向分别展开）；tests 模式不使用（固定沿调用者方向）", "callers");
         fpPut(impact, "depth", "integer", "paths / tests 模式：多跳深度 0–5（默认 3，超过 5 截到 5）", 3);
@@ -4729,7 +4729,7 @@ public class McpServer {
         fpPut(impact, "interface_name", "string", "implementations 模式：接口名");
         fpPut(impact, "method_name", "string", "overrides 模式：方法名");
         fpPut(impact, "class_name", "string", "overrides 模式：类名（tests 模式不接受 class_name，请用 name）");
-        fpPut(impact, "max_changes", "integer", "tests 模式：最多分析的变更符号数（默认 20，上限 50；超出按文件/行号排序截断并标 changes_truncated）", 20);
+        fpPut(impact, "max_changes", "integer", "tests 模式：最多分析的变更符号数（默认 20，上限 50；这是分析截止范围而非仅显示上限：超出时只分析按文件/行号排序的前 max_changes 个，其余不进入测试选择，标 changes_truncated，counts.changes_analyzed 为实际分析数）", 20);
         facilityCommonParams(impact, multiProject, projectParam);
         fpPut(impact, "limit", "integer", "每页条数（默认 5，上限 200）；changes 模式为最多聚焦的变更符号数（默认 6，上限 20）；tests 模式分页为每页 tests[] 条数；先用 summary_only 看数量再决定是否下钻", 5);
         out.add(createTool("jcode_impact",
@@ -5786,7 +5786,12 @@ public class McpServer {
             if (reachableNonRoot <= 0) {
                 ans.append(" 除根节点外未发现可达调用关系；静态零命中不能作为无影响证明，请结合 risks 与 verify 复核。");
             } else if (uncertain) {
-                ans.append(" 结果含名称级/未解析边或截断项，不能作为无影响证明；请查看 risks、unresolved 与 verify。");
+                ans.append(" 结果含名称级/未解析边或截断项，不能作为无影响证明；");
+                if (summaryOnly) {
+                    ans.append("请查看 risks 与 verify；摘要模式不返回 unresolved 明细，去掉 summary_only 后可查看。");
+                } else {
+                    ans.append("请查看 risks、unresolved 与 verify。");
+                }
             } else if (!indexFresh) {
                 ans.append(" 索引非 fresh：结果不可作为确定性影响结论，请先等待刷新。");
             } else {
@@ -5908,7 +5913,7 @@ public class McpServer {
         }
         envelope.put("risks", risks);
         envelope.put("verify", verify);
-        envelope.put("next", hasMore ? encodeFacadeCursor("jcode_impact", offset + returned, queryHash) : JsonNull.INSTANCE);
+        envelope.put("next", hasMore ? Map.of("cursor", encodeFacadeCursor("jcode_impact", offset + returned, queryHash)) : JsonNull.INSTANCE);
         envelope.put("index", indexStamp);
         if (indexNotice != null) envelope.put("index_notice", indexNotice);
         envelope.put("truncated", truncated);
@@ -6104,7 +6109,7 @@ public class McpServer {
         // ---- risks：固定边界 + 本次结果的条件风险 ----
         List<String> risks = new ArrayList<>();
         risks.add("静态调用图只覆盖索引内 calls 表与可解析虚派发：反射、动态代理、字符串/SpEL/配置驱动调用与容器事件总线不产生边；零命中不能作为“不会影响测试”的证明。");
-        risks.add("测试识别仅覆盖 Java 方法上的 @Test/@ParameterizedTest/@RepeatedTest/@TestFactory/@TestTemplate（JUnit 4/5，含嵌套类上的方法）；其他框架、动态生成测试或未被索引的测试不识别。");
+        risks.add("测试识别仅覆盖 Java 方法上的 @Test/@ParameterizedTest/@RepeatedTest/@TestFactory/@TestTemplate（JUnit 4/5，含 @Nested 嵌套类上的方法；test_class 使用可运行的 Outer$Inner 全限定名）；@BeforeEach/@AfterEach/@BeforeAll/@AfterAll/@Before/@After/@BeforeClass/@AfterClass 生命周期方法变更会映射到所属类（含 @Nested 嵌套类与子类）的 @Test 方法；其他框架、动态生成测试或未被索引的测试不识别。");
         risks.add("jcode_impact tests 不推断 MockMvc 路由字符串、配置键、Bean 名称到测试的语义关联；类级/字段级改动不进入调用图，只在 changes[] 中列出并标 no_test_found/weak_only。");
         if (nameOnlyWeak > 0) {
             risks.add("weak_candidates[] 中有 " + nameOnlyWeak + " 条 name_only_path（名称级调用边）：仅按简单名唯一匹配到候选，可能误连同名不同类的方法；未计入 tests[]，请按 file:line 自行复核。");
@@ -6152,14 +6157,24 @@ public class McpServer {
         if (res.changesTotal == 0) {
             ans.append("没有可分析的变更符号（未解析到改动方法，或未识别到索引内源码变更）。未发现与这些改动关联的测试，不能据此跳过测试。请核对 name/files[]/base/head 与索引状态，并按 risks/verify 复核。");
         } else {
-            ans.append("分析 ").append(res.changesTotal).append(" 个变更符号（方法 ").append(methodCount)
-                .append("、字段 ").append(fieldCount).append("、类 ").append(classCount);
-            if (res.changesTruncated) ans.append("；只列前 ").append(res.changes.size()).append(" 个");
-            ans.append("）；本次调用图最多展开 ").append(res.depth).append(" 跳。");
+            int analyzed = res.changes.size();
+            if (res.changesTruncated) {
+                ans.append("命中 ").append(res.changesTotal).append(" 个变更符号；受 max_changes=").append(analyzed)
+                    .append(" 上限仅分析前 ").append(analyzed).append(" 个（方法 ").append(methodCount)
+                    .append("、字段 ").append(fieldCount).append("、类 ").append(classCount).append("），其余 ")
+                    .append(res.changesTotal - analyzed).append(" 个未纳入本次测试选择（提高 max_changes，上限 ")
+                    .append(ImpactTestsAnalyzer.MAX_CHANGES).append("，可纳入剩余变更）；本次调用图最多展开 ")
+                    .append(res.depth).append(" 跳。");
+            } else {
+                ans.append("分析 ").append(analyzed).append(" 个变更符号（方法 ").append(methodCount)
+                    .append("、字段 ").append(fieldCount).append("、类 ").append(classCount)
+                    .append("）；本次调用图最多展开 ").append(res.depth).append(" 跳。");
+            }
             if (total == 0) {
                 ans.append("未发现与这些改动关联的测试，不能据此跳过测试。");
                 if (res.weakCandidatesTotal > 0) {
-                    ans.append(" 存在 ").append(res.weakCandidatesTotal).append(" 个弱候选（未计入 tests[]，见 weak_candidates）。");
+                    ans.append(" 存在 ").append(res.weakCandidatesTotal).append(" 个弱候选（未计入 tests[]")
+                        .append(summaryOnly ? "；摘要模式不返回明细" : "，见 weak_candidates").append("）。");
                 }
             } else {
                 ans.append("强关联测试 ").append(total).append(" 个（direct ").append(res.directTests).append("、transitive ")
@@ -6174,14 +6189,25 @@ public class McpServer {
                     ans.append(" 该 offset 已超出 tests 总数（本页为空）；请去掉 cursor 重新查询。");
                 }
             }
-            ans.append(" 变更状态：covered ").append(res.coveredChanges).append("、weak_only ").append(res.weakOnlyChanges)
+            ans.append(res.changesTruncated ? " 已分析集合的变更状态：covered " : " 变更状态：covered ")
+                .append(res.coveredChanges).append("、weak_only ").append(res.weakOnlyChanges)
                 .append("、no_test_found ").append(res.uncoveredChanges).append("。");
-            ans.append(" 弱候选 ").append(res.weakCandidatesTotal).append(" 个（不计入 tests[]，不能当作关联证据）；建议命令 ")
-                .append(res.suggestedCommands.size()).append(" 条（仅建议，未执行）。");
+            ans.append(" 弱候选 ").append(res.weakCandidatesTotal).append(" 个（不计入 tests[]，不能当作关联证据）；");
+            if (summaryOnly) {
+                ans.append("预计建议命令 ").append(res.suggestedCommands.size())
+                    .append(" 条（摘要模式不返回，去掉 summary_only 后查看 suggested_commands；仅建议，未执行）。");
+            } else {
+                ans.append("建议命令 ").append(res.suggestedCommands.size()).append(" 条（仅建议，未执行）。");
+            }
             if (!indexFresh) {
                 ans.append(" 索引非 fresh：结果不可作为确定性结论，请先等待刷新。");
             } else if (truncated) {
-                ans.append(" 结果有截断（").append(truncatedReason).append("），不代表全部受影响测试；请查看 risks 与 report。");
+                ans.append(" 结果有截断（").append(truncatedReason).append("），不代表全部受影响测试；");
+                if (summaryOnly) {
+                    ans.append("请查看 risks；去掉 summary_only 后可查看 report 与 tests 明细。");
+                } else {
+                    ans.append("请查看 risks 与 report。");
+                }
             } else {
                 ans.append(" 仅为静态调用图推理，请按 risks 与 verify 复核后再决定运行范围。");
             }
@@ -6258,6 +6284,7 @@ public class McpServer {
         counts.put("weak_candidates_total", res.weakCandidatesTotal);
         counts.put("weak_candidates_returned", summaryOnly ? 0 : res.weakCandidates.size());
         counts.put("changes_total", res.changesTotal);
+        counts.put("changes_analyzed", res.changes.size());
         counts.put("changes_listed", res.changes.size());
         counts.put("changes_truncated", res.changesTruncated);
         counts.put("covered_changes", res.coveredChanges);
@@ -6281,6 +6308,7 @@ public class McpServer {
         report.put("node_budget_hit", res.nodeBudgetHit);
         report.put("depth_limited", res.depthLimited);
         report.put("changes_total", res.changesTotal);
+        report.put("changes_analyzed", res.changes.size());
         report.put("changes_listed", res.changes.size());
         report.put("changes_truncated", res.changesTruncated);
         report.put("weak_candidates_total", res.weakCandidatesTotal);
@@ -6310,7 +6338,7 @@ public class McpServer {
         }
         envelope.put("risks", risks);
         envelope.put("verify", verify);
-        envelope.put("next", hasMore ? encodeFacadeCursor("jcode_impact", offset + returned, queryHash) : JsonNull.INSTANCE);
+        envelope.put("next", hasMore ? Map.of("cursor", encodeFacadeCursor("jcode_impact", offset + returned, queryHash)) : JsonNull.INSTANCE);
         envelope.put("index", indexStamp);
         if (indexNotice != null) envelope.put("index_notice", indexNotice);
         envelope.put("truncated", truncated);

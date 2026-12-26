@@ -38,6 +38,10 @@ public class ImpactTestsAnalyzer {
     /** 只识别 Java 方法上的 JUnit 测试注解（简单的、按注解简单名存储的名称）。 */
     private static final Set<String> TEST_ANNOTATIONS = Set.of(
         "Test", "ParameterizedTest", "RepeatedTest", "TestFactory", "TestTemplate");
+    /** JUnit 4/5 生命周期注解（简单名，与测试注解一样按注解名索引）。 */
+    private static final Set<String> LIFECYCLE_ANNOTATIONS = Set.of(
+        "BeforeEach", "AfterEach", "BeforeAll", "AfterAll",
+        "Before", "After", "BeforeClass", "AfterClass");
     private static final String WEAK_NAME_PATTERN = "NAME_PATTERN";
 
     /** 被测变更符号到某个测试方法的调用路径证据。 */
@@ -257,6 +261,64 @@ public class ImpactTestsAnalyzer {
                 }
             }
             result.boundaryNodes.addAll(boundary);
+        }
+
+        // 生命周期方法（@BeforeEach/@AfterEach/@BeforeAll/@AfterAll/@Before/@After/@BeforeClass/@AfterClass）：
+        // 改动会影响所属测试类（含外层类、@Nested 嵌套类、子类）中识别到的 @Test 方法，作为强关联语义边。
+        Map<Long, List<String>> lifecycleAnnotations = new HashMap<>();
+        Map<Long, Symbol> methodById = new HashMap<>();
+        for (Symbol s : methodSymbols) methodById.put(s.id(), s);
+        for (Annotation a : storage.findAnnotationsByNames(LIFECYCLE_ANNOTATIONS)) {
+            Symbol m = methodById.get(a.symbolId());
+            if (m == null || m.qualifiedName() == null) continue;
+            lifecycleAnnotations.computeIfAbsent(m.id(), k -> new ArrayList<>()).add(a.name());
+        }
+        if (!lifecycleAnnotations.isEmpty() && !methodChanges.isEmpty()) {
+            Map<String, List<Symbol>> testsByOwner = new LinkedHashMap<>();
+            for (Symbol s : methodSymbols) {
+                if (s.qualifiedName() == null || !testSymbolIds.contains(s.id())) continue;
+                testsByOwner.computeIfAbsent(ImpactPathsAnalyzer.ownerQualified(s.qualifiedName()),
+                    k -> new ArrayList<>()).add(s);
+            }
+            Map<String, Symbol> classByQual0 = new HashMap<>();
+            for (Symbol c : classSymbols) {
+                if (c.qualifiedName() != null) classByQual0.putIfAbsent(c.qualifiedName(), c);
+            }
+            for (Change c : methodChanges) {
+                List<Symbol> cand = g.methodsByQual.get(c.symbol);
+                if (cand == null) continue;
+                Symbol lc = null;
+                List<String> anns = null;
+                for (Symbol s : cand) {
+                    List<String> l = lifecycleAnnotations.get(s.id());
+                    if (l != null && !l.isEmpty()) { lc = s; anns = l; break; }
+                }
+                if (lc == null) continue;
+                // 生命周期方法所在（测试）类才是归属：它覆盖本类的 @Test、其 @Nested 后代类，以及继承它的子类
+                String owner = ImpactPathsAnalyzer.ownerQualified(lc.qualifiedName());
+                if (owner == null || owner.isEmpty()) continue;
+                int hits = 0;
+                for (Map.Entry<String, List<Symbol>> e : testsByOwner.entrySet()) {
+                    String testClass = e.getKey();
+                    boolean applies = testClass.equals(owner)
+                        || testClass.startsWith(owner + "$")
+                        || isSubclassOf(classByQual0.get(testClass), owner, classByQual0, classesBySimple);
+                    if (!applies) continue;
+                    for (Symbol ts : e.getValue()) {
+                        if (ts.qualifiedName() == null) continue;
+                        String ann = anns.get(0);
+                        TestAgg agg = testAggs.computeIfAbsent(ts.qualifiedName(), k -> new TestAgg(ts));
+                        String reason = "lifecycle:@" + ann + " " + lc.qualifiedName()
+                            + " (" + lc.filePath() + ":" + lc.startLine() + ") → test "
+                            + ts.qualifiedName() + " (" + ts.filePath() + ":" + ts.startLine() + ")";
+                        agg.covers.add(new Cover(c.symbol, "direct", "exact", 0, reason,
+                            List.of(new ImpactPathsAnalyzer.Edge(ts.qualifiedName(), c.symbol,
+                                "lifecycle", "exact", lc.filePath(), lc.startLine()))));
+                        hits++;
+                    }
+                }
+                if (hits > 0) coveredRoots.add(c.symbol);
+            }
         }
 
         List<TestPath> tests = buildTestPaths(testAggs);
@@ -548,6 +610,34 @@ public class ImpactTestsAnalyzer {
             if (testSymbolIds.contains(s.id())) return s;
         }
         return null;
+    }
+
+    /** testClass 是否沿 superclass 链继承自 ancestor（父类测试夹具里的生命周期方法覆盖子类测试）。 */
+    private static boolean isSubclassOf(Symbol testClass, String ancestor,
+                                        Map<String, Symbol> classByQual, Map<String, List<Symbol>> classesBySimple) {
+        if (testClass == null || ancestor == null) return false;
+        Set<String> seen = new HashSet<>();
+        Symbol cur = testClass;
+        for (int guard = 0; cur != null && guard < 64; guard++) {
+            if (ancestor.equals(cur.qualifiedName())) return true;
+            String sup = cur.superClass();
+            if (sup == null || sup.isBlank()) return false;
+            String supSimple = ImpactPathsAnalyzer.lastSegment(sup.trim());
+            if (supSimple.isEmpty()) return false;
+            List<Symbol> cands = classesBySimple.get(supSimple);
+            if (cands == null || cands.isEmpty()) return false;
+            Symbol next = null;
+            for (Symbol x : cands) {
+                if (ImpactPathsAnalyzer.pkgOf(cur.qualifiedName()).equals(ImpactPathsAnalyzer.pkgOf(x.qualifiedName()))) {
+                    next = x;
+                    break;
+                }
+            }
+            if (next == null) next = cands.get(0);
+            if (next.qualifiedName() == null || !seen.add(next.qualifiedName())) return false;
+            cur = next;
+        }
+        return false;
     }
 
     private static List<TestPath> buildTestPaths(Map<String, TestAgg> aggs) {
