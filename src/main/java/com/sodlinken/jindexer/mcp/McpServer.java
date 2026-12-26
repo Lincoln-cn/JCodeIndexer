@@ -4,6 +4,7 @@ import com.google.gson.*;
 import com.sodlinken.jindexer.analysis.ConditionalBeanEvaluator;
 import com.sodlinken.jindexer.analysis.DeadCodeDetector;
 import com.sodlinken.jindexer.analysis.ImpactPathsAnalyzer;
+import com.sodlinken.jindexer.analysis.ImpactTestsAnalyzer;
 import com.sodlinken.jindexer.analysis.UsageResolver;
 import com.sodlinken.jindexer.config.Config;
 import com.sodlinken.jindexer.indexer.EventFileWatcher;
@@ -4716,20 +4717,23 @@ public class McpServer {
         JsonArray out = new JsonArray();
 
         Map<String, Object> impact = new LinkedHashMap<>();
-        fpPut(impact, "mode", "string", "references（默认，引用）| implementations（实现类）| overrides（重写）| tests（相关测试）| precheck（改动前一次返回 references+implementations+related_tests 摘要、风险、验证命令与下钻建议）| changes（按 git 变更范围自动聚焦变更符号并逐个做 precheck 摘要）| paths（传递影响：多跳调用链，每跳带 kind/confidence/file:line，direction=callers|callees|both，depth 默认 3 上限 5）", "references");
-        fpPut(impact, "name", "string", "符号名（按 mode 自动映射到 symbol_name / interface_name / method_name / class_name）；precheck 需要要改动的符号/接口/类名");
-        fpPut(impact, "direction", "string", "paths 模式：callers（默认，谁调用它）| callees（它调用了谁）| both（两个方向分别展开）", "callers");
-        fpPut(impact, "depth", "integer", "paths 模式：多跳深度 0–5（默认 3，超过 5 截到 5）", 3);
-        fpPut(impact, "base", "string", "changes 模式：比较基准 commit/ref，默认 HEAD；包含工作区已跟踪改动与未跟踪的新源文件");
+        fpPut(impact, "mode", "string", "references（默认，引用）| implementations（实现类）| overrides（重写）| tests（最小测试选择：只认 name/files[]/base/head；按调用图为每个变更符号给出强关联测试 tests[]（direct/transitive、confidence、逐跳 edges）、弱候选 weak_candidates[]、逐符号状态 changes[] 与建议命令 suggested_commands（仅建议，不执行）；无关联测试时明确声明，不能据此跳过测试）| precheck（改动前一次返回 references+implementations+related_tests 摘要、风险、验证命令与下钻建议；其中 related_tests 仅是类名弱映射）| changes（按 git 变更范围自动聚焦变更符号并逐个做 precheck 摘要）| paths（传递影响：多跳调用链，每跳带 kind/confidence/file:line，direction=callers|callees|both，depth 默认 3 上限 5）", "references");
+        fpPut(impact, "name", "string", "符号名（按 mode 自动映射；tests 模式：改动的方法/类名或限定名；precheck 需要要改动的符号/接口/类名）");
+        fpPut(impact, "direction", "string", "paths 模式：callers（默认，谁调用它）| callees（它调用了谁）| both（两个方向分别展开）；tests 模式不使用（固定沿调用者方向）", "callers");
+        fpPut(impact, "depth", "integer", "paths / tests 模式：多跳深度 0–5（默认 3，超过 5 截到 5）", 3);
+        fpPut(impact, "base", "string", "changes / tests 模式：比较基准 commit/ref，默认 HEAD；tests 模式包含工作区已跟踪改动与未跟踪的新源文件（传了 head 时只比较两个提交）");
+        fpPut(impact, "head", "string", "tests 模式：可选，与 base 比较的提交 ref；省略时比较 base 与当前工作区");
+        fpPut(impact, "files", "array", "tests 模式：明确改动的文件路径列表（相对项目根，或以 / 分隔的项目内路径）；与 name / git diff 取并集，按整文件变更处理");
         fpPut(impact, "symbol_name", "string", "references 模式：符号名或限定名（支持 * 通配）");
         fpPut(impact, "symbol_id", "integer", "references 模式：符号 ID（精确）");
         fpPut(impact, "interface_name", "string", "implementations 模式：接口名");
         fpPut(impact, "method_name", "string", "overrides 模式：方法名");
-        fpPut(impact, "class_name", "string", "overrides / tests 模式：类名（tests 可用 name 代替）");
+        fpPut(impact, "class_name", "string", "overrides 模式：类名（tests 模式不接受 class_name，请用 name）");
+        fpPut(impact, "max_changes", "integer", "tests 模式：最多分析的变更符号数（默认 20，上限 50；超出按文件/行号排序截断并标 changes_truncated）", 20);
         facilityCommonParams(impact, multiProject, projectParam);
-        fpPut(impact, "limit", "integer", "每页条数（默认 5，上限 200）；changes 模式为最多聚焦的变更符号数（默认 6，上限 20）；先用 summary_only 看数量再决定是否下钻", 5);
+        fpPut(impact, "limit", "integer", "每页条数（默认 5，上限 200）；changes 模式为最多聚焦的变更符号数（默认 6，上限 20）；tests 模式分页为每页 tests[] 条数；先用 summary_only 看数量再决定是否下钻", 5);
         out.add(createTool("jcode_impact",
-            "【影响分析】改签名/改字段前先查：谁引用了它（references）、有哪些实现类（implementations）、被子类重写（overrides）、影响哪些测试（tests）、传递影响与调用链（paths：direction=callers|callees|both，depth 默认 3 上限 5，每跳带 kind/confidence/file:line，另返回 entry_points/cycles/unresolved/risks）；或 mode=precheck 一次拿三类摘要、risks、verify 与 next_steps（先看数量再决定是否下钻）。默认 brief（每页 5 条）：answer+evidence+verify+next.cursor；只要数量时传 summary_only=true；分页时把 next.cursor 原样传入。",
+            "【影响分析】改签名/改字段前先查：谁引用了它（references）、有哪些实现类（implementations）、被子类重写（overrides）、改动会影响哪些测试（tests：按 name 改动符号 / files[] 明确改动文件 / base(+head) git diff 行级变更；返回按调用图置信度分层的 tests[]（direct/transitive，含 file:line 与逐跳 edges 的 covers）、weak_candidates[] 弱候选（name_only 路径与 name_pattern 类名映射，不计入 tests[]）、changes[] 逐符号状态与 suggested_commands 建议测试命令（仅建议不执行）；没有强关联测试时明确声明“未发现与这些改动关联的测试，不能据此跳过测试”）、传递影响与调用链（paths：direction=callers|callees|both，depth 默认 3 上限 5，每跳带 kind/confidence/file:line，另返回 entry_points/cycles/unresolved/risks）；或 mode=precheck 一次拿三类摘要、risks、verify 与 next_steps（先看数量再决定是否下钻）。默认 brief（每页 5 条）：answer+evidence+verify+next.cursor；只要数量时传 summary_only=true；分页时把 next.cursor 原样传入。",
             impact));
 
         Map<String, Object> routes = new LinkedHashMap<>();
@@ -4847,6 +4851,10 @@ public class McpServer {
             sendFacadeToolResult(id, buildImpactPaths(args, refreshOutcome, pendingAutoRefresh, summaryOnly, verbose, offset, queryHash));
             return;
         }
+        if ("jcode_impact".equals(toolName) && "tests".equals(mode)) {
+            sendFacadeToolResult(id, buildImpactTests(args, refreshOutcome, pendingAutoRefresh, summaryOnly, verbose, offset, queryHash));
+            return;
+        }
         String underlying;
         String primaryKey;
         switch (toolName) {
@@ -4868,11 +4876,6 @@ public class McpServer {
                         if (!base.has("method_name")) throw new IllegalArgumentException("jcode_impact overrides 需要 method_name（或 name）");
                         if (!base.has("class_name") || base.get("class_name").isJsonNull()) base.addProperty("class_name", "");
                         underlying = "find_overrides"; primaryKey = "overrides";
-                    }
-                    case "tests" -> {
-                        if (!base.has("class_name") && nameArg != null) base.addProperty("class_name", nameArg);
-                        if (!base.has("class_name")) throw new IllegalArgumentException("jcode_impact tests 需要 class_name（或 name）");
-                        underlying = "find_related_tests"; primaryKey = "related_tests";
                     }
                     default -> throw new IllegalArgumentException("jcode_impact 不支持的 mode: " + mode + "（references|implementations|overrides|tests|precheck|changes|paths）");
                 }
@@ -5901,6 +5904,408 @@ public class McpServer {
             envelope.put("entry_points", entryPointsOut);
             envelope.put("cycles", cyclesOut);
             envelope.put("unresolved", unresolvedOut);
+            if (res.depthLimited) envelope.put("boundary_nodes", res.boundaryNodes);
+        }
+        envelope.put("risks", risks);
+        envelope.put("verify", verify);
+        envelope.put("next", hasMore ? encodeFacadeCursor("jcode_impact", offset + returned, queryHash) : JsonNull.INSTANCE);
+        envelope.put("index", indexStamp);
+        if (indexNotice != null) envelope.put("index_notice", indexNotice);
+        envelope.put("truncated", truncated);
+        envelope.put("truncated_reason", truncatedReason);
+        if (summaryOnly) {
+            envelope.put("expanded", false);
+            envelope.put("detail_omitted", true);
+        } else {
+            envelope.put("report", report);
+        }
+        return envelope;
+    }
+
+    private Map<String, Object> buildImpactTests(JsonObject args, AutoRefreshOutcome refreshOutcome,
+                                                 boolean pendingAutoRefresh, boolean summaryOnly, boolean verbose,
+                                                 int offset, String queryHash) throws Exception {
+        for (String legacy : List.of("class_name", "symbol_name", "interface_name", "method_name", "symbol_id")) {
+            if (args.has(legacy) && !args.get(legacy).isJsonNull()) {
+                throw new IllegalArgumentException("jcode_impact tests 不再接受参数 " + legacy
+                    + "：请改用 name（方法/类/限定名）或 files[]/base/head 指定改动范围");
+            }
+        }
+        if (args.has("direction") && !args.get("direction").isJsonNull()) {
+            throw new IllegalArgumentException("jcode_impact tests 固定沿调用者方向（测试→改动），不使用 direction；请去掉该参数");
+        }
+        String name = firstNonBlank(args, "name");
+        List<String> files = new ArrayList<>();
+        if (args.has("files") && !args.get("files").isJsonNull()) {
+            if (!args.get("files").isJsonArray()) {
+                throw new IllegalArgumentException("jcode_impact tests 的 files 需要字符串数组");
+            }
+            for (JsonElement el : args.getAsJsonArray("files")) {
+                if (el == null || el.isJsonNull()) continue;
+                if (!el.isJsonPrimitive() || !el.getAsJsonPrimitive().isString()) {
+                    throw new IllegalArgumentException("jcode_impact tests 的 files 每项需要字符串路径");
+                }
+                files.add(el.getAsString());
+            }
+        }
+        String base = null;
+        if (args.has("base") && !args.get("base").isJsonNull()) {
+            base = args.get("base").getAsString().trim();
+            if (base.isEmpty()) base = null;
+        }
+        String head = null;
+        if (args.has("head") && !args.get("head").isJsonNull()) {
+            head = args.get("head").getAsString().trim();
+            if (head.isEmpty()) head = null;
+        }
+        int depth = 3;
+        if (args.has("depth") && !args.get("depth").isJsonNull()) depth = args.get("depth").getAsInt();
+        if (depth < 0) {
+            throw new IllegalArgumentException("jcode_impact tests 的 depth 需在 0–5（收到 " + depth + "）");
+        }
+        if (depth > ImpactTestsAnalyzer.MAX_DEPTH) depth = ImpactTestsAnalyzer.MAX_DEPTH;
+        int maxChanges = 20;
+        if (args.has("max_changes") && !args.get("max_changes").isJsonNull()) maxChanges = args.get("max_changes").getAsInt();
+        if (maxChanges < 1) {
+            throw new IllegalArgumentException("jcode_impact tests 的 max_changes 需在 1–50（收到 " + maxChanges + "）");
+        }
+        if (maxChanges > ImpactTestsAnalyzer.MAX_CHANGES) maxChanges = ImpactTestsAnalyzer.MAX_CHANGES;
+        int limit = 5;
+        if (args.has("limit") && !args.get("limit").isJsonNull()) limit = args.get("limit").getAsInt();
+        if (limit < 1) limit = 1;
+        if (limit > 200) limit = 200;
+        if (offset < 0) offset = 0;
+
+        ProjectContext ctx = resolveProject(args);
+        ImpactTestsAnalyzer.Result res = new ImpactTestsAnalyzer().analyze(ctx.storage(),
+            ctx.config().getProjectRoot(), name, files, base, head, depth, maxChanges);
+        Map<String, Object> indexStamp = facadeIndexStamp(args, pendingAutoRefresh, refreshOutcome);
+        boolean indexFresh = Boolean.TRUE.equals(indexStamp.get("fresh"));
+        Map<String, Object> indexNotice = facadeIndexNotice(args, pendingAutoRefresh, refreshOutcome);
+
+        int total = res.tests.size();
+        int maxTake = Math.min(limit, Math.max(0, total - offset));
+        int budget = Math.min(config.getMaxResultBytes(), 12288);
+        if (args.has("max_result_bytes") && !args.get("max_result_bytes").isJsonNull()) {
+            int requested = args.get("max_result_bytes").getAsInt();
+            if (requested >= 1024) budget = Math.min(requested, config.getMaxResultBytes());
+        }
+        if (budget < 1024) budget = 1024;
+        int take = maxTake;
+        Map<String, Object> envelope = null;
+        for (;;) {
+            envelope = buildImpactTestsEnvelope(res, offset, limit, take, total, summaryOnly, verbose,
+                pendingAutoRefresh, refreshOutcome, indexStamp, indexFresh, queryHash, indexNotice);
+            if (take <= 1 || summaryOnly) break;
+            String json = FACADE_GSON.toJson(envelope);
+            if (json.getBytes(StandardCharsets.UTF_8).length <= budget) break;
+            take--;
+        }
+        return envelope;
+    }
+
+    private Map<String, Object> buildImpactTestsEnvelope(ImpactTestsAnalyzer.Result res, int offset, int limit, int take,
+                                                         int total, boolean summaryOnly, boolean verbose,
+                                                         boolean pendingAutoRefresh, AutoRefreshOutcome refreshOutcome,
+                                                         Map<String, Object> indexStamp, boolean indexFresh, String queryHash,
+                                                         Map<String, Object> indexNotice) {
+        int maxTake = Math.min(limit, Math.max(0, total - offset));
+        int returned = Math.min(take, Math.max(0, total - offset));
+        List<ImpactTestsAnalyzer.TestPath> page = returned <= 0 ? List.of() : res.tests.subList(offset, offset + returned);
+        boolean byteTrimmed = returned < maxTake;
+        boolean hasMore = offset + returned < total;
+        boolean weakTrimmed = res.weakCandidatesTotal > res.weakCandidates.size();
+        boolean truncated = byteTrimmed || hasMore || res.changesTruncated || res.nodeBudgetHit || res.depthLimited || weakTrimmed;
+        String truncatedReason;
+        if (byteTrimmed) truncatedReason = "byte_budget";
+        else if (hasMore) truncatedReason = "limit";
+        else if (res.changesTruncated) truncatedReason = "changes_truncated";
+        else if (res.nodeBudgetHit) truncatedReason = "node_budget";
+        else if (res.depthLimited) truncatedReason = "depth_limit";
+        else if (weakTrimmed) truncatedReason = "weak_candidates_truncated";
+        else truncatedReason = "";
+
+        // ---- evidence：本页每个强关联测试一条最靠近改动符号的调用点 ----
+        List<Map<String, Object>> evidenceAll = new ArrayList<>();
+        LinkedHashSet<String> evKeys = new LinkedHashSet<>();
+        for (ImpactTestsAnalyzer.TestPath t : page) {
+            if (t.covers().isEmpty()) continue;
+            ImpactTestsAnalyzer.Cover primary = t.covers().get(0);
+            if (primary.edges().isEmpty()) {
+                String key = t.file() + ":" + t.line() + ":" + t.test();
+                if (!evKeys.add(key)) continue;
+                Map<String, Object> item = new LinkedHashMap<>();
+                item.put("file", t.file() == null ? JsonNull.INSTANCE : t.file());
+                item.put("line", t.line());
+                item.put("symbol", t.test());
+                item.put("kind", "impact_test_path");
+                item.put("note", "变更的测试方法本身 · " + primary.bucket() + " · " + primary.confidence());
+                evidenceAll.add(item);
+                continue;
+            }
+            ImpactPathsAnalyzer.Edge last = primary.edges().get(primary.edges().size() - 1);
+            String key = last.file() + ":" + last.line() + ":" + t.test();
+            if (!evKeys.add(key)) continue;
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("file", last.file() == null ? JsonNull.INSTANCE : last.file());
+            item.put("line", last.line());
+            item.put("symbol", t.test());
+            item.put("kind", "impact_test_path");
+            item.put("note", "depth " + primary.depth() + " · " + last.kind() + " · " + primary.confidence()
+                + " · changed " + primary.changedSymbol());
+            evidenceAll.add(item);
+        }
+        int evidenceTotal = evidenceAll.size();
+        List<Map<String, Object>> evidence = evidenceTotal > 5 ? new ArrayList<>(evidenceAll.subList(0, 5)) : evidenceAll;
+
+        // ---- verify：最多 2 条，能复现的证据优先于结论 ----
+        List<String> verify = new ArrayList<>();
+        String firstChangedSimple = null;
+        for (ImpactTestsAnalyzer.Change c : res.changes) {
+            if ("method".equals(c.kind)) {
+                firstChangedSimple = ImpactPathsAnalyzer.simpleMethodName(c.symbol);
+                break;
+            }
+        }
+        if (firstChangedSimple != null && !firstChangedSimple.isBlank()) {
+            verify.add("git grep -n -F '" + firstChangedSimple.replace("'", "'\\''") + "'");
+        }
+        Object readFile = null;
+        Object readLine = null;
+        if (!evidence.isEmpty()) {
+            readFile = evidence.get(0).get("file");
+            readLine = evidence.get(0).get("line");
+        } else if (!res.tests.isEmpty()) {
+            readFile = res.tests.get(0).file();
+            readLine = res.tests.get(0).line();
+        } else if (!res.changes.isEmpty()) {
+            readFile = res.changes.get(0).file;
+            readLine = res.changes.get(0).line;
+        }
+        if (readFile instanceof String rf && !rf.isBlank() && readLine instanceof Number n && n.intValue() > 0) {
+            verify.add("read " + rf + ":" + n.intValue());
+        }
+        if (verify.size() > 2) verify = new ArrayList<>(verify.subList(0, 2));
+
+        int nameOnlyWeak = 0;
+        int namePatternWeak = 0;
+        for (Map<String, Object> w : res.weakCandidates) {
+            Object b = w.get("bucket");
+            if ("name_only_path".equals(b)) nameOnlyWeak++;
+            else if ("name_pattern".equals(b)) namePatternWeak++;
+        }
+        int inferredCovers = 0;
+        for (ImpactTestsAnalyzer.TestPath t : res.tests) {
+            for (ImpactTestsAnalyzer.Cover cv : t.covers()) {
+                if ("inferred".equals(cv.confidence())) inferredCovers++;
+            }
+        }
+
+        // ---- risks：固定边界 + 本次结果的条件风险 ----
+        List<String> risks = new ArrayList<>();
+        risks.add("静态调用图只覆盖索引内 calls 表与可解析虚派发：反射、动态代理、字符串/SpEL/配置驱动调用与容器事件总线不产生边；零命中不能作为“不会影响测试”的证明。");
+        risks.add("测试识别仅覆盖 Java 方法上的 @Test/@ParameterizedTest/@RepeatedTest/@TestFactory/@TestTemplate（JUnit 4/5，含嵌套类上的方法）；其他框架、动态生成测试或未被索引的测试不识别。");
+        risks.add("jcode_impact tests 不推断 MockMvc 路由字符串、配置键、Bean 名称到测试的语义关联；类级/字段级改动不进入调用图，只在 changes[] 中列出并标 no_test_found/weak_only。");
+        if (nameOnlyWeak > 0) {
+            risks.add("weak_candidates[] 中有 " + nameOnlyWeak + " 条 name_only_path（名称级调用边）：仅按简单名唯一匹配到候选，可能误连同名不同类的方法；未计入 tests[]，请按 file:line 自行复核。");
+        }
+        if (namePatternWeak > 0) {
+            risks.add("weak_candidates[] 中有 " + namePatternWeak + " 条 name_pattern：仅来自测试类名推断（NAME_PATTERN），未验证任何调用关系，不能当作关联证据。");
+        }
+        if (inferredCovers > 0) {
+            risks.add("tests[].covers 中有 " + inferredCovers + " 条覆盖路径的置信度为 inferred（interface_impl/override 按同名+参数类型推断，或按字段声明类型解析接收者）；泛型/varargs/桥方法/跨模块可能误判或遗漏。");
+        }
+        if (res.changesTruncated) {
+            risks.add("变更符号共 " + res.changesTotal + " 个，超过 max_changes=" + res.changes.size()
+                + "，仅分析了前 " + res.changes.size() + " 个；其余变更未分析，不能据此跳过测试。");
+        }
+        if (res.nodeBudgetHit) {
+            risks.add("调用图节点预算（" + ImpactPathsAnalyzer.MAX_NODES + "）已用尽：只返回已发现的测试，未枚举路径可能遗漏测试；请缩小变更范围或减少 depth 后重试。");
+        }
+        if (res.depthLimited) {
+            risks.add("深度截断（depth=" + res.depth + "）：boundary_nodes 中 " + res.boundaryNodes.size()
+                + " 个节点仍有更上游调用未展开，测试可能位于更外层调用方；可提高 depth（上限 5）。");
+        }
+        if (weakTrimmed) {
+            risks.add("weak_candidates 共 " + res.weakCandidatesTotal + " 条，超过上限 " + ImpactTestsAnalyzer.MAX_WEAK_CANDIDATES
+                + " 只返回前 " + res.weakCandidates.size() + " 条；弱候选不计入 tests[]。");
+        }
+        if (!indexFresh) {
+            risks.add("索引状态=" + indexStamp.get("state") + "（非 fresh 或正在刷新）：当前判断可能过期或缺少最新调用边/测试注解；请查看 index/job_id，等待刷新成功后重试。");
+        }
+        if (res.changesTotal == 0) {
+            risks.add("没有可分析的变更符号（或 name/files 未匹配索引内符号）：请确认改动范围、索引状态，以及是否提供 name/files[]/base/head。");
+        }
+        risks.addAll(res.notes);
+
+        // ---- answer：先结论，summary_only 不得声称“本页返回 N 条”（#35 的教训） ----
+        int methodCount = 0;
+        int fieldCount = 0;
+        int classCount = 0;
+        for (ImpactTestsAnalyzer.Change c : res.changes) {
+            if ("method".equals(c.kind)) methodCount++;
+            else if ("field".equals(c.kind)) fieldCount++;
+            else classCount++;
+        }
+        StringBuilder ans = new StringBuilder();
+        ans.append("jcode_impact tests：");
+        if (res.changesTotal == 0) {
+            ans.append("没有可分析的变更符号（未解析到改动方法，或未识别到索引内源码变更）。未发现与这些改动关联的测试，不能据此跳过测试。请核对 name/files[]/base/head 与索引状态，并按 risks/verify 复核。");
+        } else {
+            ans.append("分析 ").append(res.changesTotal).append(" 个变更符号（方法 ").append(methodCount)
+                .append("、字段 ").append(fieldCount).append("、类 ").append(classCount);
+            if (res.changesTruncated) ans.append("；只列前 ").append(res.changes.size()).append(" 个");
+            ans.append("）；本次调用图最多展开 ").append(res.depth).append(" 跳。");
+            if (total == 0) {
+                ans.append("未发现与这些改动关联的测试，不能据此跳过测试。");
+                if (res.weakCandidatesTotal > 0) {
+                    ans.append(" 存在 ").append(res.weakCandidatesTotal).append(" 个弱候选（未计入 tests[]，见 weak_candidates）。");
+                }
+            } else {
+                ans.append("强关联测试 ").append(total).append(" 个（direct ").append(res.directTests).append("、transitive ")
+                    .append(res.transitiveTests).append("）");
+                if (summaryOnly) {
+                    ans.append("；摘要模式（summary_only=true）不返回 tests 明细（counts.returned=0），去掉 summary_only 后用同一参数或 next.cursor 展开");
+                } else {
+                    ans.append("，本页返回 ").append(returned).append(" 条");
+                }
+                ans.append("。");
+                if (offset >= total) {
+                    ans.append(" 该 offset 已超出 tests 总数（本页为空）；请去掉 cursor 重新查询。");
+                }
+            }
+            ans.append(" 变更状态：covered ").append(res.coveredChanges).append("、weak_only ").append(res.weakOnlyChanges)
+                .append("、no_test_found ").append(res.uncoveredChanges).append("。");
+            ans.append(" 弱候选 ").append(res.weakCandidatesTotal).append(" 个（不计入 tests[]，不能当作关联证据）；建议命令 ")
+                .append(res.suggestedCommands.size()).append(" 条（仅建议，未执行）。");
+            if (!indexFresh) {
+                ans.append(" 索引非 fresh：结果不可作为确定性结论，请先等待刷新。");
+            } else if (truncated) {
+                ans.append(" 结果有截断（").append(truncatedReason).append("），不代表全部受影响测试；请查看 risks 与 report。");
+            } else {
+                ans.append(" 仅为静态调用图推理，请按 risks 与 verify 复核后再决定运行范围。");
+            }
+        }
+        String answer = ans.toString();
+
+        // ---- structured lists ----
+        List<Map<String, Object>> testsOut = new ArrayList<>();
+        for (ImpactTestsAnalyzer.TestPath t : page) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("test", t.test());
+            m.put("test_class", t.testClass());
+            m.put("method", t.method());
+            m.put("file", t.file() == null ? JsonNull.INSTANCE : t.file());
+            m.put("line", t.line());
+            m.put("selector", t.selector());
+            m.put("bucket", t.bucket());
+            m.put("confidence", t.confidence());
+            m.put("depth", t.depth());
+            List<Map<String, Object>> coversOut = new ArrayList<>();
+            for (ImpactTestsAnalyzer.Cover cv : t.covers()) {
+                Map<String, Object> cm = new LinkedHashMap<>();
+                cm.put("changed_symbol", cv.changedSymbol());
+                cm.put("bucket", cv.bucket());
+                cm.put("confidence", cv.confidence());
+                cm.put("depth", cv.depth());
+                cm.put("reason", cv.reason());
+                cm.put("edges", edgeMaps(cv.edges()));
+                coversOut.add(cm);
+            }
+            m.put("covers", coversOut);
+            testsOut.add(m);
+        }
+        List<Map<String, Object>> changesOut = new ArrayList<>();
+        for (ImpactTestsAnalyzer.Change c : res.changes) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("symbol", c.symbol);
+            m.put("kind", c.kind);
+            m.put("file", c.file == null ? JsonNull.INSTANCE : c.file);
+            m.put("line", c.line);
+            m.put("status", c.status);
+            if ("method".equals(c.kind)) m.put("covered_by_tests", c.coveredByTests);
+            changesOut.add(m);
+        }
+        List<Map<String, Object>> weakOut = new ArrayList<>();
+        for (Map<String, Object> w : res.weakCandidates) {
+            Map<String, Object> m = new LinkedHashMap<>(w);
+            Object edges = m.get("edges");
+            if (edges instanceof List<?> l) {
+                List<ImpactPathsAnalyzer.Edge> es = new ArrayList<>();
+                boolean isEdges = true;
+                for (Object o : l) {
+                    if (o instanceof ImpactPathsAnalyzer.Edge e) es.add(e);
+                    else {
+                        isEdges = false;
+                        break;
+                    }
+                }
+                if (isEdges) m.put("edges", edgeMaps(es));
+            }
+            weakOut.add(m);
+        }
+        List<Map<String, Object>> commandsOut = new ArrayList<>(res.suggestedCommands);
+
+        // ---- counts ----
+        Map<String, Object> counts = new LinkedHashMap<>();
+        counts.put("total", total);
+        counts.put("returned", summaryOnly ? 0 : returned);
+        counts.put("has_more", hasMore);
+        counts.put("tests_total", total);
+        counts.put("tests_returned", summaryOnly ? 0 : returned);
+        counts.put("direct", res.directTests);
+        counts.put("transitive", res.transitiveTests);
+        counts.put("weak_candidates_total", res.weakCandidatesTotal);
+        counts.put("weak_candidates_returned", summaryOnly ? 0 : res.weakCandidates.size());
+        counts.put("changes_total", res.changesTotal);
+        counts.put("changes_listed", res.changes.size());
+        counts.put("changes_truncated", res.changesTruncated);
+        counts.put("covered_changes", res.coveredChanges);
+        counts.put("weak_only_changes", res.weakOnlyChanges);
+        counts.put("uncovered_changes", res.uncoveredChanges);
+        counts.put("depth_limited", res.depthLimited);
+        counts.put("node_budget", ImpactPathsAnalyzer.MAX_NODES);
+        counts.put("node_budget_hit", res.nodeBudgetHit);
+        counts.put("boundary_nodes", res.boundaryNodes.size());
+
+        // ---- report ----
+        Map<String, Object> report = new LinkedHashMap<>();
+        report.put("offset", offset);
+        report.put("limit", limit);
+        report.put("returned", returned);
+        report.put("total", total);
+        report.put("has_more", hasMore);
+        report.put("next_offset", hasMore ? offset + returned : -1);
+        report.put("stop_reason", hasMore ? "limit" : (byteTrimmed ? "byte_budget" : "last_page"));
+        report.put("truncated_reason", truncatedReason);
+        report.put("node_budget_hit", res.nodeBudgetHit);
+        report.put("depth_limited", res.depthLimited);
+        report.put("changes_total", res.changesTotal);
+        report.put("changes_listed", res.changes.size());
+        report.put("changes_truncated", res.changesTruncated);
+        report.put("weak_candidates_total", res.weakCandidatesTotal);
+        report.put("suggested_commands_count", res.suggestedCommands.size());
+
+        // ---- envelope ----
+        Map<String, Object> envelope = new LinkedHashMap<>();
+        envelope.put("answer", answer);
+        if (!summaryOnly) {
+            envelope.put("evidence", evidence);
+            if (evidence.size() < evidenceTotal) {
+                envelope.put("evidence_truncated", true);
+                envelope.put("evidence_total", evidenceTotal);
+                envelope.put("evidence_omitted", evidenceTotal - evidence.size());
+                envelope.put("evidence_note", "仅展示本页前 5 条测试关联证据；完整路径见 tests[].covers/reason，可用 next.cursor 翻页。");
+            } else if (evidence.isEmpty()) {
+                envelope.put("evidence_note", "本页没有可引用的测试调用点证据；这不代表没有关联测试，请结合 tests/weak_candidates/risks/verify。");
+            }
+        }
+        envelope.put("counts", counts);
+        if (!summaryOnly) {
+            envelope.put("tests", testsOut);
+            envelope.put("changes", changesOut);
+            envelope.put("weak_candidates", weakOut);
+            envelope.put("suggested_commands", commandsOut);
             if (res.depthLimited) envelope.put("boundary_nodes", res.boundaryNodes);
         }
         envelope.put("risks", risks);

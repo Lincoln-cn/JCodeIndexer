@@ -1,6 +1,6 @@
 # JCodeIndex 能力路线图（2026-12-26 使用方能力交接）
 
-> 状态：**计划与建议，不构成交付承诺**。优先级仅表示相对顺序；版本号是提议节奏，最终以维护者确认为准。截至 2026-12-26，JCodeIndex 核心 **3.7.0** 已交付 C1（传递影响与调用链）；其余 C2–C12 仍为计划中或探索中。
+> 状态：**计划与建议，不构成交付承诺**。优先级仅表示相对顺序；版本号是提议节奏，最终以维护者确认为准。截至 2026-12-26，JCodeIndex 核心 **3.8.0** 已交付 C1（传递影响与调用链，3.7.0）与 C2（最小测试选择，3.8.0）；其余 C3–C12 仍为计划中或探索中。
 >
 > 来源：[使用方能力交接（2026-12-26）](https://github.com/Lincoln-cn/JCodeIndexer/issues/32)，基于对 `model-router` 的实测。各能力的正式讨论与验收以对应 issue 为准。
 
@@ -10,7 +10,7 @@
 
 方向结论：JCodeIndex 定位为 **JVM 结构化代码索引与影响分析引擎**（Java / Kotlin / Scala），并对 Java/Spring 提供语义级结构知识：HTTP 路由到 handler、Bean 装配、配置绑定；所有结论以 `file:line` 证据、显式置信度与静态分析边界呈现。不是通用语义搜索 / 知识图谱问答 / 运行期证明，也不以“完整调用图”为承诺能力。
 
-## 2. 当前基线（3.7.0）
+## 2. 当前基线（3.8.0）
 
 - 6 个 core facade：`jcode_index`（索引状态与刷新）、`jcode_impact`（影响分析）、`jcode_routes`（HTTP 路由到 handler）、`jcode_beans`（Bean 装配与依赖）、`jcode_config`（配置绑定与追踪）、`jcode_audit`（死代码与接线审计）。详见 [MCP 工具契约](../reference/mcp-tools.md)。
 - 默认 `brief` 信封：`answer`、`evidence`（`file:line`）、`next`（`cursor` 或 `null`）、`index`（`state`/`commit`）、`truncated`、`counts`/`report` 等；`summary_only` 只返回摘要与 `verify`。
@@ -18,13 +18,14 @@
 - `jcode_audit` 带 `reason_code`、`reason_label`、`review_priority`、`review_bucket`、`confidence_reason` 与 `min_confidence`/`reason` 过滤。
 - 静态分析边界：本地 SQLite；索引基于快照 commit；零结果区分“静态确定没有 / 覆盖不足 / 索引过期”；死代码与读写不对称是待核实候选，不替代测试。
 - 3.7.0（C1）：`jcode_impact mode="paths"` 提供有界多跳调用链，带边类型/置信度/证据、入口归类、环与截断报告；不启用符号求解器，参数/局部变量接收者不做类型解析。契约见 [MCP 工具契约](../reference/mcp-tools.md)。
+- 3.8.0（C2）：`jcode_impact mode="tests"` 原地升级为最小测试选择：沿与 `paths` 相同的有界调用图倒向给出强关联 Java JUnit 4/5 测试方法（`tests[]` 带 `selector`、`bucket`、`confidence`、`depth`、`covers[]` 及逐跳 `edges[]`），`name_only` 路径与 `name_pattern` 只进 `weak_candidates[]`，建议命令只建议不执行；输入支持 `name`、`files[]` 或 `base`/`head` 的 git diff 行级定位。**破坏性变更**：旧 `tests` 参数（`class_name`/`symbol_name`/`interface_name`/`method_name`/`symbol_id`/`direction`）明确报错，`related_tests` 字段移除（`find_related_tests` 仍在 full 档底层保留）。
 
 ## 3. 能力建议总表（C1–C12）
 
 | 编号 | 能力 | 优先级 | 状态 | 建议目标版本 | Issue |
 | --- | --- | --- | --- | --- | --- |
 | C1 | 传递影响与调用链（Transitive Impact & Call Chains） | P0 | Implemented（3.7.0） | 3.7.0 已交付 | [#17](https://github.com/Lincoln-cn/JCodeIndexer/issues/17) |
-| C2 | 最小测试选择（Impacted Test Selection） | P0 | Planned | 3.8.0（依赖 C1） | [#18](https://github.com/Lincoln-cn/JCodeIndexer/issues/18) |
+| C2 | 最小测试选择（Impacted Test Selection） | P0 | Implemented（3.8.0） | 3.8.0 已交付 | [#18](https://github.com/Lincoln-cn/JCodeIndexer/issues/18) |
 | C3 | 配置到行为链路（Config-to-Behavior Trace） | P0 | Planned | 3.9.0 | [#19](https://github.com/Lincoln-cn/JCodeIndexer/issues/19) |
 | C4 | 变更风险摘要（Change Risk Summary） | P0 | Planned | 3.10.0（聚合 C1–C3） | [#20](https://github.com/Lincoln-cn/JCodeIndexer/issues/20) |
 | C5 | 跨层契约图（Cross-Layer Contract Map） | P1 | Planned | P1 排期 | [#21](https://github.com/Lincoln-cn/JCodeIndexer/issues/21) |
@@ -47,7 +48,7 @@
 | 版本（建议） | 主题 | 核心交付 |
 | --- | --- | --- |
 | 3.7.0（已交付） | C1 传递影响与调用链 | `jcode_impact mode="paths"`：有界多跳传递影响与调用链，带证据、置信度、入口归类与截断报告 |
-| 3.8.0 | C2 最小测试选择 | 基于 C1 可达路径给出最小测试集，每个测试带可达路径/置信度/证据 |
+| 3.8.0（已交付） | C2 最小测试选择 | `jcode_impact mode="tests"`：沿与 `paths` 相同的有界调用图倒向给出 Java JUnit 测试方法级强关联集，带覆盖路径/置信度/证据；`name_only` 与 `name_pattern` 只进弱候选，建议命令只建议不执行 |
 | 3.9.0 | C3 配置到行为链路 | 基于现有 trace 给出“配置项 → 绑定字段 → 读取点 → Bean → 入口路由”链路 |
 | 3.10.0 | C4 变更风险摘要 | 聚合 C1–C3，输出结构化变更风险摘要与建议关注测试 |
 | 3.11.0+ | P1：C5 / C6 / C7 / C8 | 跨层契约图、一致性守卫、语义/混合检索、跨语言/跨文件类型覆盖；C10、C11 可并行 |
@@ -61,7 +62,7 @@
 2. fixture 覆盖正例与反例，回归测试通过（新能力还应有独立测试）；
 3. 证据以 `file:line` 给出；不确定性以 `resolved` / `inferred` / `unresolved` 显式表达；零结果区分三态（确定没有 / 覆盖不足 / 索引过期先刷新）；
 4. 截断显式：`truncated`、未展示数量、继续方式，不静默省略；
-5. 现有输出字段向后兼容，有测试保证；
+5. 现有输出字段向后兼容，有测试保证；有意的破坏性变更须在对应 issue 与 `CHANGELOG.md` 中明说并获维护者批准（C2 的 `tests` 原地升级即属此类）；
 6. `CHANGELOG.md`、双语 README 的“当前能力”一节、参考文档与插件 skill 同步更新；
 7. 维护者验收后再进入下一步；未验收不推进版本号、不打 tag。
 
@@ -75,11 +76,13 @@
 
 > 交付记录（3.7.0，2026-12-26）：`jcode_impact mode="paths"`（`direction` / `depth` / `limit` / `summary_only` / `cursor`）与 `StorageService.findApiRoutesBySymbolId`、`ImpactPathsAnalyzer` 已实现，7 个新测试与全量 764 个测试通过。实现不引入超时参数，预算为节点上限 200 与深度上限 5；详见 [MCP 工具契约](../reference/mcp-tools.md) 与 [CHANGELOG 3.7.0](../../CHANGELOG.md)。
 
-### C2 最小测试选择（P0，3.8.0，依赖 C1）
+### C2 最小测试选择（P0，3.8.0，已实现）
 
-- 问题：现有 `jcode_impact(mode="tests")` 只做直接关联测试；缺少“最小充分集”与为什么选它的可解释路径。
-- 最小形态：用现有 `find_related_tests` 作召回基线，在可信调用路径上选最小测试集；每个测试给可达路径、置信度、证据；说明范围（动态调用/反射/集成测试不在保证内）。
-- 验收要点：能区分同一测试类中的不同测试方法；无关测试不列入；每个入选测试附路径与证据；缺失调用边时说明局限。
+- 问题：旧 `jcode_impact(mode="tests")` 只做直接关联测试（`find_related_tests` 名称模式），缺少“最小充分集”与为什么选它的可解释路径。
+- 交付形态：`jcode_impact mode="tests"` 原地升级（破坏性变更）。输入 `name`（方法/类）与/或 `files[]`，或由 `base`/`head` 指定的 git diff（默认 `HEAD` 对工作区含未跟踪新文件，行级 `-U0` 定位；`max_changes` 默认 20 上限 50，超限截断并置 `changes_truncated`）；沿与 `paths` 相同的有界调用图（深度默认 3 上限 5、节点预算 200）倒向找 Java 方法上的 JUnit 4/5 测试注解。`tests[]` 每项带 `test`、`test_class`、`method`、`file`、`line`、`selector`、`bucket`（`direct` ≤1 跳 / `transitive`）、`confidence`、`depth`、`covers[]`（`changed_symbol`、`bucket`、`confidence`、`depth`、`reason` 可读调用路径、`edges[]` 逐跳证据）。仅路径最低边置信度 `exact`/`inferred` 的测试进入 `tests[]`；`name_only` 路径与测试类名 `name_pattern` 映射只进 `weak_candidates[]`（不计入强关联）。`changes[]` 标 `covered`/`weak_only`/`no_test_found`；`suggested_commands[]` 仅建议 Maven/Gradle 命令（`executed:false`），强关联超过 50 个测试时不生成单条命令，从不执行测试。零强关联明确写“未发现与这些改动关联的测试，不能据此跳过测试”。`summary_only` 不返回 `tests[]` 等明细（`counts.returned=0`）。
+- 验收要点：区分同一测试类中的不同测试方法（`selector` 到方法级）；无关测试不列入；每个入选测试附覆盖路径与 `file:line` 证据；缺失调用边/字段与类级改动进不了调用图时明确说明只做弱候选或 `no_test_found`，不推断 MockMvc 路由字符串、配置键、Bean 名称等语义关联。
+
+> 交付记录（3.8.0，2026-12-26）：`analysis/ImpactTestsAnalyzer`、`mcp/ImpactTestsFacadeTest`（5 个用例）与 `util/GitInfo.diffHunksAgainst`/`resolveCommit` 已实现；全量 770 个测试通过。**破坏性变更（已获维护者批准）**：旧 `tests` 参数 `class_name`/`symbol_name`/`interface_name`/`method_name`/`symbol_id`/`direction` 明确报错，旧 `related_tests` 字段移除；`find_related_tests` 仍在 full 档底层保留。其余 `jcode_impact` 模式与 full 档工具、配置、索引 schema 不变。详见 [MCP 工具契约](../reference/mcp-tools.md) 与 [CHANGELOG 3.8.0](../../CHANGELOG.md)。
 
 ### C3 配置到行为链路（P0，3.9.0）
 
@@ -175,8 +178,7 @@
 
 ## 9. 待确认事项
 
-- 3.7.0 是否只做 C1，还是附带 C12 的最小 `path` 模板一起验证？
-- R1–R3 是先在 3.6.x 补丁版本修复（若复核仍未修），还是并入 3.7.0？
+- 已决：3.7.0 只做 C1（未附带 C12）；R1–R3 已在 3.6/3.6.1 修复并关闭。3.8.0 只做 C2：`mode:"tests"` 原地升级、不保留 `related_tests` 旧字段；`name_only` 与 `name_pattern` 属弱候选不进 `tests[]`；只在 Java 方法上识别 JUnit 4/5；只做基于 C1 调用图的测试选择，不推断路由/配置/Bean 语义关联；`class_name` 等旧测试参数直接报错（新契约只用 `name`）。
 - C7 的模型与依赖选型（本地 embedding 模型、BM25 库）；C5 先支持哪类前端项目；C8 先接哪种文件类型（TS？Vue？SQL？）。
 - “整图导出/可视化”是否需要单独立一个探索 spike，还是本轮不做？
 

@@ -1,4 +1,4 @@
-# MCP 工具与输出协议参考（3.7.x）
+# MCP 工具与输出协议参考（3.8.x）
 
 > 本文是 [README](../../README.zh-CN.md) 的详细参考附录：core 档 6 个 facade 的现行契约、full 档底层工具表与统一输出协议。新读者先看 README；本文与 README 或 [CHANGELOG.md](../../CHANGELOG.md) 冲突时，以 README / CHANGELOG 为准。
 ## MCP 工具（full 档 34 个；core 档 6 个任务型 facade）
@@ -11,7 +11,7 @@
 
 自 3.0.0 起，`tool_profile`（`config.yaml` 根级 `tool_profile` 或环境变量 `JINDEX_TOOL_PROFILE`）决定 MCP 暴露的工具面：
 
-**3.3.0 核心 facade 的省 token 默认值（默认收紧，需要时显式放宽）：** facade 的 `limit` 默认降为 **5**（上限 200），brief 响应字节预算默认 `min(服务端 max_result_bytes, 12288)`——显式传 `max_result_bytes` 或 `detail=full`/`verbose=true` 可放宽。所有 facade 都接受 `summary_only=true`，其现行字段与计数语义见下方 **3.6.1 / 3.7.0**。brief 响应带 `verify`（最多 2 条下一步命令：`git grep -n -F '<符号>'` 与 `read <文件>:<行号>`）；`index.fresh` / `index.negative_claim_safe`（重建中或过期时为 false）用于标注否定性结论是否可靠。`full` 档既有 32/34 个工具契约保持不变。
+**3.3.0 核心 facade 的省 token 默认值（默认收紧，需要时显式放宽）：** facade 的 `limit` 默认降为 **5**（上限 200），brief 响应字节预算默认 `min(服务端 max_result_bytes, 12288)`——显式传 `max_result_bytes` 或 `detail=full`/`verbose=true` 可放宽（`jcode_impact` 的 `precheck`/`changes`/`paths`/`tests` 定制信封使用同一上限规则，`tests` 在字节预算超限时会逐条减页至至少 1 条）。所有 facade 都接受 `summary_only=true`，其现行字段与计数语义见下方 **3.6.1 / 3.7.0 / 3.8.0**。brief 响应带 `verify`（最多 2 条下一步命令：`git grep -n -F '<符号>'` 与 `read <文件>:<行号>`）；`index.fresh` / `index.negative_claim_safe`（重建中或过期时为 false）用于标注否定性结论是否可靠。`full` 档既有 32/34 个工具契约保持不变。
 
 **3.6.1 证据优先与可解释审计（向后兼容；在 3.6.0 上的补丁澄清）：**
 - `jcode_config` `trace`：brief 的 `evidence[]` 纳入命中的绑定，带 `file`、`line`、`field_path`、`matched_key`、`match_type`（`exact` / `parent_prefix` / `child_binding`）与可读 `note`；answer 与 `report.summary` 给出 `bindings_by_match`、`value_reads_note`，有字段绑定时 answer 直接附完整字段路径示例。`field_path` 是所属 `FIELD` 符号的完整限定名（如 `com.example.CacheProperties.redis`，不重复字段名）；`Environment` 读取点属于 `METHOD`，只给所属方法限定名，不伪造字段路径。`parent_prefix` 表示查询的是子键、绑定落在父配置对象上，**不是**该叶子键作为独立字段存在的证明。`value_reads=0` 只表示“当前静态可解析范围内未发现 `@Value` 读取点”，不等于配置无人使用或没有被读取。
@@ -30,12 +30,25 @@
 - `summary_only=true` 返回统一摘要信封（`answer`、`counts`、`risks`、`verify`、`next`、`index`，`counts.returned=0`、`paths_returned=0`、`expanded:false`、`detail_omitted:true`），`next.cursor` 去掉 `summary_only` 后从同一 offset 展开同页；`verbose`/`detail` 参数按统一签名接受，但 `paths` 使用定制信封、不额外返回底层原始列表。`verify` 最多 2 条：起点解析为方法时给对方法简单名的 `git grep -n -F '<simpleName>'`，以及首个命中 evidence 的 `read <file>:<line>`。
 - 边界：基于索引内 `calls` 表的名称级边与字段声明类型推断，**不启用** JavaParser 符号求解器；参数/局部变量/链式/表达式接收者不做类型解析；反射、动态代理、字符串/SpEL/配置驱动调用与容器事件总线不产生边；重载共用同一方法限定名节点；跨模块或未索引源码不在图内。零结果沿用 facade 的否定性结论策略（仅当索引 `fresh` 且 AST 用法完整时可作否定证据）；`paths` 是索引内有名调用的有界子图，不是完整调用图。
 
+**3.8.0 最小测试选择（`jcode_impact mode:"tests"` 原地升级，破坏性变更，[#18](https://github.com/Lincoln-cn/JCodeIndexer/issues/18)）：**
+- 输入：`name`（变更方法/类；方法限定名、唯一后缀、简单名或类名）与/或 `files[]`（相对路径；整文件视为改动），或由 `base`（默认 `HEAD`，此时与工作区含未跟踪新文件比较）与可选 `head`（给定时只比较两个提交的 diff）指定的 git diff。`depth` 0–5（默认 3，超过截到 5，负数报错）；`max_changes` 1–50（默认 20，超过截到 50）；`limit`（默认 5，上限 200）、`cursor`、`summary_only`、`verbose`、`detail`、`max_result_bytes`、`fields`、`project` 沿用统一信封语义。`files[]` 与 `name` 可同时给出（取并集）。行级定位用 `git diff -U0`，改动行与索引内方法行区间相交即命中；纯删除 hunk 或无法定位时按整文件保守处理；未跟踪新文件整文件为改动；超过 `max_changes` 截断并置 `changes_truncated`。
+- **不再接受**旧 `tests` 参数 `class_name` / `symbol_name` / `interface_name` / `method_name` / `symbol_id`（非 null 即明确报错）与 `direction`（`tests` 固定沿调用者方向，从测试走向改动）；旧 `related_tests` 兼容字段移除。底层 `find_related_tests` 工具仍在 full 档保留，但 core facade 的 `tests` 自 3.8.0 起不再调用它。
+- 强关联与弱候选：方法级改动沿与 `paths` 相同的有界调用图倒向（测试 → 被测方法）寻找 JUnit 测试；只识别 Java 方法上的 JUnit 4/5 测试注解 `@Test` / `@ParameterizedTest` / `@RepeatedTest` / `@TestFactory` / `@TestTemplate`。仅路径边最低置信度为 `exact` 或 `inferred` 的测试进入 `tests[]`；`name_only` 路径与测试类名 `NAME_PATTERN` 映射只进入 `weak_candidates[]`（不计入强关联，也不作为关联证据）。字段/类级改动不进调用图，只可能成为 `weak_candidates`（`name_pattern`）或 `no_test_found`。
+- `tests[]` 每项 `{test, test_class, method, file, line, selector, bucket, confidence, depth, covers[]}`：`bucket` 取 `direct`（≤1 跳）或 `transitive`；`selector` 为 `testClass#method`；`covers[]` 每个被该测试覆盖的改动符号一项，含 `changed_symbol`、`bucket`、`confidence`、`depth`、`reason`（可读调用路径）与 `edges[]`（与 `paths` 同构的 `{from,to,kind,confidence,file,line}`）。排序：`direct` 先于 `transitive`，置信度高者先，`depth` 小者先，再按名称。
+- `changes[]` 每项 `{symbol, kind, file, line, status}`（方法变更另有 `covered_by_tests`）；`status` 取 `covered`（至少一个强关联测试覆盖）/ `weak_only`（仅有弱候选）/ `no_test_found`。`weak_candidates[]` 两类：`bucket:"name_only_path"` 带 `test`、`test_class`、`method`、`file`、`line`、`changed_symbol`、`confidence:"name_only"`、`depth`、`reason`、`edges[]`；`bucket:"name_pattern"` 带 `test_class`、`source_class`、`mapping_type:"NAME_PATTERN"`、`file`（来自既有 `test_mappings` 映射表）。弱候选总数超过 200 截断（见 `counts.weak_candidates_total`，`truncated_reason:"weak_candidates_truncated"`）。
+- `suggested_commands[]` 每项 `{tool, command, executed:false, covers_tests}`，仅是建议，从不执行：依据构建文件识别 Maven（`mvn -Dtest=Class#m1+m2,Class2#m3 test`）或 Gradle（`gradle test --tests "Class.method" ...`）；未识别构建工具时不生成命令并在 `risks` 说明；强关联测试超过 50 个时不生成单条命令并说明请按 `tests[].selector` 分批运行（每次 ≤50 个）。
+- 零强关联时 `answer` 明确写「未发现与这些改动关联的测试，不能据此跳过测试。」；没有可分析的变更符号、或索引非 `fresh` 时同样明说，并说明判断仅基于索引内静态调用路径与测试名映射，不推断 MockMvc 路由字符串、配置键、Bean 名称等语义关联。`risks[]` 始终包含静态调用图、仅识别 JUnit 4/5 注解、不推断路由/配置键/Bean 名称、字段与类级改动不进调用图等边界文案；并视情况给出 `name_only` 数、`inferred` 边/覆盖数、变更截断、节点预算用尽、`depth` 截断、弱候选截断、索引非 fresh、无变更符号等提示及分析器 notes。
+- `evidence[]`（≤5 条）取本页各强关联测试覆盖路径最靠近改动的调用点 `{file, line, symbol, kind:"impact_test_path", note}`；改动本身就是测试方法时使用测试自身位置（note 标注「变更的测试方法本身」）；超过 5 条带 `evidence_truncated` / `evidence_total` / `evidence_omitted` / `evidence_note`；为空带 `evidence_note`。`verify` 最多 2 条：首个方法改动的 `git grep -n -F '<simpleName>'` 与首个证据位置 `read <file>:<line>`。
+- 分页、截断与摘要：`total = tests.size()`；默认每页 5 条、上限 200；brief 字节预算默认 `min(服务端 max_result_bytes, 12288)`（显式 `max_result_bytes` ≥1024 生效），可能把本页条数减到至少 1 条。`next.cursor` 绑定 facade 名与规范化查询参数哈希（`summary_only` / `verbose` / `detail` / `fields` 等展示参数不改变查询哈希）；`summary_only` 下 `counts.returned=0`、`tests_returned=0`、`weak_candidates_returned=0`，`has_more` 与 `total` 为强关联测试可展开总数；去掉 `summary_only` 后用同一 cursor 从同一 offset 展开同页。`truncated_reason` 优先级：`byte_budget` > `limit` > `changes_truncated` > `node_budget` > `depth_limit` > `weak_candidates_truncated` > 空串。`truncated` 为 true 当任一：还有下一页、字节预算截停、变更列表截断、节点预算用尽、深度边界或弱候选截断。
+- `summary_only=true` 的信封字段：`answer`、`counts`、`risks`、`verify`、`next`、`index`（可选 `index_notice`）、`truncated`、`truncated_reason`、`expanded:false`、`detail_omitted:true`；不返回 `evidence` / `tests` / `changes` / `weak_candidates` / `suggested_commands` / `boundary_nodes` / `report`。`verbose:true` / `detail:"full"` 接受但不额外返回底层原始列表（`tests` 使用定制信封）。`counts` 字段：`total`、`returned`、`has_more`、`tests_total`、`tests_returned`、`direct`、`transitive`、`weak_candidates_total`、`weak_candidates_returned`、`changes_total`、`changes_listed`、`changes_truncated`、`covered_changes`、`weak_only_changes`、`uncovered_changes`、`depth_limited`、`node_budget`（200）、`node_budget_hit`、`boundary_nodes`。`report`（仅非摘要信封）：`offset`、`limit`、`returned`、`total`、`has_more`、`next_offset`、`stop_reason`（`limit` / `byte_budget` / `last_page`）、`truncated_reason`、`node_budget_hit`、`depth_limited`、`changes_total`、`changes_listed`、`changes_truncated`、`weak_candidates_total`、`suggested_commands_count`。
+- 预算与边界：与 `paths` 共用每次分析最多扩展 200 个节点的预算与 `depth` 0–5；仅 `depth_limited` 为真时顶层附 `boundary_nodes`（深度边界节点限定名的字符串数组；`node_budget_hit` 时不发节点列表）；越界参数或已废弃参数返回 JSON-RPC 错误（message 以 `jcode_impact tests` 开头）。`tests` 是索引内静态调用路径 + 测试名映射给出的**建议**范围，不是测试执行器，也不是覆盖率报告；解析器不启用符号求解器，动态调用/反射/跨模块不在图内。
+
 - `full`（默认）：下表的既有工具保持不变（单项目 32 个；多项目额外有 `list_projects` / `search_all_projects`，共 34 个）。full 档调用任何 `jcode_*` 返回 `tool_not_available_in_full_profile`。
 - `core`：`tools/list` 只暴露 6 个任务型 facade；调用既有工具（包括 `search_code`）返回 `tool_not_available_in_core_profile`。
 
 | Facade | `mode` | 底层工具 |
 |---|---|---|
-| `jcode_impact` | `references`（默认）/ `implementations` / `overrides` / `tests` / `precheck` / `changes` / `paths`（3.7.0） | `find_references` / `find_implementations` / `find_overrides` / `find_related_tests`（`precheck`、`changes`、`paths` 为 facade 聚合模式） |
+| `jcode_impact` | `references`（默认）/ `implementations` / `overrides` / `tests`（3.8.0 原地升级）/ `precheck` / `changes` / `paths`（3.7.0） | `find_references` / `find_implementations` / `find_overrides`（`tests`、`precheck`、`changes`、`paths` 为 facade 聚合模式；`tests` 自 3.8.0 起不再走 `find_related_tests`） |
 | `jcode_routes` | 无 mode（列表/定位） | `find_api_routes` |
 | `jcode_beans` | `dependencies`（默认）/ `dependents` / `conditional` / `by_annotation` | `get_bean_dependencies` / `get_bean_dependents` / `find_conditional_beans` / `find_by_annotation` |
 | `jcode_config` | `trace`（默认）/ `bindings` / `audit` | `trace_config_key` / `find_config_bindings` / `audit_config_tree` |
@@ -67,7 +80,7 @@
 | `get_type_hierarchy` | 获取完整的类继承层次结构 |
 | `get_bean_dependencies` | 查找 Bean 的依赖（它依赖哪些 Bean） |
 | `get_bean_dependents` | 查找依赖该 Bean 的其他 Bean |
-| `find_related_tests` | 查找与源代码相关的测试类 |
+| `find_related_tests` | 查找与源代码相关的测试类（full 档底层工具；core facade 的 `jcode_impact mode:"tests"` 自 3.8.0 起改用独立测试选择分析器，不再调用此工具） |
 | `reindex` | 在后台触发完整重建索引，立即返回 `status=accepted` 与 `job_id`（不会因全量索引耗时触发 MCP 超时）；任务对象的 `errors`/`warnings`/`ast_usage_pending_files` 报告 Java 解析错误、非 Java 告警与 AST 用法待重试文件 |
 | `index_status` | 获取当前索引状态与统计信息；支持 `job_id`，返回新鲜度（`last_indexed_commit` / `head_commit` / `changed_files` / `state`）、AST 用法证据完整性（`ast_usage_version` / `ast_usage_expected_version` / `ast_usage_complete` / `ast_usage_pending_files` / `ast_usage_pending_sample`）与后台任务进度 |
 | `search_symbols` | 高级符号搜索，支持类型/注解过滤 |

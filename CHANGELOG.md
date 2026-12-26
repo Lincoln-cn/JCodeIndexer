@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.8.0] - 2026-12-26
+
+### Added
+- **`jcode_impact` `mode:"tests"` 升级为最小测试选择（C2，[#18](https://github.com/Lincoln-cn/JCodeIndexer/issues/18)）**
+  - 输入：`name`（变更方法或类，语义同 `paths`）；`files[]`（改动文件，相对项目根或项目内绝对路径，按整文件变更处理）；`base` / `head`（git diff 范围：只给 `base` 时比较 `base` 与工作区含未跟踪新文件，给 `head` 时比较 `base..head` 两个提交；都不传且未给 `name`/`files` 时按 `base=HEAD` 的工作区 diff 自动定位改动）；`depth` 0–5（默认 3，超过 5 截断到 5，负数报错）；`max_changes` 1–50（默认 20，超过 50 截断到 50）；`limit` 默认 5、上限 200（每页强关联测试数）；`cursor`、`offset`、`summary_only`、`verbose`、`detail`、`max_result_bytes`、`fields`、`project` 沿用统一信封语义。
+  - 方法级改动沿与 `paths` 相同的调用图（节点预算 200、深度上限 5）做倒向 BFS 到测试方法；字段/类级改动只在 `changes[]` 列出并标注状态，不进入调用图。测试识别仅覆盖 Java 方法上的 JUnit 4/5 注解 `@Test`、`@ParameterizedTest`、`@RepeatedTest`、`@TestFactory`、`@TestTemplate`。
+  - `tests[]`：`{test, test_class, method, file, line, selector, bucket, confidence, depth, covers[]}`。`test` 为测试方法限定名，`selector` 为 `类限定名#方法名`，`bucket` 为 `direct`（≤1 跳）或 `transitive`；`confidence`/`depth` 取最佳覆盖路径；`covers[]` 每项 `{changed_symbol, bucket, confidence, depth, reason, edges[]}`，`reason` 为 `调用者 → … → 被调用者` 路径串，`edges[]` 每跳 `{from, to, kind, confidence, file, line}`。只有最低边置信度为 `exact` 或 `inferred` 的路径进入 `tests[]`；`tests[]` 按 `bucket`、置信度、`depth`、`test` 排序。
+  - `changes[]`：`{symbol, kind, file, line, status, covered_by_tests?}`，`kind` 为 `method`/`field`/`class`，`status` 为 `covered`/`weak_only`/`no_test_found`（`covered_by_tests` 仅方法级）。
+  - `weak_candidates[]`（最多 200 条，不计入 `tests[]`）：`name_only_path`（最低边为 `name_only` 的可达测试，含 `bucket`、`test`、`test_class`、`method`、`file`、`line`、`changed_symbol`、`confidence:"name_only"`、`depth`、`reason`、`edges[]`）与 `name_pattern`（`test_mappings` 的测试类名推断，含 `bucket`、`test_class`、`source_class`、`mapping_type:"NAME_PATTERN"`、`file`）。
+  - `suggested_commands[]`：`{tool, command, executed:false, covers_tests}`，仅当强关联测试 ≤50 且识别到构建方式（`pom.xml` → Maven；`build.gradle`/`build.gradle.kts`/`gradlew` → Gradle）时给出一条建议命令（Maven `-Dtest=类#方法+方法,…`；Gradle `--tests "类.方法"`），**从不执行**；测试超过 50 个时不生成单条命令并在 `risks` 说明。
+  - 信封：`answer`、`evidence`（本页每个强关联测试一条最靠近改动符号的调用点，最多 5 条，带 `evidence_truncated`/`evidence_total`/`evidence_omitted`/`evidence_note`）、`counts`、`tests[]`、`changes[]`、`weak_candidates[]`、`suggested_commands[]`、`risks[]`、`verify`（最多 2 条：首个改动方法简单名的 `git grep -n -F '<simpleName>'` 与首个 `read <file>:<line>`）、`next.cursor`、`index`（可选 `index_notice`）、`truncated`/`truncated_reason`、`report`、`boundary_nodes`（仅 `depth_limited` 时）。
+  - `counts`：`total`、`returned`、`has_more`、`tests_total`、`tests_returned`、`direct`、`transitive`、`weak_candidates_total`、`weak_candidates_returned`、`changes_total`、`changes_listed`、`changes_truncated`、`covered_changes`、`weak_only_changes`、`uncovered_changes`、`depth_limited`、`node_budget`（200）、`node_budget_hit`、`boundary_nodes`。`report`：`offset`、`limit`、`returned`、`total`、`has_more`、`next_offset`、`stop_reason`、`truncated_reason`、`node_budget_hit`、`depth_limited`、`changes_total`、`changes_listed`、`changes_truncated`、`weak_candidates_total`、`suggested_commands_count`。
+  - 截断：`truncated_reason` 取 `byte_budget`（brief 字节预算减页）/ `limit`（有下一页）/ `changes_truncated`（变更符号超过 `max_changes`）/ `node_budget` / `depth_limit` / `weak_candidates_truncated` 或空串。无强关联测试时 `answer` 明确写“未发现与这些改动关联的测试，不能据此跳过测试”，且索引非 fresh 时不作为确定性结论。
+  - `summary_only=true` 只返回摘要信封（`answer`、`counts`、`risks`、`verify`、`next`、`index`、`truncated`、`truncated_reason`、`expanded:false`、`detail_omitted:true`，不返回 `tests[]`/`changes[]`/`weak_candidates[]`/`suggested_commands[]`/`report`/`evidence`）；`counts.returned`/`tests_returned`/`weak_candidates_returned` 为 0，`answer` 不声称“本页返回 N 条”；去掉 `summary_only` 后用同一参数或 `next.cursor` 展开同页。
+  - 边界：与 `paths` 相同——基于索引内 `calls` 表名称级边、字段声明类型推断与接口/重写虚派发，**不启用**符号求解器；参数/局部变量/链式/表达式接收者不做类型解析；反射、动态代理、字符串/SpEL/配置驱动调用与容器事件总线不产生边；重载共用同一方法限定名节点；跨模块或未索引源码不在图内。不推断 MockMvc 路由字符串、配置键、Bean 名称与测试的语义关联；本模式是静态选择，不是测试执行器。
+- **破坏性变更（`jcode_impact mode:"tests"` 契约）**：`tests` 不再是 `find_related_tests` 的薄封装。旧参数 `class_name`、`symbol_name`、`interface_name`、`method_name`、`symbol_id`、`direction` 传入 `tests` 模式时明确报错并给出替换方式（不再静默忽略）；旧响应中的 `related_tests` 字段移除，测试改为一等 `tests[]` / `changes[]` / `weak_candidates[]` / `suggested_commands[]`。底层工具 `find_related_tests` 仍在 full 档保留。
+- 新增 `analysis/ImpactTestsAnalyzer`（改动解析、有界调用图测试搜索、弱候选与建议命令）、`util/GitInfo.diffHunksAgainst(Path, String, String)` 与 `GitInfo.resolveCommit(Path, String)`（行级 diff 定位改动；复用既有 `untrackedPaths`）；新增 `mcp/ImpactTestsFacadeTest`（5 个用例）。
+
+### Compatibility
+- 仅 `jcode_impact` 的 `tests` 模式契约升级（见上）；`paths`/`references`/`implementations`/`overrides`/`precheck`/`changes` 语义不变；full 档 32/34 工具（含 `find_related_tests`）、配置键、索引格式/数据库 schema 与 `/v1/refresh` 不变，无迁移。
+
+### Tests
+- 全量离线 `mvn -o test`（JDK 21）：770 tests，0 failures，0 errors，0 skipped，BUILD SUCCESS；其中 `ImpactTestsFacadeTest` 5 个用例全部通过（多跳强关联分层与路径证据、接口虚派发 inferred 传递、弱候选隔离、git diff 行级定位与整文件语义、`summary_only`/分页/参数校验）。
+
 ## [3.7.1] - 2026-12-26
 
 ### Fixed

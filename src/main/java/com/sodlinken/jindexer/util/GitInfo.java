@@ -134,6 +134,51 @@ public final class GitInfo {
         return normalizePaths(out);
     }
 
+    /**
+     * 返回统一 diff（-U0、相对 projectRoot 路径）文本，供 jcode_impact tests 的行级变更定位使用。
+     *
+     * <p>headCommit 为空时比较 baseCommit 与当前工作区（已跟踪文件的已提交差异 + 暂存/未暂存改动）；
+     * 否则比较 baseCommit..headCommit 两个提交。base/head 都会先解析为真实 commit，避免把选项当成 ref。
+     * 非 git 仓库、ref 无效或 git 不可用时返回 null（调用方不得把 null 当作“没有变更”）。</p>
+     */
+    public static String diffHunksAgainst(Path projectRoot, String baseCommit, String headCommit) {
+        if (projectRoot == null || baseCommit == null || baseCommit.isBlank()) return null;
+        String base = baseCommit.trim();
+        if (base.startsWith("-") || base.chars().anyMatch(Character::isISOControl)) return null;
+        String baseSha = resolveCommit(projectRoot, base);
+        if (baseSha == null) return null;
+        boolean compareCommits = headCommit != null && !headCommit.isBlank();
+        List<String> args = new ArrayList<>();
+        args.add("-c");
+        args.add("core.quotePath=false");
+        args.add("diff");
+        args.add("--no-color");
+        args.add("--no-ext-diff");
+        args.add("--no-renames");
+        args.add("--unified=0");
+        args.add("--relative");
+        args.add(baseSha);
+        if (compareCommits) {
+            String head = headCommit.trim();
+            if (head.startsWith("-") || head.chars().anyMatch(Character::isISOControl)) return null;
+            String headSha = resolveCommit(projectRoot, head);
+            if (headSha == null) return null;
+            args.add(headSha);
+        }
+        return runGit(projectRoot, 10, args.toArray(new String[0]));
+    }
+
+    /** 把 ref 解析成真实 commit SHA；无效（如不存在、不是 commit）时返回 null。 */
+    public static String resolveCommit(Path projectRoot, String ref) {
+        if (projectRoot == null || ref == null || ref.isBlank()) return null;
+        String r = ref.trim();
+        if (r.startsWith("-") || r.chars().anyMatch(Character::isISOControl)) return null;
+        String resolved = runGit(projectRoot, 5, "rev-parse", "--verify", "--quiet", r + "^{commit}");
+        if (resolved == null) return null;
+        String sha = resolved.trim();
+        return isSha(sha) ? sha : null;
+    }
+
     private static List<String> normalizePaths(String output) {
         List<String> paths = new ArrayList<>();
         for (String line : output.split("\\R")) {

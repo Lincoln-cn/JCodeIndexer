@@ -131,8 +131,9 @@ java -jar java-code-indexer-VERSION.jar --project-root /path/to/your/java-projec
 
 > `command` 必须指向 Java 21+ 运行时。若 `JAVA_HOME` 已指向 JDK 21，可使用 `"${JAVA_HOME}/bin/java"`。
 
-## 当前版本能力亮点（3.7.1）
+## 当前版本能力亮点（3.8.0）
 
+- **最小测试选择（`jcode_impact mode="tests"`，3.8.0，[#18](https://github.com/Lincoln-cn/JCodeIndexer/issues/18)，原地升级且不向后兼容旧 `tests` 响应）**：输入 `name`（变更方法或类）和/或 `files[]`，或由 `base`/`head` 指定的 git diff（默认比较 `HEAD` 与工作区含未跟踪新文件；给 `head` 时比较两个提交）；`depth` 0–5（默认 3）、`max_changes` 1–50（默认 20）。方法级改动沿与 `paths` 相同的调用图倒向找测试；`tests[]` 每项为 `{test, test_class, method, file, line, selector, bucket, confidence, depth, covers[]}`，`covers[]` 带 `changed_symbol`、`bucket`（`direct` ≤1 跳 / `transitive`）、`confidence`、`depth`、`reason`（调用路径）与 `edges[]`（每跳 `from`/`to`/`kind`/`confidence`/`file:line`）。仅最低边置信度为 `exact`/`inferred` 的测试进入 `tests[]`；`name_only` 路径与测试类名推断只进入 `weak_candidates[]`（不计入强关联）。`changes[]` 标 `covered`/`weak_only`/`no_test_found`；`suggested_commands[]` 仅给出 Maven/Gradle 建议命令且 `executed:false`（强关联测试超过 50 个时不给单条命令）；从不执行测试。只识别 Java 方法上的 JUnit 4/5 注解，不推断 MockMvc 路由字符串、配置键或 Bean 名称到测试的语义关联。零强关联时明确写“未发现与这些改动关联的测试，不能据此跳过测试”。`summary_only` 不返回 `tests[]` 等明细（`counts.returned=0`）。**破坏性变更**：不再接受旧参数 `class_name`/`symbol_name`/`interface_name`/`method_name`/`symbol_id`/`direction`（明确报错），旧 `related_tests` 字段移除；底层 `find_related_tests` 工具仍在 full 档保留。静态边界见下。
 - **3.7.1 补丁修复**：`jcode_impact` 的 `paths` 在 `summary_only:true` 时 `answer` 不再声称“本页返回 N 条”（该模式不返回 `paths` 明细，`counts.returned=0`，去掉 `summary_only` 或用 `next.cursor` 展开）；`precheck` 仅传 `symbol_name`/`interface_name`/`class_name` 时回退到已校验的 `name`，不再返回 `JsonNull`（[#36](https://github.com/Lincoln-cn/JCodeIndexer/issues/36)）。不改变工具参数与 schema。
 - **传递影响与调用链（`jcode_impact mode="paths"`，3.7.0，[#17](https://github.com/Lincoln-cn/JCodeIndexer/issues/17)）**：有界多跳调用链。`direction` 为 `callers`（默认，谁调用它）/ `callees`（它调用了谁）/ `both`，`depth` 为 0–5（默认 3）；起点用 `name`（方法限定名、唯一后缀、简单名或类名）或 `symbol_id`。`paths[]` 每项带 `root`、`symbol`、`depth`、`confidence` 与 `edges[]`（每跳 `from`、`to`、`kind`、`confidence`、`file:line`）；`entry_points` 每项为 `{kind, node, symbol, detail, file, line}`，`kind` 取 `http_route`（命中 `api_routes`）、`scheduled`、`event_listener`、`messaging_listener`（`@KafkaListener`、`@RabbitListener` 等）或 `test`（`test_mappings` 关联测试类），仅 `callers`/`both` 返回。边类型 `direct_call` / `interface_impl` / `override`，置信度 `exact`（限定名命中）/ `inferred`（字段声明类型或上下级类型推断）/ `name_only`（简单名唯一候选）。调用环会终止并以 `{symbols, edges}` 写入 `cycles`；节点上限 200，`node_budget_hit` 报告节点预算耗尽，`depth_limited` 时顶层附 `boundary_nodes`（深度边界节点限定名列表），`truncated`/`truncated_reason` 报告截断；未解析/歧义调用单列在 `unresolved`（`{from, name, reason, candidates, file, line}`）；`summary_only`、`next.cursor` 与 `verify` 沿用统一信封。静态边界见下。
 - **配置追踪证据前移（`jcode_config mode="trace"`）**：brief 的 `evidence[]` 纳入命中的绑定，带 `file`、`line`、`field_path`、`matched_key`、`match_type`（`exact` / `parent_prefix` / `child_binding`）与可读 `note`；answer 与 `report.summary` 汇总 `bindings_by_match`、`value_reads_note`。`field_path` 是所属 `FIELD` 符号的完整限定名；`Environment` 读取点属于 `METHOD`，只给方法限定名、不伪造字段路径。`parent_prefix` 表示查询的是子键而绑定落在父配置对象上，**不是**该叶子键独立存在的证明——仅由父键前缀承接时，answer 明确说明未精确命中该子键（`parent_prefix_only:true`）。`value_reads=0` 只表示“当前静态可解析的 `@Value` 读取点中未发现”，不等于配置无人使用。
@@ -183,12 +184,12 @@ java -jar java-code-indexer-VERSION.jar --project-root /path/to/your/java-projec
 
 ## Roadmap
 
-以下各项中，C1 已在 3.7.0 实现（见上文）；其余为**计划中**或**探索中**的能力，**不是当前已实现的能力**。版本号与优先级只是建议节奏，不构成交付承诺。每项能力的问题、最小形态与验收问题见对应 issue。
+以下各项中，C1 已在 3.7.0 实现、C2 已在 3.8.0 实现（见上文）；其余为**计划中**或**探索中**的能力，**不是当前已实现的能力**。版本号与优先级只是建议节奏，不构成交付承诺。每项能力的问题、最小形态与验收问题见对应 issue。
 
 | 编号 | 能力 | 状态 | 建议目标版本 | Issue |
 | --- | --- | --- | --- | --- |
 | C1 | 传递影响与调用链（Transitive Impact & Call Chains） | Implemented（3.7.0） | 3.7.0 已交付 | [#17](https://github.com/Lincoln-cn/JCodeIndexer/issues/17) |
-| C2 | 最小测试选择（Impacted Test Selection） | Planned | 3.8.0（依赖 C1） | [#18](https://github.com/Lincoln-cn/JCodeIndexer/issues/18) |
+| C2 | 最小测试选择（Impacted Test Selection） | Implemented（3.8.0） | 3.8.0 已交付 | [#18](https://github.com/Lincoln-cn/JCodeIndexer/issues/18) |
 | C3 | 配置到行为链路（Config-to-Behavior Trace） | Planned | 3.9.0 | [#19](https://github.com/Lincoln-cn/JCodeIndexer/issues/19) |
 | C4 | 变更风险摘要（Change Risk Summary） | Planned | 3.10.0（聚合 C1–C3） | [#20](https://github.com/Lincoln-cn/JCodeIndexer/issues/20) |
 | C5 | 跨层契约图（Cross-Layer Contract Map） | Planned | P1 排期 | [#21](https://github.com/Lincoln-cn/JCodeIndexer/issues/21) |
@@ -214,7 +215,7 @@ mvn package -q -DskipTests
 # 索引本项目
 java -jar target/java-code-indexer-*-shaded.jar --project-root . --index
 
-# 运行全量测试（3.7.1：765 tests，JDK 21 离线 mvn -o test）
+# 运行全量测试（3.8.0：770 tests，JDK 21 离线 mvn -o test）
 mvn test
 ```
 

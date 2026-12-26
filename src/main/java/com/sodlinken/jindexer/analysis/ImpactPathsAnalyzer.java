@@ -84,7 +84,7 @@ public class ImpactPathsAnalyzer {
 
     // ------------------------------------------------------------------ 内部结构
 
-    private static final class Dangling {
+    static final class Dangling {
         final String from;
         final String name;
         final String reason;
@@ -102,7 +102,7 @@ public class ImpactPathsAnalyzer {
         }
     }
 
-    private static final class Graph {
+    static final class Graph {
         final Map<String, List<Symbol>> methodsByQual = new LinkedHashMap<>();
         final Map<String, List<Symbol>> methodsByName = new LinkedHashMap<>();
         /** owner 限定名 → (字段名 → 字段声明类型)；用于解析 scope 为字段接收者的名称级调用。 */
@@ -130,7 +130,7 @@ public class ImpactPathsAnalyzer {
         }
     }
 
-    private static final class CInfo {
+    static final class CInfo {
         final String qualifiedName;
         final String simpleName;
         final String superClass;
@@ -145,7 +145,7 @@ public class ImpactPathsAnalyzer {
         }
     }
 
-    private static final class Node {
+    static final class Node {
         final String symbol;
         final Node parent;
         final Edge treeEdge;
@@ -165,7 +165,7 @@ public class ImpactPathsAnalyzer {
         }
     }
 
-    private static final class BfsRun {
+    static final class BfsRun {
         final LinkedHashMap<String, Node> visited = new LinkedHashMap<>();
         final List<Cycle> cycles = new ArrayList<>();
         final List<String> boundary = new ArrayList<>();
@@ -173,7 +173,7 @@ public class ImpactPathsAnalyzer {
         boolean depthLimited;
     }
 
-    private static final Comparator<Edge> EDGE_ORDER = Comparator
+    static final Comparator<Edge> EDGE_ORDER = Comparator
         .comparing(Edge::from, Comparator.nullsFirst(Comparator.naturalOrder()))
         .thenComparing(Edge::to, Comparator.nullsFirst(Comparator.naturalOrder()))
         .thenComparing(Edge::kind, Comparator.nullsFirst(Comparator.naturalOrder()))
@@ -315,7 +315,7 @@ public class ImpactPathsAnalyzer {
 
     // ------------------------------------------------------------------ 根解析
 
-    private List<Symbol> resolveRoots(String name, Long symbolId, StorageService storage,
+    List<Symbol> resolveRoots(String name, Long symbolId, StorageService storage,
                                       Map<String, Symbol> classByQual, Map<String, List<Symbol>> classesBySimple,
                                       Graph g) throws SQLException {
         LinkedHashMap<String, Symbol> found = new LinkedHashMap<>();
@@ -373,7 +373,7 @@ public class ImpactPathsAnalyzer {
 
     // ------------------------------------------------------------------ 调用边
 
-    private void buildCallEdges(StorageService storage, Graph g) throws SQLException {
+    void buildCallEdges(StorageService storage, Graph g) throws SQLException {
         for (Call c : storage.findAllCalls()) {
             String from = c.callerMethod();
             String callee = c.calleeMethod();
@@ -527,7 +527,7 @@ public class ImpactPathsAnalyzer {
 
     // ------------------------------------------------------------------ 虚派发推断边
 
-    private void buildDispatchEdges(List<Symbol> methodSymbols, List<Symbol> classSymbols,
+    void buildDispatchEdges(List<Symbol> methodSymbols, List<Symbol> classSymbols,
                                     Map<String, Symbol> classByQual, Map<String, List<Symbol>> classesBySimple,
                                     Graph g) {
         if (classSymbols.isEmpty()) return;
@@ -697,7 +697,7 @@ public class ImpactPathsAnalyzer {
 
     // ------------------------------------------------------------------ BFS
 
-    private BfsRun runBfs(boolean callersMode, List<String> roots, int maxDepth, Graph g) {
+    BfsRun runBfs(boolean callersMode, List<String> roots, int maxDepth, Graph g) {
         BfsRun run = new BfsRun();
         ArrayDeque<Node> queue = new ArrayDeque<>();
         for (String r : roots) {
