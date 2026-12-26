@@ -2435,6 +2435,9 @@ public class McpServer {
             item.put("matched_key", bKey);
             item.put("match_type", matchType);
             item.put("match_label", configMatchLabel(matchType));
+            if ("parent_prefix".equals(matchType)) {
+                item.put("note", "父键前缀承接：未精确命中查询子键，未证明该子键存在");
+            }
             item.put("field_name", b.fieldName());
             item.put("binding_type", b.bindingType());
             item.put("file", b.filePath());
@@ -2466,6 +2469,14 @@ public class McpServer {
         summary.put("environment_reads", envCount);
         summary.put("config_entries_by_match", entriesByMatch);
         summary.put("bindings_by_match", bindingsByMatch);
+        int exactKeyMatches = entriesByMatch.getOrDefault("exact", 0) + bindingsByMatch.getOrDefault("exact", 0);
+        boolean onlyParentAssociation = entryMatchCount + bindingMatchCount > 0
+            && exactKeyMatches == 0
+            && entriesByMatch.keySet().stream().allMatch("parent_entry"::equals)
+            && bindingsByMatch.keySet().stream().allMatch("parent_prefix"::equals)
+            && (entriesByMatch.containsKey("parent_entry") || bindingsByMatch.containsKey("parent_prefix"));
+        summary.put("exact_key_matches", exactKeyMatches);
+        summary.put("parent_prefix_only", onlyParentAssociation);
         summary.put("value_reads_note", configValueReadsNote(valueCount));
         summary.put("config_entries_returned", configEntries.size());
         summary.put("bindings_returned", bindings.size());
@@ -2478,7 +2489,8 @@ public class McpServer {
         out.put("bindings", bindings);
         out.put("summary", summary);
         out.put("coverage", "键名按 relaxed binding 规范化（点分段 + kebab-case），支持父键/子键前缀关联；.env 键按下划线转点号近似匹配。"
-            + "bindings.match_type：exact=精确叶子键绑定，parent_prefix=父键前缀承接子键（查询子键、绑定在父配置对象），child_binding=查询父键、命中其子键绑定；config_entries.match_type 同样区分 exact / child_entry / parent_entry。"
+            + "bindings.match_type：exact=精确叶子键绑定，parent_prefix=父键前缀承接子键（查询子键、绑定在父配置对象；只证明父键关系，未精确命中该子键，未证明该叶子键存在），child_binding=查询父键、命中其子键绑定；config_entries.match_type 同样区分 exact / child_entry / parent_entry。"
+            + "仅当存在 exact 命中时才证明查询键本身被静态配置或绑定；parent_prefix / parent_entry 是父级关联证据，不等于该子键存在、已配置或已读取。"
             + "覆盖范围仅限静态可解析内容：@ConfigurationProperties 字段（camelCase 自动转 kebab-case）、字段上的 @Value(\"${key:default}\")、"
             + "接收者名称含 env 的 getProperty/getRequiredProperty/containsProperty(\"key\") 字面量调用。"
             + "常量拼接、嵌套占位符、构造器参数/方法参数上的 @Value、通过 java.util.Properties 或自定义封装读取的配置、第三方 jar 不在覆盖范围；"
@@ -4956,11 +4968,11 @@ public class McpServer {
         }
 
         Map<String, Object> pag = shaped.get("pagination") instanceof Map<?, ?> m ? castMap(m) : null;
-        boolean hasMore = Boolean.TRUE.equals(shaped.get("has_more")) || facadeHasMore(pag);
-        int nextOffset = shaped.get("next_offset") instanceof Number no ? no.intValue() : facadeNextOffset(pag, primaryKey);
+        List<String> matchedLists = facadeMatchedLists(toolName, mode, primaryKey);
+        boolean hasMore = facadeHasMore(shaped, pag, matchedLists);
+        int nextOffset = facadeNextOffset(shaped, pag, matchedLists);
         if (nextOffset < 0) nextOffset = offset + pageSize;
-        String stopReason = shaped.get("stop_reason") != null ? String.valueOf(shaped.get("stop_reason"))
-            : (pag != null && pag.get("stop_reason") != null ? String.valueOf(pag.get("stop_reason")) : null);
+        String stopReason = facadeStopReason(shaped, pag, matchedLists);
         Map<String, Object> indexStamp = facadeIndexStamp(args, pendingAutoRefresh, refreshOutcome);
         String answer = facadeAnswer(toolName, mode, primaryKey, shapedForAnswer, reportExtra, hasMore, indexStamp);
         List<String> verify = facadeVerify(toolName, mode, primaryKey, args, shapedForAnswer);
@@ -5007,7 +5019,17 @@ public class McpServer {
         }
         envelope.put("answer", answer);
         envelope.put("evidence", evidence);
-        if (evidence.isEmpty()) envelope.put("evidence_note", facadeEvidenceNote(shaped, primaryKey));
+        int evidenceTotal = facadeEvidenceAvailable(shaped, primaryKey);
+        int evidenceOmitted = Math.max(0, evidenceTotal - evidence.size());
+        if (evidenceOmitted > 0) {
+            // brief 的 evidence 有展示上限，但必须自描述：不能出现 total=6、evidence=5、truncated=false 的静默漏条。
+            envelope.put("evidence_truncated", true);
+            envelope.put("evidence_total", evidenceTotal);
+            envelope.put("evidence_omitted", evidenceOmitted);
+            envelope.put("evidence_note", facadeEvidenceOmissionNote(shaped, primaryKey, evidence.size(), evidenceTotal, evidenceOmitted, verbose));
+        } else if (evidence.isEmpty()) {
+            envelope.put("evidence_note", facadeEvidenceNote(shaped, primaryKey));
+        }
         envelope.put("verify", verify);
         envelope.put("next", hasMore ? Map.of("cursor", encodeFacadeCursor(toolName, nextOffset, queryHash)) : JsonNull.INSTANCE);
         envelope.put("index", indexStamp);
@@ -5709,23 +5731,66 @@ public class McpServer {
         return out;
     }
 
-    private static boolean facadeHasMore(Map<String, Object> pag) {
-        if (pag == null) return false;
-        if (Boolean.TRUE.equals(pag.get("has_more"))) return true;
-        for (Object v : pag.values()) {
-            if (v instanceof Map<?, ?> m && Boolean.TRUE.equals(m.get("has_more"))) return true;
-        }
-        return false;
+    /**
+     * facade 的 matched_results 对应的分页列表。trace 的绑定与配置项共同组成匹配结果；
+     * 其余 facade 只看主结果列表，不能把辅助诊断列表（如 audit 的 framework_usage）的 has_more
+     * 当成候选还能继续展开。audit 在筛到 0 条时 next 必须为 null，而不是指向辅助列表的分页。
+     */
+    private static List<String> facadeMatchedLists(String toolName, String mode, String primaryKey) {
+        if ("jcode_config".equals(toolName) && "trace".equals(mode)) return List.of("bindings", primaryKey);
+        return List.of(primaryKey);
     }
 
-    private static int facadeNextOffset(Map<String, Object> pag, String primaryKey) {
-        if (pag == null) return -1;
-        if (pag.get(primaryKey) instanceof Map<?, ?> pm && pm.get("next_offset") instanceof Number n) return n.intValue();
-        if (pag.get("next_offset") instanceof Number n) return n.intValue();
-        for (Object v : pag.values()) {
-            if (v instanceof Map<?, ?> m && m.get("next_offset") instanceof Number n) return n.intValue();
+    private static boolean facadeHasMore(Map<String, Object> shaped, Map<String, Object> pag, List<String> matchedLists) {
+        if (pag != null) {
+            boolean selectedNested = false;
+            for (String key : matchedLists) {
+                if (pag.get(key) instanceof Map<?, ?> m) {
+                    selectedNested = true;
+                    if (Boolean.TRUE.equals(m.get("has_more"))) return true;
+                }
+            }
+            if (selectedNested) return false;
+            if (Boolean.TRUE.equals(pag.get("has_more"))) return true;
         }
-        return -1;
+        return Boolean.TRUE.equals(shaped.get("has_more"));
+    }
+
+    private static int facadeNextOffset(Map<String, Object> shaped, Map<String, Object> pag, List<String> matchedLists) {
+        if (pag != null) {
+            boolean selectedNested = false;
+            Integer minNext = null;
+            for (String key : matchedLists) {
+                if (pag.get(key) instanceof Map<?, ?> m) {
+                    selectedNested = true;
+                    if (Boolean.TRUE.equals(m.get("has_more")) && m.get("next_offset") instanceof Number n) {
+                        minNext = minNext == null ? n.intValue() : Math.min(minNext, n.intValue());
+                    }
+                }
+            }
+            if (selectedNested) return minNext == null ? -1 : minNext;
+            if (pag.get("next_offset") instanceof Number n) return n.intValue();
+        }
+        return shaped.get("next_offset") instanceof Number n ? n.intValue() : -1;
+    }
+
+    /** 只读取 matched_results 对应列表的停止原因，忽略审计等工具辅助诊断列表的 limit/byte_budget。 */
+    private static String facadeStopReason(Map<String, Object> shaped, Map<String, Object> pag, List<String> matchedLists) {
+        if (pag != null) {
+            boolean selectedNested = false;
+            String first = null;
+            for (String key : matchedLists) {
+                if (pag.get(key) instanceof Map<?, ?> m) {
+                    selectedNested = true;
+                    Object reason = m.get("stop_reason");
+                    if ("byte_budget".equals(reason)) return "byte_budget";
+                    if (first == null && reason != null) first = String.valueOf(reason);
+                }
+            }
+            if (selectedNested) return first;
+            if (pag.get("stop_reason") != null) return String.valueOf(pag.get("stop_reason"));
+        }
+        return shaped.get("stop_reason") != null ? String.valueOf(shaped.get("stop_reason")) : null;
     }
 
     private static List<Map<String, Object>> facadeEvidence(Map<String, Object> shaped, String primaryKey) {
@@ -5753,6 +5818,33 @@ public class McpServer {
             }
         }
         return out;
+    }
+
+    /** 可供 brief evidence 列出的条目总数（不是 evidence 实际返回数）。 */
+    private static int facadeEvidenceAvailable(Map<String, Object> shaped, String primaryKey) {
+        int total = 0;
+        if ("config_entries".equals(primaryKey) && shaped.get("bindings") instanceof List<?> bindings) {
+            for (Object o : bindings) if (o instanceof Map<?, ?>) total++;
+        }
+        if (shaped.get(primaryKey) instanceof List<?> list) {
+            for (Object o : list) if (o instanceof Map<?, ?>) total++;
+        }
+        return total;
+    }
+
+    private static String facadeEvidenceOmissionNote(Map<String, Object> shaped, String primaryKey,
+                                                     int listed, int total, int omitted, boolean verbose) {
+        List<String> lists = new ArrayList<>();
+        if ("config_entries".equals(primaryKey) && shaped.get("bindings") instanceof List<?>) lists.add("bindings");
+        if (shaped.get(primaryKey) instanceof List<?>) lists.add(primaryKey);
+        String available = lists.isEmpty() ? primaryKey : String.join("、", lists);
+        if (verbose) {
+            return "brief evidence 省略 " + omitted + " 条（共 " + total + " 条可列；顶层 evidence 只列前 "
+                + listed + " 条摘要）。当前已传 verbose:true，完整列表见 " + available + "。";
+        }
+        return "brief evidence 省略 " + omitted + " 条（共 " + total + " 条可列，本页仅列前 " + listed
+            + " 条摘要）；这是 evidence 展示上限，不表示这些结果不存在。用 verbose:true（或 detail:\"full\"）查看完整列表："
+            + available + "。";
     }
 
     private static void addFacadeEvidenceItem(List<Map<String, Object>> out, Map<String, Object> item, String primaryKey,
@@ -5855,7 +5947,9 @@ public class McpServer {
             counts.put("expanded", false);
             counts.put("has_more", hasMore);
             counts.put("total_scope", "matched_results");
-            counts.put("note", "summary_only=true：未返回明细列表；has_more=true 表示还有明细可展开，用 next.cursor 去掉 summary_only 后从当前 offset 查看。");
+            counts.put("note", hasMore
+                ? "summary_only=true：未返回明细列表；has_more=true 表示在当前过滤条件下仍有匹配明细可展开，用 next.cursor 去掉 summary_only 后从当前 offset 查看。"
+                : "summary_only=true：未返回明细列表；当前过滤条件下没有更多匹配明细可经 next.cursor 继续展开（next=null）。has_more 只描述 matched_results 的分页：total=0 时可对照 filtered_out_candidates / uncertain_filtered_out 判断是否被过滤，辅助诊断列表的分页不计入 matched_results。");
         } else {
             if (shaped.get("returned") != null) counts.put("returned", shaped.get("returned"));
             counts.putIfAbsent("returned", page);
@@ -5958,9 +6052,14 @@ public class McpServer {
                 if ("trace".equals(mode)) {
                     Object bindings = summary.get("bindings");
                     Object entries = summary.get("config_entries");
-                    StringBuilder text = new StringBuilder("配置查询（trace）找到 " + (total >= 0 ? total : page) + " 条结果")
-                        .append(tail).append("：配置项 ").append(entries == null ? "?" : entries)
-                        .append("，绑定 ").append(bindings == null ? "?" : bindings).append("。");
+                    boolean parentPrefixOnly = Boolean.TRUE.equals(summary.get("parent_prefix_only"));
+                    StringBuilder text = parentPrefixOnly
+                        ? new StringBuilder("配置查询（trace）仅父键前缀承接：未精确命中该子键，未证明该叶子键存在。")
+                            .append(tail).append("配置项 ").append(entries == null ? "?" : entries)
+                            .append("，绑定 ").append(bindings == null ? "?" : bindings).append("（均为父级关联）。")
+                        : new StringBuilder("配置查询（trace）找到 " + (total >= 0 ? total : page) + " 条结果")
+                            .append(tail).append("：配置项 ").append(entries == null ? "?" : entries)
+                            .append("，绑定 ").append(bindings == null ? "?" : bindings).append("。");
                     if (summary.get("bindings_by_match") instanceof Map<?, ?> m && !m.isEmpty()) {
                         text.append("绑定命中类型：");
                         boolean first = true;
@@ -5979,6 +6078,11 @@ public class McpServer {
                                     break;
                                 }
                             }
+                        }
+                        if (parentPrefixOnly) {
+                            text.append("该结果仅说明查询键位于已命中的父配置对象/父键路径下，不表示该子键已配置、已绑定或已读取。");
+                        } else if (m.get("parent_prefix") instanceof Number parentCount && parentCount.intValue() > 0) {
+                            text.append("注意：其中 parent_prefix 命中只承接父键路径，未精确命中这些查询子键，未证明对应叶子键存在；只有 exact 命中才证明查询键本身存在。");
                         }
                     } else {
                         text.append("未命中配置绑定。");

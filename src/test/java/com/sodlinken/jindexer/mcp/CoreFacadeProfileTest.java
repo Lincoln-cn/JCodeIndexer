@@ -218,6 +218,51 @@ class CoreFacadeProfileTest {
                 }
             }
             """);
+        // 3.6.1：与真实 jairouter 场景一致，父键下 3 个绑定 + 3 个 YAML 叶子，合计 6 条可列证据。
+        write("src/main/resources/config/router/tags-header.yml", """
+            demo:
+              routing:
+                tags-header:
+                  enabled: true
+                  allowed-prefix: x-
+                  sync-interval-ms: 30000
+            """);
+        write("src/main/java/com/example/TagsHeaderProperties.java", """
+            package com.example;
+
+            import org.springframework.boot.context.properties.ConfigurationProperties;
+
+            @ConfigurationProperties(prefix = "demo.routing.tags-header")
+            public class TagsHeaderProperties {
+                private boolean enabled;
+                private String allowedPrefix;
+                private long syncIntervalMs;
+
+                public boolean isEnabled() {
+                    return enabled;
+                }
+
+                public void setEnabled(boolean enabled) {
+                    this.enabled = enabled;
+                }
+
+                public String getAllowedPrefix() {
+                    return allowedPrefix;
+                }
+
+                public void setAllowedPrefix(String allowedPrefix) {
+                    this.allowedPrefix = allowedPrefix;
+                }
+
+                public long getSyncIntervalMs() {
+                    return syncIntervalMs;
+                }
+
+                public void setSyncIntervalMs(long syncIntervalMs) {
+                    this.syncIntervalMs = syncIntervalMs;
+                }
+            }
+            """);
     }
 
     private void write(String relative, String content) throws Exception {
@@ -455,6 +500,52 @@ class CoreFacadeProfileTest {
     }
 
     @Test
+    void configTraceDoesNotClaimAnUnprovenChildKeyWasFound() throws Exception {
+        waitForIndex();
+        JsonObject r = tool("jcode_config", "{\"mode\":\"trace\",\"config_key\":\"demo.cache.redis.no-such-key-jcodeindex-check\"}");
+        String answer = r.get("answer").getAsString();
+        assertFalse(answer.contains("找到 1 条结果"),
+            "parent_prefix 只承接父键，不能开头就说找到该子键的结果: " + answer);
+        assertTrue(answer.contains("仅父键前缀承接"), answer);
+        assertTrue(answer.contains("未精确命中该子键"), answer);
+        assertTrue(answer.contains("未证明该叶子键存在"), answer);
+        JsonObject summary = r.getAsJsonObject("report").getAsJsonObject("summary");
+        assertTrue(summary.get("parent_prefix_only").getAsBoolean(), summary.toString());
+        assertEquals(0, summary.get("exact_key_matches").getAsInt(), summary.toString());
+        assertEquals(1, r.getAsJsonArray("evidence").size(), r.toString());
+        JsonObject binding = r.getAsJsonArray("evidence").get(0).getAsJsonObject();
+        assertEquals("parent_prefix", binding.get("match_type").getAsString(), binding.toString());
+        assertTrue(binding.get("note").getAsString().contains("未证明该子键存在"), binding.toString());
+    }
+
+    @Test
+    void configTraceBriefDisclosesEvidenceOmissionAndVerboseProvidesEveryList() throws Exception {
+        waitForIndex();
+        JsonObject brief = tool("jcode_config", "{\"mode\":\"trace\",\"config_key\":\"demo.routing.tags-header\"}");
+        JsonObject summary = brief.getAsJsonObject("report").getAsJsonObject("summary");
+        assertEquals(3, summary.get("config_entries_returned").getAsInt(), brief.toString());
+        assertEquals(3, summary.get("bindings_returned").getAsInt(), brief.toString());
+        assertEquals(5, brief.getAsJsonArray("evidence").size(), brief.toString());
+        assertTrue(brief.get("evidence_truncated").getAsBoolean(), brief.toString());
+        assertEquals(6, brief.get("evidence_total").getAsInt(), brief.toString());
+        assertEquals(1, brief.get("evidence_omitted").getAsInt(), brief.toString());
+        String note = brief.get("evidence_note").getAsString();
+        assertTrue(note.contains("省略 1 条"), note);
+        assertTrue(note.contains("verbose"), note);
+        for (String text : List.of("config_entries", "bindings")) {
+            assertTrue(note.contains(text), "省略说明应指出可在 verbose 查看哪些完整列表: " + note);
+        }
+
+        JsonObject verbose = tool("jcode_config", "{\"mode\":\"trace\",\"config_key\":\"demo.routing.tags-header\",\"verbose\":true}");
+        assertEquals(3, verbose.getAsJsonArray("config_entries").size(), verbose.toString());
+        assertEquals(3, verbose.getAsJsonArray("bindings").size(), verbose.toString());
+        assertTrue(verbose.getAsJsonArray("config_entries").toString().contains("sync-interval-ms"),
+            "verbose 应包含第三个 YAML 叶子 sync-interval-ms: " + verbose);
+        assertTrue(verbose.get("evidence_truncated").getAsBoolean(), verbose.toString());
+        assertTrue(verbose.get("evidence_note").getAsString().contains("verbose"), verbose.get("evidence_note").getAsString());
+    }
+
+    @Test
     void configTraceDoesNotInventFieldPathForEnvironmentRead() throws Exception {
         waitForIndex();
         JsonObject r = tool("jcode_config", "{\"mode\":\"trace\",\"key\":\"demo.runtime.mode\"}");
@@ -548,6 +639,29 @@ class CoreFacadeProfileTest {
         assertEquals(0, highCounts.get("medium_confidence").getAsInt(), "min_confidence=high 应过滤掉中置信: " + high.toString());
         assertTrue(highCounts.get("all_candidates_total").getAsInt() >= highCounts.get("total_candidates").getAsInt(), high.toString());
         assertEquals("high", highCounts.getAsJsonObject("filters").get("min_confidence").getAsString(), high.toString());
+
+        JsonObject highNoMatch = tool("jcode_audit", "{\"mode\":\"all\",\"min_confidence\":\"high\",\"summary_only\":true,\"include_fields\":true,\"limit\":1}");
+        JsonObject noMatchCounts = highNoMatch.getAsJsonObject("counts");
+        assertEquals(0, noMatchCounts.get("total_candidates").getAsInt(), highNoMatch.toString());
+        assertTrue(noMatchCounts.get("filtered_out_candidates").getAsInt() > 0, highNoMatch.toString());
+        assertFalse(noMatchCounts.get("has_more").getAsBoolean(), "matched_results=0 时不能因辅助列表还有分页而 has_more=true: " + highNoMatch);
+        assertTrue(highNoMatch.get("next").isJsonNull(), "matched_results=0 时 next.cursor 必须为 null: " + highNoMatch);
+        assertFalse(highNoMatch.get("truncated").getAsBoolean(), highNoMatch.toString());
+        String noMatchNote = noMatchCounts.get("note").getAsString();
+        assertTrue(noMatchNote.contains("没有") || noMatchNote.contains("无更多") || noMatchNote.contains("next=null"), noMatchNote);
+
+        JsonObject highBrief = tool("jcode_audit", "{\"mode\":\"all\",\"min_confidence\":\"high\",\"include_fields\":true,\"limit\":1}");
+        assertTrue(highBrief.getAsJsonArray("evidence").isEmpty(), highBrief.toString());
+        assertTrue(highBrief.get("next").isJsonNull(), "matched_results=0 的 brief 也不能给出可翻页 cursor: " + highBrief);
+        assertFalse(highBrief.get("truncated").getAsBoolean(), highBrief.toString());
+
+        // 辅助诊断列表自身被字节预算截断时，也不能污染 matched_results=0 的 has_more/truncated。
+        JsonObject highTiny = tool("jcode_audit", "{\"mode\":\"all\",\"min_confidence\":\"high\",\"summary_only\":true,\"include_fields\":true,\"limit\":1,\"max_result_bytes\":1024}");
+        JsonObject tinyCounts = highTiny.getAsJsonObject("counts");
+        assertEquals(0, tinyCounts.get("total_candidates").getAsInt(), highTiny.toString());
+        assertFalse(tinyCounts.get("has_more").getAsBoolean(), highTiny.toString());
+        assertTrue(highTiny.get("next").isJsonNull(), highTiny.toString());
+        assertFalse(highTiny.get("truncated").getAsBoolean(), highTiny.toString());
 
         JsonObject filtered = tool("jcode_audit", "{\"mode\":\"all\",\"reason\":\"public_api_no_internal_usage\",\"include_fields\":true,\"limit\":100}");
         JsonObject fReport = filtered.getAsJsonObject("report");

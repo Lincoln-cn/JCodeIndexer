@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.6.1] - 2026-12-26
+
+### Fixed
+- **`jcode_config(mode:"trace")` 不再把父前缀承接说成子键命中**：仅由 `parent_prefix` 承接且没有 `exact`/`child_binding` 时，answer 明确说明“未精确命中该子键，也未由子键绑定证实该叶子键存在”；仍保留命中的父键绑定证据与 `parent_prefix_only:true`，不会把请求的不存在子键冒充成已证实配置。混合结果含 exact/child_binding 时仍正常计数，并附父前缀承接的边界说明。
+- **brief 证据省略不再静默**：`jcode_config(mode:"trace")` 的匹配列表同时包含配置项与绑定时，brief 的 `evidence[]` 仍保留 5 条紧凑上限，但超出时输出 `evidence_truncated:true`、`evidence_total`、`evidence_omitted`、`evidence_note` 及被省略的列表名；`verbose:true` / `detail:"full"` 返回完整列表。`truncated` 继续只表示分页/结果字节截断，不把紧凑展示上限误报成数据截断。
+- **`summary_only` / brief 的分页只描述主匹配集合**：`jcode_audit` 等工具在 `total_candidates`、`total` 等主结果为 0 时，不再因辅助诊断列表（`framework_usage`、`read_write_asymmetry`、uncertain）非空而返回 `has_more:true`、无意义的 `next.cursor` 或 `truncated:true`。当前过滤条件下存在更多主结果时才给 cursor；被置信度/原因过滤掉的候选通过 `filtered_out_candidates` 等计数说明，仍需看诊断信息时去掉 `summary_only`。`jcode_config(mode:"trace")` 的配置项与绑定作为一个匹配集合计算分页、下一页与停止原因。
+
+### Compatibility
+- 仅修正输出措辞、紧凑省略披露与游标语义；不新增工具、参数或配置键，不改变索引格式、数据库 schema、full 档契约与 `/v1/refresh`。新增字段均为向后兼容的可选键；`next.cursor` 仍绑定查询条件，可在 summary_only / verbose / 分页投影间复用。
+
+### Tests
+- `CoreFacadeProfileTest` 扩充并覆盖：不存在的子键只返回 `parent_prefix` 时不得称“找到”，以及 `verbose:true` 保留完整 `sync-interval-ms` 与三配置项/三绑定；brief 在超过 5 条时须明确披露省略；`jcode_audit(min_confidence:"high", summary_only:true)` 在候选为 0 时 `has_more:false`、`next:null`、`truncated:false`，且小 `max_result_bytes` 不制造假 cursor。
+- 全量离线 `mvn -o test`（JDK 21）：757 tests，0 failures，0 errors，0 skipped，BUILD SUCCESS；`CoreFacadeProfileTest` 16 个用例全部通过。
+- 对接细节见 `doc/plugin-integration-3.6.1.md`；供 jairouter 复测的随包构建见插件 1.8.1。
+
 ## [3.6.0] - 2026-12-26
 
 ### Added
@@ -19,7 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 版本 `3.6.0`；索引格式、数据库 schema、六个 facade 名称、`full` 档契约与 `/v1/refresh` 保持兼容。旧索引的 `api_routes.symbol_id` 类型兼容读取，但只有重建索引后新写入值才指向 handler 方法。
 
 ### Tests
-- 扩充 `CoreFacadeProfileTest` 到 23 个用例，覆盖 P1–P3 验收：父键承接 brief evidence、完整字段路径不重复、`Environment` 读取点不伪造字段路径与 `value_reads` 说明、exact/reason/confidence 过滤与原因分布、路由 GET/PUT handler 区分与元数据、summary_only 字段与计数语义、cursor projection 切换与 query 改变明确报错、fresh/stale/不完整零结果分支、未知脏文件数文案。
+- `CoreFacadeProfileTest` 覆盖 P1–P3 验收：父键承接 brief evidence、完整字段路径不重复、`Environment` 读取点不伪造字段路径与 `value_reads` 说明、exact/reason/confidence 过滤与原因分布、路由 GET/PUT handler 区分与元数据、summary_only 字段与计数语义、cursor projection 切换与 query 改变明确报错、fresh/stale/不完整零结果分支、未知脏文件数文案。
 - 全量 `mvn -o test`（JDK 21）：755 tests，0 failures，0 errors，0 skipped，BUILD SUCCESS。
 - 插件适配见 `doc/plugin-integration-3.6.0.md`（jcodeindex 插件 1.8.0 捆绑此版本，供 jairouter 开发 agent 复测反馈）。
 
