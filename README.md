@@ -11,7 +11,7 @@ JCodeIndex is more than a symbol table. Built on AST analysis, adapter-based par
 | Task | Reading and grep by hand | With JCodeIndex |
 | --- | --- | --- |
 | Locate a type or method and its references | Search file by file and read surrounding context | Structured queries over symbols and references, returning `file:line` directly |
-| Assess impact before a change | Manually follow references and guess which tests are affected | References, implementations, overrides, tests, and a change precheck in one place |
+| Assess impact before a change | Manually follow references and guess which tests are affected | References, implementations, overrides, tests, a change precheck, and evidence-backed multi-hop call chains in one place |
 | Understand Spring wiring | Dig through annotations and reconstruct injection and conditional relationships | Bean dependencies, reverse dependents, and conditional-wiring evaluation |
 | Find out where configuration takes effect | Cross-check YAML, properties, and code by hand | Config entry → binding field → static read site, with match type |
 | Spot dead code and wiring hazards | Memory and grep, easy to misjudge | Explainable, filterable candidates with confidence and review buckets |
@@ -25,7 +25,7 @@ These capabilities converge into six task facades that return concise answer-fir
 | Facade | Responsibility | Common modes |
 | --- | --- | --- |
 | `jcode_index` | Index status, freshness, and refresh | `status` (default) / `reindex` |
-| `jcode_impact` | Pre-change impact analysis: references, implementations, overrides, tests, precheck, working-tree changes | `references` (default) / `implementations` / `overrides` / `tests` / `precheck` / `changes` |
+| `jcode_impact` | Pre-change impact analysis: references, implementations, overrides, tests, precheck, working-tree changes, transitive impact and call chains | `references` (default) / `implementations` / `overrides` / `tests` / `precheck` / `changes` / `paths` |
 | `jcode_routes` | HTTP routes (method + full path) to handler methods | — |
 | `jcode_beans` | Bean dependencies, reverse dependencies, conditional-wiring evaluation, beans by annotation | `dependencies` (default) / `dependents` / `conditional` / `by_annotation` |
 | `jcode_config` | Config key → binding field → static read site; config tree audit | `trace` (default) / `bindings` / `audit` |
@@ -131,8 +131,9 @@ CLI options such as `--status`, `--search`, `--init`, and the offline audit subc
 
 > `command` must point to a Java 21+ runtime. If `JAVA_HOME` already points to JDK 21, you can use `"${JAVA_HOME}/bin/java"`.
 
-## Highlights in the current version (3.6.1)
+## Highlights in the current version (3.7.0)
 
+- **Transitive impact & call chains (`jcode_impact mode="paths"`, 3.7.0, [#17](https://github.com/Lincoln-cn/JCodeIndexer/issues/17))**: bounded multi-hop call chains. `direction` is `callers` (default — who calls it) / `callees` (what it calls) / `both`, and `depth` is 0–5 (default 3); start from `name` (qualified method name, unique suffix, simple name, or class name) or `symbol_id`. Each hop in `paths[]` carries `from`, `to`, `kind`, `confidence`, and `file:line`; `entry_points` classifies reachable nodes into HTTP routes (`api_routes`), entry annotations such as `@Scheduled`/`@EventListener`, and `test_mappings`-linked test classes (only for `callers`/`both`). Edge kinds are `direct_call` / `interface_impl` / `override`; confidence is `exact` (qualified-name hit) / `inferred` (field declared type, or subtype/supertype inference) / `name_only` (single simple-name candidate). Call cycles terminate and are reported in `cycles`; the node budget is 200, with truncation reported via `node_budget_hit` / `depth_limited` / `boundary_nodes` and `truncated`; unresolved/ambiguous calls are listed in `unresolved`; `summary_only`, `next.cursor`, and `verify` follow the shared envelope. Static boundaries apply — see below.
 - **Config-trace evidence up front (`jcode_config mode="trace"`)**: `evidence[]` in brief results now includes matching bindings with `file`, `line`, `field_path`, `matched_key`, `match_type` (`exact` / `parent_prefix` / `child_binding`), and a readable `note`; the answer and `report.summary` summarize `bindings_by_match` and `value_reads_note`. `field_path` is the fully qualified name of the owning `FIELD`; an `Environment` read is owned by a `METHOD`, so it carries only the owning method's qualified name and never invents a field path. `parent_prefix` means the query is a child key and the binding is on a parent configuration object — it is **not** proof that the leaf key exists as a separate field; when only a parent-prefix binding matches, the answer states that the requested child key was not precisely matched (`parent_prefix_only:true`). `value_reads=0` means only "no statically resolvable `@Value` read found", not that the config is unused.
 - **Explicit disclosure of omitted brief evidence**: the brief `evidence[]` keeps its 5-item budget; when it omits matches it returns `evidence_truncated:true`, `evidence_total`, `evidence_omitted`, `evidence_note`, and the names of the omitted lists. `verbose:true` / `detail:"full"` returns the complete config-entry and binding lists. `truncated` refers only to page/result-byte truncation, not to this compact display cap.
 - **Explainable, filterable audits (`jcode_audit`)**: every candidate has stable `reason_code`, `reason_label`, `review_priority`, `review_bucket` (`likely_safe_to_delete` / `needs_review` / `probably_still_used`), and a human-readable `confidence_reason`; `min_confidence` (`medium` / `high`) and `reason` filter both candidates and expanded uncertain items, and an invalid confidence returns `invalid_min_confidence`; reports include reason distributions, filter echo, and filtered-out totals.
@@ -176,16 +177,16 @@ Create `.jindexer/config.yaml` in the project root (optional); see the [configur
 - **Negative conclusions are conditional**: a zero result is reliable negative evidence only when the index is `fresh` and AST usage information is complete (`index.negative_claim_safe`); otherwise refresh or inspect the index first.
 - **Match types differ in strength**: `parent_prefix` only says the queried child key is covered by a parent configuration object's prefix — it does not prove the leaf exists; `value_reads=0` only says no statically resolvable `@Value` read site was found, not that nobody reads it.
 - **Audits are candidates for review**: dead-code, read/write asymmetry, and unbound/bound-but-unread config findings come from static rules; reflection, dynamic proxies, SpEL/EL, templates, generated code, and unindexed external callers are outside coverage. Before deleting or changing anything, verify item by item with `verify` and the evidence.
-- **No runtime guarantees or completeness promises**: JCodeIndex does not do runtime proofs and does not provide a complete call graph or semantic Q&A; findings do not replace tests, code review, or actual execution.
+- **No runtime guarantees or completeness promises**: JCodeIndex does not do runtime proofs and does not provide a complete call graph or semantic Q&A; `paths` is a bounded subgraph of named calls in the index and does not promise reflection/dynamic-call coverage. Findings do not replace tests, code review, or actual execution.
 - **It is not**: a code execution sandbox, a test runner, a linter, or a replacement for LSP/IDE features; symbol extraction is deterministic, not AI-generated summary.
 
 ## Roadmap
 
-Everything below is **planned** or **exploratory** — **not an already-implemented capability**. Versions and priorities are only a proposed cadence and do not constitute a commitment. See each issue for the problem, the minimal shape, and acceptance questions.
+Among the items below, C1 is implemented in 3.7.0 (see above); the rest are **planned** or **exploratory** — **not implemented capabilities**. Versions and priorities are only a proposed cadence and do not constitute a commitment. See each issue for the problem, the minimal shape, and acceptance questions.
 
 | ID | Capability | Status | Proposed target | Issue |
 | --- | --- | --- | --- | --- |
-| C1 | 传递影响与调用链（Transitive Impact & Call Chains） | Planned | 3.7.0 | [#17](https://github.com/Lincoln-cn/JCodeIndexer/issues/17) |
+| C1 | 传递影响与调用链（Transitive Impact & Call Chains） | Implemented (3.7.0) | shipped in 3.7.0 | [#17](https://github.com/Lincoln-cn/JCodeIndexer/issues/17) |
 | C2 | 最小测试选择（Impacted Test Selection） | Planned | 3.8.0 (needs C1) | [#18](https://github.com/Lincoln-cn/JCodeIndexer/issues/18) |
 | C3 | 配置到行为链路（Config-to-Behavior Trace） | Planned | 3.9.0 | [#19](https://github.com/Lincoln-cn/JCodeIndexer/issues/19) |
 | C4 | 变更风险摘要（Change Risk Summary） | Planned | 3.10.0 (aggregates C1–C3) | [#20](https://github.com/Lincoln-cn/JCodeIndexer/issues/20) |
@@ -212,7 +213,7 @@ mvn package -q -DskipTests
 # Index this project
 java -jar target/java-code-indexer-*-shaded.jar --project-root . --index
 
-# Run the full test suite (3.6.1: 757 tests, JDK 21, offline mvn -o test)
+# Run the full test suite (3.7.0: 764 tests, JDK 21, offline mvn -o test)
 mvn test
 ```
 

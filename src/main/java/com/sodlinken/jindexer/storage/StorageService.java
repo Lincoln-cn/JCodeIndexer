@@ -2197,6 +2197,38 @@ public class StorageService implements AutoCloseable {
         }
     }
 
+    /**
+     * 按 Controller 方法的 symbol_id 精确查询它暴露的 HTTP 路由（传递影响分析的入口归类用）。
+     */
+    public List<ApiRoute> findApiRoutesBySymbolId(long symbolId) throws SQLException {
+        String sql = """
+            SELECT ar.id, ar.symbol_id, ar.http_method, ar.path, ar.base_path, ar.method_path,
+                   ar.file_path, ar.start_line
+            FROM api_routes ar
+            WHERE ar.symbol_id = ?
+            ORDER BY ar.path
+            """;
+        try (PreparedStatement ps = db.getConnection().prepareStatement(sql)) {
+            ps.setLong(1, symbolId);
+            List<ApiRoute> list = new ArrayList<>();
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    list.add(new ApiRoute(
+                        rs.getLong("id"),
+                        rs.getLong("symbol_id"),
+                        rs.getString("http_method"),
+                        rs.getString("path"),
+                        rs.getString("base_path"),
+                        rs.getString("method_path"),
+                        rs.getString("file_path"),
+                        rs.getInt("start_line")
+                    ));
+                }
+            }
+            return list;
+        }
+    }
+
     // ==================== Bean Dependencies ====================
 
     public void insertBeanDependencies(List<BeanDependency> deps) throws SQLException {

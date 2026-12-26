@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.7.0] - 2026-12-26
+
+### Added
+- **`jcode_impact` 新增 `mode:"paths"`：传递影响与调用链（C1，[#17](https://github.com/Lincoln-cn/JCodeIndexer/issues/17)）**
+  - 参数：`name`（方法限定名、唯一后缀、简单名或类名）或 `symbol_id`；`direction` = `callers`（默认，谁调用它）/ `callees`（它调用了谁）/ `both`；`depth` 0–5（默认 3，超过 5 截断到 5）；沿用 `limit`（默认 5，上限 200）、`cursor`、`summary_only`、`verbose`、`detail`、`max_result_bytes`、`fields` 与 `project`。
+  - 返回：`paths[]`（`root` → … → `symbol`、`depth`、`confidence`，每跳 `from/to/kind/confidence/file/line`）、`counts`（`paths_total/paths_returned/roots_count/edges/exact_edges/inferred_edges/name_only_edges/unresolved/cycles/entry_points/boundary_nodes/node_budget_hit/depth_limited` 等）、`entry_points[]`（对可达节点归类的 HTTP 路由 `api_routes` 绑定、`@Scheduled`/`@EventListener` 等入口注解、`test_mappings` 关联测试类；仅在 `callers`/`both` 返回）、`cycles[]`、`unresolved[]`、`boundary_nodes[]`、`risks[]`、`verify`、`next.cursor`、`index`（可选 `index_notice`）、`truncated`/`truncated_reason` 与 `report`。`summary_only=true` 只返回摘要信封与计数（`counts.returned/paths_returned` 为 0），`next.cursor` 去掉 `summary_only` 后从同一 offset 展开。
+  - 边类型与置信度：`direct_call` 带 `exact`（限定名精确命中索引内方法）/ `inferred`（`scope` 为当前类字段时按字段声明类型解析）/ `name_only`（简单名唯一候选）；`interface_impl` 与 `override` 为 `inferred`（按继承/实现关系、同名与参数类型匹配）。`unresolved` 列出 `ambiguous`（同名多候选）与 `unresolved` 调用，不静默断链。
+  - 有界与截断：节点上限 200，超限置 `node_budget_hit:true` 并列出 `boundary_nodes`；深度到上限时 `depth_limited:true` 并入 `boundary_nodes`；调用环（含自调用）终止遍历并写入 `cycles`；`cycles`/`unresolved`/`entry_points` 列表有上限，`counts` 中给出完整总数。
+  - 边界：不启用符号求解器做类型推断——方法参数/局部变量上的作用域调用不做类型解析，同名多候选仍列 `ambiguous`；仅覆盖同一索引内 `calls` 表与可推断的虚派发边，反射、动态代理、字符串/SpEL/配置驱动调用与容器事件总线不产生边；重载共用同一方法限定名节点。
+- `StorageService.findApiRoutesBySymbolId(long)`：按 handler 方法符号查询 `api_routes`，供 `paths` 的入口归类使用。
+- 新增 `analysis/ImpactPathsAnalyzer`（有界多跳 BFS、调用边分类、接口/重写虚派发推断、环检测、入口归类）与 `mcp/ImpactPathsFacadeTest`（7 个用例）。
+
+### Compatibility
+- 仅新增 `jcode_impact` 的 `paths` mode 与 `direction`/`depth` 参数（这两个参数仅在 `paths` 生效）；既有 mode、full 档 32/34 工具、配置键、索引格式/数据库 schema 与 `/v1/refresh` 不变，无迁移。
+
+### Tests
+- 全量离线 `mvn -o test`（JDK 21）：764 tests，0 failures，0 errors，0 skipped，BUILD SUCCESS；其中 `ImpactPathsFacadeTest` 7 个用例全部通过（多跳 callers/callees 与边证据、接口多实现/重写、环终止与报告、name_only 与 unresolved/ambiguous、入口聚合、分页/`summary_only`/参数校验、节点与字节预算截断）。
+
 ## [3.6.1] - 2026-12-26
 
 ### Fixed

@@ -3,6 +3,7 @@ package com.sodlinken.jindexer.mcp;
 import com.google.gson.*;
 import com.sodlinken.jindexer.analysis.ConditionalBeanEvaluator;
 import com.sodlinken.jindexer.analysis.DeadCodeDetector;
+import com.sodlinken.jindexer.analysis.ImpactPathsAnalyzer;
 import com.sodlinken.jindexer.analysis.UsageResolver;
 import com.sodlinken.jindexer.config.Config;
 import com.sodlinken.jindexer.indexer.EventFileWatcher;
@@ -4715,8 +4716,10 @@ public class McpServer {
         JsonArray out = new JsonArray();
 
         Map<String, Object> impact = new LinkedHashMap<>();
-        fpPut(impact, "mode", "string", "references（默认，引用）| implementations（实现类）| overrides（重写）| tests（相关测试）| precheck（改动前一次返回 references+implementations+related_tests 摘要、风险、验证命令与下钻建议）| changes（按 git 变更范围自动聚焦变更符号并逐个做 precheck 摘要）", "references");
+        fpPut(impact, "mode", "string", "references（默认，引用）| implementations（实现类）| overrides（重写）| tests（相关测试）| precheck（改动前一次返回 references+implementations+related_tests 摘要、风险、验证命令与下钻建议）| changes（按 git 变更范围自动聚焦变更符号并逐个做 precheck 摘要）| paths（传递影响：多跳调用链，每跳带 kind/confidence/file:line，direction=callers|callees|both，depth 默认 3 上限 5）", "references");
         fpPut(impact, "name", "string", "符号名（按 mode 自动映射到 symbol_name / interface_name / method_name / class_name）；precheck 需要要改动的符号/接口/类名");
+        fpPut(impact, "direction", "string", "paths 模式：callers（默认，谁调用它）| callees（它调用了谁）| both（两个方向分别展开）", "callers");
+        fpPut(impact, "depth", "integer", "paths 模式：多跳深度 0–5（默认 3，超过 5 截到 5）", 3);
         fpPut(impact, "base", "string", "changes 模式：比较基准 commit/ref，默认 HEAD；包含工作区已跟踪改动与未跟踪的新源文件");
         fpPut(impact, "symbol_name", "string", "references 模式：符号名或限定名（支持 * 通配）");
         fpPut(impact, "symbol_id", "integer", "references 模式：符号 ID（精确）");
@@ -4726,7 +4729,7 @@ public class McpServer {
         facilityCommonParams(impact, multiProject, projectParam);
         fpPut(impact, "limit", "integer", "每页条数（默认 5，上限 200）；changes 模式为最多聚焦的变更符号数（默认 6，上限 20）；先用 summary_only 看数量再决定是否下钻", 5);
         out.add(createTool("jcode_impact",
-            "【影响分析】改签名/改字段前先查：谁引用了它（references）、有哪些实现类（implementations）、被子类重写（overrides）、影响哪些测试（tests）；或 mode=precheck 一次拿三类摘要、risks、verify 与 next_steps（先看数量再决定是否下钻）。默认 brief（每页 5 条）：answer+evidence+verify+next.cursor；只要数量时传 summary_only=true；分页时把 next.cursor 原样传入。",
+            "【影响分析】改签名/改字段前先查：谁引用了它（references）、有哪些实现类（implementations）、被子类重写（overrides）、影响哪些测试（tests）、传递影响与调用链（paths：direction=callers|callees|both，depth 默认 3 上限 5，每跳带 kind/confidence/file:line，另返回 entry_points/cycles/unresolved/risks）；或 mode=precheck 一次拿三类摘要、risks、verify 与 next_steps（先看数量再决定是否下钻）。默认 brief（每页 5 条）：answer+evidence+verify+next.cursor；只要数量时传 summary_only=true；分页时把 next.cursor 原样传入。",
             impact));
 
         Map<String, Object> routes = new LinkedHashMap<>();
@@ -4840,6 +4843,10 @@ public class McpServer {
             sendFacadeToolResult(id, buildChangesImpact(args, refreshOutcome, pendingAutoRefresh, summaryOnly, verbose));
             return;
         }
+        if ("jcode_impact".equals(toolName) && "paths".equals(mode)) {
+            sendFacadeToolResult(id, buildImpactPaths(args, refreshOutcome, pendingAutoRefresh, summaryOnly, verbose, offset, queryHash));
+            return;
+        }
         String underlying;
         String primaryKey;
         switch (toolName) {
@@ -4867,7 +4874,7 @@ public class McpServer {
                         if (!base.has("class_name")) throw new IllegalArgumentException("jcode_impact tests 需要 class_name（或 name）");
                         underlying = "find_related_tests"; primaryKey = "related_tests";
                     }
-                    default -> throw new IllegalArgumentException("jcode_impact 不支持的 mode: " + mode + "（references|implementations|overrides|tests|precheck|changes）");
+                    default -> throw new IllegalArgumentException("jcode_impact 不支持的 mode: " + mode + "（references|implementations|overrides|tests|precheck|changes|paths）");
                 }
             }
             case "jcode_routes" -> {
@@ -5561,6 +5568,359 @@ public class McpServer {
             envelope.put("report", report);
         }
         return envelope;
+    }
+
+    // ==================== 3.7.0 C1: impact paths (multi-hop call graph) ====================
+
+    /**
+     * jcode_impact mode=paths：传递影响与调用链。独立 facade 分支（不经过底层旧工具），
+     * 复用分页游标 / 索引指纹 / summary_only / 12KB brief 预算约定。
+     */
+    private Map<String, Object> buildImpactPaths(JsonObject args, AutoRefreshOutcome refreshOutcome,
+                                                 boolean pendingAutoRefresh, boolean summaryOnly, boolean verbose,
+                                                 int offset, String queryHash) throws Exception {
+        String name = firstNonBlank(args, "name", "symbol_name", "method_name");
+        Long symbolId = null;
+        if (args.has("symbol_id") && !args.get("symbol_id").isJsonNull() && !args.get("symbol_id").getAsString().isBlank()) {
+            symbolId = args.get("symbol_id").getAsLong();
+        }
+        if ((name == null || name.isBlank()) && symbolId == null) {
+            throw new IllegalArgumentException("jcode_impact paths 需要 name（方法名/类名/限定名）或 symbol_id");
+        }
+        String direction = args.has("direction") && !args.get("direction").isJsonNull()
+            ? args.get("direction").getAsString().trim().toLowerCase(Locale.ROOT) : "callers";
+        if (direction.isEmpty()) direction = "callers";
+        if (!direction.equals("callers") && !direction.equals("callees") && !direction.equals("both")) {
+            throw new IllegalArgumentException("jcode_impact paths 的 direction 仅支持 callers|callees|both（收到 " + direction + "）");
+        }
+        int depth = 3;
+        if (args.has("depth") && !args.get("depth").isJsonNull()) {
+            depth = args.get("depth").getAsInt();
+        }
+        if (depth < 0) {
+            throw new IllegalArgumentException("jcode_impact paths 的 depth 需在 0–5（收到 " + depth + "）");
+        }
+        if (depth > ImpactPathsAnalyzer.MAX_DEPTH) depth = ImpactPathsAnalyzer.MAX_DEPTH;
+        int limit = 5;
+        if (args.has("limit") && !args.get("limit").isJsonNull()) {
+            limit = args.get("limit").getAsInt();
+        }
+        if (limit < 1) limit = 1;
+        if (limit > 200) limit = 200;
+        if (offset < 0) offset = 0;
+
+        ProjectContext ctx = resolveProject(args);
+        ImpactPathsAnalyzer.Result res = new ImpactPathsAnalyzer().analyze(ctx.storage(), name, symbolId, direction, depth);
+        Map<String, Object> indexStamp = facadeIndexStamp(args, pendingAutoRefresh, refreshOutcome);
+        boolean indexFresh = Boolean.TRUE.equals(indexStamp.get("fresh"));
+        Map<String, Object> indexNotice = facadeIndexNotice(args, pendingAutoRefresh, refreshOutcome);
+
+        int total = res.paths.size();
+        int maxTake = Math.min(limit, Math.max(0, total - offset));
+        String requestedLabel = (name != null && !name.isBlank()) ? name : ("symbol_id=" + symbolId);
+        int budget = Math.min(config.getMaxResultBytes(), 12288);
+        if (args.has("max_result_bytes") && !args.get("max_result_bytes").isJsonNull()) {
+            int requested = args.get("max_result_bytes").getAsInt();
+            if (requested >= 1024) budget = Math.min(requested, config.getMaxResultBytes());
+        }
+        if (budget < 1024) budget = 1024;
+        int take = maxTake;
+        Map<String, Object> envelope = null;
+        for (;;) {
+            envelope = buildImpactPathsEnvelope(res, offset, limit, take, total, summaryOnly, verbose,
+                pendingAutoRefresh, refreshOutcome, indexStamp, indexFresh, queryHash, indexNotice, requestedLabel);
+            if (take <= 1 || summaryOnly) break;
+            String json = FACADE_GSON.toJson(envelope);
+            if (json.getBytes(StandardCharsets.UTF_8).length <= budget) break;
+            take--;
+        }
+        return envelope;
+    }
+
+    private Map<String, Object> buildImpactPathsEnvelope(ImpactPathsAnalyzer.Result res, int offset, int limit, int take,
+                                                         int total, boolean summaryOnly, boolean verbose,
+                                                         boolean pendingAutoRefresh, AutoRefreshOutcome refreshOutcome,
+                                                         Map<String, Object> indexStamp, boolean indexFresh, String queryHash,
+                                                         Map<String, Object> indexNotice, String requestedLabel) {
+        String direction = res.direction;
+        int maxTake = Math.min(limit, Math.max(0, total - offset));
+        int returned = Math.min(take, Math.max(0, total - offset));
+        List<ImpactPathsAnalyzer.PathNode> page = returned <= 0 ? List.of() : res.paths.subList(offset, offset + returned);
+        boolean byteTrimmed = returned < maxTake;
+        boolean hasMore = offset + returned < total;
+        boolean truncated = hasMore || res.depthLimited || res.nodeBudgetHit || byteTrimmed;
+        String truncatedReason;
+        if (byteTrimmed) truncatedReason = "byte_budget";
+        else if (hasMore) truncatedReason = "limit";
+        else if (res.nodeBudgetHit) truncatedReason = "node_budget";
+        else if (res.depthLimited) truncatedReason = "depth_limit";
+        else truncatedReason = "";
+
+        LinkedHashSet<ImpactPathsAnalyzer.Edge> allEdges = new LinkedHashSet<>();
+        for (ImpactPathsAnalyzer.PathNode p : res.paths) allEdges.addAll(p.edges());
+        int exactEdges = 0;
+        int inferredEdges = 0;
+        int nameOnlyEdges = 0;
+        for (ImpactPathsAnalyzer.Edge e : allEdges) {
+            switch (e.confidence()) {
+                case "exact" -> exactEdges++;
+                case "inferred" -> inferredEdges++;
+                default -> nameOnlyEdges++;
+            }
+        }
+
+        // ---- evidence：本页每条路径取最靠近该节点的调用点，最多展示 5 条 ----
+        List<Map<String, Object>> evidenceAll = new ArrayList<>();
+        LinkedHashSet<String> evKeys = new LinkedHashSet<>();
+        for (ImpactPathsAnalyzer.PathNode p : page) {
+            if (p.edges().isEmpty()) continue;
+            ImpactPathsAnalyzer.Edge first = p.edges().get(0);
+            ImpactPathsAnalyzer.Edge last = p.edges().get(p.edges().size() - 1);
+            ImpactPathsAnalyzer.Edge chosen = first;
+            if (p.symbol().equals(last.to())) chosen = last;
+            String key = chosen.file() + ":" + chosen.line() + ":" + p.symbol();
+            if (!evKeys.add(key)) continue;
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("file", chosen.file() == null ? JsonNull.INSTANCE : chosen.file());
+            item.put("line", chosen.line());
+            item.put("symbol", p.symbol());
+            item.put("kind", "impact_path");
+            item.put("note", "depth " + p.depth() + " · " + chosen.kind() + " · " + chosen.confidence());
+            evidenceAll.add(item);
+        }
+        int evidenceTotal = evidenceAll.size();
+        List<Map<String, Object>> evidence = evidenceTotal > 5 ? new ArrayList<>(evidenceAll.subList(0, 5)) : evidenceAll;
+
+        List<String> verify = new ArrayList<>();
+        if (!res.roots.isEmpty()) {
+            String simple = ImpactPathsAnalyzer.simpleMethodName(res.roots.get(0));
+            if (simple != null && !simple.isBlank()) {
+                verify.add("git grep -n -F '" + simple.replace("'", "'\\''") + "'");
+            }
+        }
+        if (!evidence.isEmpty()) {
+            Map<String, Object> firstEv = evidence.get(0);
+            if (firstEv.get("file") != null && !(firstEv.get("file") instanceof JsonNull) && !String.valueOf(firstEv.get("file")).isBlank()) {
+                verify.add("read " + firstEv.get("file") + ":" + firstEv.get("line"));
+            }
+        }
+        if (verify.size() > 2) verify = new ArrayList<>(verify.subList(0, 2));
+
+        // ---- risks ----
+        List<String> risks = new ArrayList<>();
+        risks.add("静态调用图只覆盖索引内 calls 表与可解析的虚派发：反射、动态代理、字符串/SpEL/配置驱动调用、容器事件总线不产生边；零命中不能作为无影响证明。");
+        risks.add("节点粒度为方法限定名：重载共用同一节点，无法区分同一方法名的不同重载。");
+        if (nameOnlyEdges > 0) {
+            risks.add("发现子图含 " + nameOnlyEdges + " 条名称级（name_only）边：callee 仅按简单名唯一匹配到索引内候选，可能误连同名不同类的方法；请用路径里的 file:line 与 verify 复核。");
+        }
+        if (inferredEdges > 0) {
+            risks.add("发现子图含 " + inferredEdges + " 条推断边（inferred）：interface_impl/override 按同名 + 参数类型匹配上下级类型；字段接收者调用按字段声明类型解析（参数/局部变量不解析）。泛型/varargs/桥方法/跨模块/多同名类可能遗漏或误判。");
+        }
+        if (res.unresolvedTotal > 0) {
+            risks.add("存在 " + res.unresolvedTotal + " 条未解析/歧义调用（见 unresolved，列表最多 " + ImpactPathsAnalyzer.MAX_UNRESOLVED + " 条）：可能包含真实影响，不能据此断言没有其他调用方。");
+        }
+        if (res.depthLimited) {
+            risks.add("深度截断（depth=" + res.depth + "）：boundary_nodes 中 " + res.boundaryNodes.size() + " 个节点仍有未展开的相连调用关系；可提高 depth（上限 5）或改用 direction=callers/callees 分别查询。");
+        }
+        if (res.nodeBudgetHit) {
+            risks.add("节点预算（" + ImpactPathsAnalyzer.MAX_NODES + "）已用尽：仅返回已发现的节点，未枚举的路径未计入；请缩小 depth 或分方向查询。");
+        }
+        if (res.cyclesTotal > ImpactPathsAnalyzer.MAX_CYCLES || res.unresolvedTotal > ImpactPathsAnalyzer.MAX_UNRESOLVED
+            || res.entryPointsTotal > ImpactPathsAnalyzer.MAX_ENTRY_POINTS) {
+            risks.add("cycles/unresolved/entry_points 列表已按上限截断，counts 中的总数才是完整计数。");
+        }
+        if (res.roots.size() > 1) {
+            risks.add("名称匹配到 " + res.roots.size() + " 个根方法（可能同名/重载/多类）：已按多根分别展开，paths 中的 root 字段标明来源根。");
+        }
+        if (!indexFresh) {
+            risks.add("索引状态=" + indexStamp.get("state") + "（非 fresh 或正在刷新）：当前结果可能过期或缺少最新调用边；请查看 index/job_id，等待刷新成功后重试。");
+        }
+        if (res.entryPointsTotal > 0) {
+            risks.add("entry_points 来自现有 api_routes、方法注解（@Scheduled/@EventListener/@*Listener 等）与 test_mappings（类级、仅表示可能相关测试类）；未命中的入口可能由框架/动态注册产生，不代表没有入口。");
+        }
+        if (!"callees".equals(direction) && !res.roots.isEmpty() && res.entryPointsTotal == 0) {
+            risks.add("未发现已知入口（api_routes 绑定、@Scheduled/@EventListener 等注解、test_mappings 命名映射）：可能该链上游是普通公开方法/框架动态注册的入口，不代表没有入口；可提高 depth 或向更上游继续查。");
+        }
+        if ("callees".equals(direction)) {
+            risks.add("direction=callees 只列被调方，不包含入口归类（entry_points 仅在 callers/both 返回）。");
+        }
+        if (res.roots.isEmpty()) {
+            risks.add("name/symbol_id 未匹配到索引内任何方法/类：不能据此得出无影响，请核对符号写法、是否已索引以及是否只是字段/类级引用（可改用 mode=references/precheck）。");
+        }
+        risks.addAll(res.notes);
+
+        // ---- answer ----
+        StringBuilder ans = new StringBuilder();
+        if (res.roots.isEmpty()) {
+            ans.append("未解析到名为 ").append(requestedLabel).append(" 的方法/类（索引内无匹配）。这不代表没有影响：请核对符号名或先重建索引，并用 verify 的 git grep 复核。");
+        } else {
+            List<String> rootList = res.roots;
+            String rootsText = rootList.size() <= 3 ? String.join("、", rootList)
+                : String.join("、", rootList.subList(0, 3)) + " 等 " + rootList.size() + " 个";
+            ans.append("jcode_impact paths（").append(direction).append("，depth=").append(res.depth).append("）：根 ").append(rootsText)
+                .append(" 在已发现子图中可达 ").append(total).append(" 条最短路径（含根节点），本页返回 ").append(returned)
+                .append(" 条；exact 边 ").append(exactEdges).append(" 条、inferred 边 ").append(inferredEdges)
+                .append(" 条、name_only 边 ").append(nameOnlyEdges).append(" 条；未解析/歧义 ").append(res.unresolvedTotal)
+                .append(" 条、环 ").append(res.cyclesTotal).append(" 处");
+            if (!"callees".equals(direction)) ans.append("、入口 ").append(res.entryPointsTotal).append(" 个");
+            ans.append("。");
+            if (offset >= total && total > 0) {
+                ans.append(" 该 offset 已超出 paths 总数（本页为空）；请去掉 cursor 重新查询。");
+            }
+            int reachableNonRoot = total - res.roots.size();
+            boolean uncertain = nameOnlyEdges > 0 || res.unresolvedTotal > 0 || res.nodeBudgetHit || res.depthLimited || truncated;
+            if (reachableNonRoot <= 0) {
+                ans.append(" 除根节点外未发现可达调用关系；静态零命中不能作为无影响证明，请结合 risks 与 verify 复核。");
+            } else if (uncertain) {
+                ans.append(" 结果含名称级/未解析边或截断项，不能作为无影响证明；请查看 risks、unresolved 与 verify。");
+            } else if (!indexFresh) {
+                ans.append(" 索引非 fresh：结果不可作为确定性影响结论，请先等待刷新。");
+            } else {
+                ans.append(" 仅为静态调用图推理：反射/动态/未解析边不在图中，请按 risks 与 verify 复核后再下结论。");
+            }
+            if (res.nodeBudgetHit) {
+                ans.append(" 节点预算（").append(ImpactPathsAnalyzer.MAX_NODES).append("）已用尽，请缩小 depth 或分 direction 查询。");
+            }
+        }
+        String answer = ans.toString();
+
+        // ---- 结构化输出 ----
+        List<Map<String, Object>> pathsOut = new ArrayList<>();
+        for (ImpactPathsAnalyzer.PathNode p : page) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("root", p.root());
+            m.put("symbol", p.symbol());
+            m.put("depth", p.depth());
+            m.put("confidence", p.confidence());
+            m.put("edges", edgeMaps(p.edges()));
+            pathsOut.add(m);
+        }
+        List<Map<String, Object>> cyclesOut = new ArrayList<>();
+        for (ImpactPathsAnalyzer.Cycle c : res.cycles) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            List<String> syms = new ArrayList<>();
+            if (!c.edges().isEmpty()) {
+                syms.add(c.edges().get(0).from());
+                for (ImpactPathsAnalyzer.Edge e : c.edges()) syms.add(e.to());
+            }
+            m.put("symbols", syms);
+            m.put("edges", edgeMaps(c.edges()));
+            cyclesOut.add(m);
+        }
+        List<Map<String, Object>> unresolvedOut = new ArrayList<>();
+        for (ImpactPathsAnalyzer.Unresolved u : res.unresolved) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("from", u.from());
+            m.put("name", u.name());
+            m.put("reason", u.reason());
+            m.put("candidates", u.candidates());
+            m.put("file", u.file() == null ? JsonNull.INSTANCE : u.file());
+            m.put("line", u.line());
+            unresolvedOut.add(m);
+        }
+        List<Map<String, Object>> entryPointsOut = new ArrayList<>();
+        for (ImpactPathsAnalyzer.EntryPoint e : res.entryPoints) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("kind", e.kind());
+            m.put("node", e.node());
+            m.put("symbol", e.symbol());
+            m.put("detail", e.detail());
+            m.put("file", e.file() == null ? JsonNull.INSTANCE : e.file());
+            m.put("line", e.line());
+            entryPointsOut.add(m);
+        }
+
+        // ---- counts / report ----
+        Map<String, Object> counts = new LinkedHashMap<>();
+        counts.put("total", total);
+        counts.put("returned", returned);
+        counts.put("has_more", hasMore);
+        counts.put("paths_total", total);
+        // summary_only 不展开明细：returned 恒为 0（与其它 facade 的约定一致），total/has_more 保留可展开总量。
+        counts.put("returned", summaryOnly ? 0 : returned);
+        counts.put("paths_returned", summaryOnly ? 0 : returned);
+        counts.put("roots_count", res.roots.size());
+        counts.put("direction", direction);
+        counts.put("depth", res.depth);
+        counts.put("edges", allEdges.size());
+        counts.put("exact_edges", exactEdges);
+        counts.put("inferred_edges", inferredEdges);
+        counts.put("name_only_edges", nameOnlyEdges);
+        counts.put("unresolved", res.unresolvedTotal);
+        counts.put("cycles", res.cyclesTotal);
+        counts.put("entry_points", res.entryPointsTotal);
+        counts.put("boundary_nodes", res.boundaryNodes.size());
+        counts.put("node_budget", ImpactPathsAnalyzer.MAX_NODES);
+        counts.put("node_budget_hit", res.nodeBudgetHit);
+        counts.put("depth_limited", res.depthLimited);
+
+        Map<String, Object> report = new LinkedHashMap<>();
+        report.put("offset", offset);
+        report.put("limit", limit);
+        report.put("returned", returned);
+        report.put("total", total);
+        report.put("has_more", hasMore);
+        report.put("next_offset", hasMore ? Integer.valueOf(offset + returned) : JsonNull.INSTANCE);
+        report.put("stop_reason", truncatedReason);
+        report.put("truncated_reason", truncatedReason);
+        report.put("node_budget_hit", res.nodeBudgetHit);
+        report.put("depth_limited", res.depthLimited);
+        report.put("boundary_nodes_count", res.boundaryNodes.size());
+        report.put("cycles_total", res.cyclesTotal);
+        report.put("unresolved_total", res.unresolvedTotal);
+        report.put("entry_points_total", res.entryPointsTotal);
+
+        // ---- envelope ----
+        Map<String, Object> envelope = new LinkedHashMap<>();
+        envelope.put("answer", answer);
+        if (!summaryOnly) {
+            envelope.put("evidence", evidence);
+            if (evidence.size() < evidenceTotal) {
+                envelope.put("evidence_truncated", true);
+                envelope.put("evidence_total", evidenceTotal);
+                envelope.put("evidence_omitted", evidenceTotal - evidence.size());
+                envelope.put("evidence_note", "仅展示本页前 5 条影响路径证据；完整路径见 paths/report，可用 next.cursor 翻页。");
+            } else if (evidence.isEmpty()) {
+                envelope.put("evidence_note", "本页没有可引用的调用点证据（根节点本身或可调用路径为空）；这不代表没有影响，请结合 risks/verify。");
+            }
+        }
+        envelope.put("counts", counts);
+        if (!summaryOnly) {
+            envelope.put("paths", pathsOut);
+            envelope.put("entry_points", entryPointsOut);
+            envelope.put("cycles", cyclesOut);
+            envelope.put("unresolved", unresolvedOut);
+            if (res.depthLimited) envelope.put("boundary_nodes", res.boundaryNodes);
+        }
+        envelope.put("risks", risks);
+        envelope.put("verify", verify);
+        envelope.put("next", hasMore ? encodeFacadeCursor("jcode_impact", offset + returned, queryHash) : JsonNull.INSTANCE);
+        envelope.put("index", indexStamp);
+        if (indexNotice != null) envelope.put("index_notice", indexNotice);
+        envelope.put("truncated", truncated);
+        envelope.put("truncated_reason", truncatedReason);
+        if (summaryOnly) {
+            envelope.put("expanded", false);
+            envelope.put("detail_omitted", true);
+        } else {
+            envelope.put("report", report);
+        }
+        return envelope;
+    }
+
+    private static List<Map<String, Object>> edgeMaps(List<ImpactPathsAnalyzer.Edge> edges) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (ImpactPathsAnalyzer.Edge e : edges) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("from", e.from());
+            m.put("to", e.to());
+            m.put("kind", e.kind());
+            m.put("confidence", e.confidence());
+            m.put("file", e.file() == null ? JsonNull.INSTANCE : e.file());
+            m.put("line", e.line());
+            out.add(m);
+        }
+        return out;
     }
 
     private static String firstNonBlank(JsonObject args, String... keys) {

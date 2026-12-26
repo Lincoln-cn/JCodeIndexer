@@ -11,7 +11,7 @@ JCodeIndex 不只是符号表。它基于 AST 分析、正则适配器解析与�
 | 任务 | 靠人工阅读与 grep | 用 JCodeIndex |
 | --- | --- | --- |
 | 定位类型、方法的定义与引用 | 逐文件搜索、阅读上下文 | 结构化查询符号与引用，直接给出 `file:line` |
-| 改动前评估影响 | 人工追引用、猜哪些测试会受影响 | 引用、实现、重写、测试与改动预检一次拿到 |
+| 改动前评估影响 | 人工追引用、猜哪些测试会受影响 | 引用、实现、重写、测试、改动预检与带证据的多跳调用链一次拿到 |
 | 理解 Spring 装配 | 翻找注解、手工拼出注入与条件关系 | Bean 依赖、反向依赖与条件装配评估 |
 | 配置到底生效在哪里 | 在 YAML、properties 与代码之间来回对照 | 配置项 → 绑定字段 → 静态读取点，附带匹配类型 |
 | 死代码与接线隐患 | 靠记忆与 grep，容易误判 | 原因可解释、可过滤、带置信度的待核实候选 |
@@ -25,7 +25,7 @@ JCodeIndex 不只是符号表。它基于 AST 分析、正则适配器解析与�
 | Facade | 职责 | 常用 mode |
 | --- | --- | --- |
 | `jcode_index` | 索引状态、有效期与刷新 | `status`（默认）/ `reindex` |
-| `jcode_impact` | 改动前影响分析：引用、实现、重写、测试、预检、工作区变更 | `references`（默认）/ `implementations` / `overrides` / `tests` / `precheck` / `changes` |
+| `jcode_impact` | 改动前影响分析：引用、实现、重写、测试、预检、工作区变更、传递影响与调用链 | `references`（默认）/ `implementations` / `overrides` / `tests` / `precheck` / `changes` / `paths` |
 | `jcode_routes` | HTTP 路由（方法 + 完整路径）到 handler 方法 | — |
 | `jcode_beans` | Bean 依赖、反向依赖、条件装配评估、按注解查 Bean | `dependencies`（默认）/ `dependents` / `conditional` / `by_annotation` |
 | `jcode_config` | 配置键 → 绑定字段 → 静态读取点；配置树审计 | `trace`（默认）/ `bindings` / `audit` |
@@ -131,8 +131,9 @@ java -jar java-code-indexer-VERSION.jar --project-root /path/to/your/java-projec
 
 > `command` 必须指向 Java 21+ 运行时。若 `JAVA_HOME` 已指向 JDK 21，可使用 `"${JAVA_HOME}/bin/java"`。
 
-## 当前版本能力亮点（3.6.1）
+## 当前版本能力亮点（3.7.0）
 
+- **传递影响与调用链（`jcode_impact mode="paths"`，3.7.0，[#17](https://github.com/Lincoln-cn/JCodeIndexer/issues/17)）**：有界多跳调用链。`direction` 为 `callers`（默认，谁调用它）/ `callees`（它调用了谁）/ `both`，`depth` 为 0–5（默认 3）；起点用 `name`（方法限定名、唯一后缀、简单名或类名）或 `symbol_id`。`paths[]` 每跳带 `from`、`to`、`kind`、`confidence`、`file:line`；`entry_points` 把可达节点归类到 HTTP 路由（`api_routes`）、`@Scheduled`/`@EventListener` 等入口注解与 `test_mappings` 关联测试类（仅 `callers`/`both`）。边类型 `direct_call` / `interface_impl` / `override`，置信度 `exact`（限定名命中）/ `inferred`（字段声明类型或上下级类型推断）/ `name_only`（简单名唯一候选）。调用环会终止并写入 `cycles`；节点上限 200，截断写入 `node_budget_hit` / `depth_limited` / `boundary_nodes` 与 `truncated`；未解析/歧义调用单列在 `unresolved`；`summary_only`、`next.cursor` 与 `verify` 沿用统一信封。静态边界见下。
 - **配置追踪证据前移（`jcode_config mode="trace"`）**：brief 的 `evidence[]` 纳入命中的绑定，带 `file`、`line`、`field_path`、`matched_key`、`match_type`（`exact` / `parent_prefix` / `child_binding`）与可读 `note`；answer 与 `report.summary` 汇总 `bindings_by_match`、`value_reads_note`。`field_path` 是所属 `FIELD` 符号的完整限定名；`Environment` 读取点属于 `METHOD`，只给方法限定名、不伪造字段路径。`parent_prefix` 表示查询的是子键而绑定落在父配置对象上，**不是**该叶子键独立存在的证明——仅由父键前缀承接时，answer 明确说明未精确命中该子键（`parent_prefix_only:true`）。`value_reads=0` 只表示“当前静态可解析的 `@Value` 读取点中未发现”，不等于配置无人使用。
 - **brief 证据省略显式披露**：brief 的 `evidence[]` 保留 5 条紧凑上限；超出时返回 `evidence_truncated:true`、`evidence_total`、`evidence_omitted`、`evidence_note` 与被省略的列表名；`verbose:true` / `detail:"full"` 保留完整的配置项与绑定列表。`truncated` 只表示分页或结果字节截断，不混同紧凑展示上限。
 - **可解释、可过滤的审计（`jcode_audit`）**：每个候选带稳定的 `reason_code`、`reason_label`、`review_priority`、`review_bucket`（`likely_safe_to_delete` / `needs_review` / `probably_still_used`）与人话 `confidence_reason`；`min_confidence`（`medium` / `high`）与 `reason` 同时过滤候选和已展开的 uncertain，非法置信度返回 `invalid_min_confidence`；报告含原因分布、过滤条件回显与被过滤数量。
@@ -176,16 +177,16 @@ java -jar java-code-indexer-VERSION.jar --project-root /path/to/your/java-projec
 - **否定性结论有条件**：零结果只有在索引 `fresh` 且 AST 用法信息完整时才是可靠的否定证据（`index.negative_claim_safe`）；否则提示先刷新或检查索引。
 - **匹配类型有强弱**：`parent_prefix` 只说明查询的子键被父配置对象前缀承接，不证明叶子键存在；`value_reads=0` 只表示可静态解析的 `@Value` 读取点中未发现，不等于没有读取方。
 - **审计是待核实候选**：死代码、读写不对称、配置未绑定/已绑定未读都基于静态规则；反射、动态代理、SpEL/EL、模板、生成代码与未索引的外部调用方不在覆盖范围。删除或修改前请按 `verify` 与证据逐条核实。
-- **不承诺运行期与完备性**：JCodeIndex 不做运行期证明，不提供完整调用图或语义问答；分析结果不替代测试、代码评审或实际运行验证。
+- **不承诺运行期与完备性**：JCodeIndex 不做运行期证明，不提供完整调用图或语义问答；`paths` 是索引内有名调用的有界子图，不保证覆盖反射/动态调用。分析结果不替代测试、代码评审或实际运行验证。
 - **它不是**：代码执行沙箱、测试运行器、linter，也不是 LSP/IDE 的替代品；符号提取是确定性的，不是 AI 生成摘要。
 
 ## Roadmap
 
-以下均为**计划中**或**探索中**的能力，**不是当前已实现的能力**；版本号与优先级只是建议节奏，不构成交付承诺。每项能力的问题、最小形态与验收问题见对应 issue。
+以下各项中，C1 已在 3.7.0 实现（见上文）；其余为**计划中**或**探索中**的能力，**不是当前已实现的能力**。版本号与优先级只是建议节奏，不构成交付承诺。每项能力的问题、最小形态与验收问题见对应 issue。
 
 | 编号 | 能力 | 状态 | 建议目标版本 | Issue |
 | --- | --- | --- | --- | --- |
-| C1 | 传递影响与调用链（Transitive Impact & Call Chains） | Planned | 3.7.0 | [#17](https://github.com/Lincoln-cn/JCodeIndexer/issues/17) |
+| C1 | 传递影响与调用链（Transitive Impact & Call Chains） | Implemented（3.7.0） | 3.7.0 已交付 | [#17](https://github.com/Lincoln-cn/JCodeIndexer/issues/17) |
 | C2 | 最小测试选择（Impacted Test Selection） | Planned | 3.8.0（依赖 C1） | [#18](https://github.com/Lincoln-cn/JCodeIndexer/issues/18) |
 | C3 | 配置到行为链路（Config-to-Behavior Trace） | Planned | 3.9.0 | [#19](https://github.com/Lincoln-cn/JCodeIndexer/issues/19) |
 | C4 | 变更风险摘要（Change Risk Summary） | Planned | 3.10.0（聚合 C1–C3） | [#20](https://github.com/Lincoln-cn/JCodeIndexer/issues/20) |
@@ -212,7 +213,7 @@ mvn package -q -DskipTests
 # 索引本项目
 java -jar target/java-code-indexer-*-shaded.jar --project-root . --index
 
-# 运行全量测试（3.6.1：757 tests，JDK 21 离线 mvn -o test）
+# 运行全量测试（3.7.0：764 tests，JDK 21 离线 mvn -o test）
 mvn test
 ```
 

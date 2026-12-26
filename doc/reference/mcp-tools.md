@@ -1,4 +1,4 @@
-# MCP 工具与输出协议参考（3.6.x）
+# MCP 工具与输出协议参考（3.7.x）
 
 > 本文是 [README](../../README.zh-CN.md) 的详细参考附录：core 档 6 个 facade 的现行契约、full 档底层工具表与统一输出协议。新读者先看 README；本文与 README 或 [CHANGELOG.md](../../CHANGELOG.md) 冲突时，以 README / CHANGELOG 为准。
 ## MCP 工具（full 档 34 个；core 档 6 个任务型 facade）
@@ -11,7 +11,7 @@
 
 自 3.0.0 起，`tool_profile`（`config.yaml` 根级 `tool_profile` 或环境变量 `JINDEX_TOOL_PROFILE`）决定 MCP 暴露的工具面：
 
-**3.3.0 核心 facade 的省 token 默认值（默认收紧，需要时显式放宽）：** facade 的 `limit` 默认降为 **5**（上限 200），brief 响应字节预算默认 `min(服务端 max_result_bytes, 12288)`——显式传 `max_result_bytes` 或 `detail=full`/`verbose=true` 可放宽。所有 facade 都接受 `summary_only=true`，其现行字段与计数语义见下方 **3.6.1**。brief 响应带 `verify`（最多 2 条下一步命令：`git grep -n -F '<符号>'` 与 `read <文件>:<行号>`）；`index.fresh` / `index.negative_claim_safe`（重建中或过期时为 false）用于标注否定性结论是否可靠。`full` 档既有 32/34 个工具契约保持不变。
+**3.3.0 核心 facade 的省 token 默认值（默认收紧，需要时显式放宽）：** facade 的 `limit` 默认降为 **5**（上限 200），brief 响应字节预算默认 `min(服务端 max_result_bytes, 12288)`——显式传 `max_result_bytes` 或 `detail=full`/`verbose=true` 可放宽。所有 facade 都接受 `summary_only=true`，其现行字段与计数语义见下方 **3.6.1 / 3.7.0**。brief 响应带 `verify`（最多 2 条下一步命令：`git grep -n -F '<符号>'` 与 `read <文件>:<行号>`）；`index.fresh` / `index.negative_claim_safe`（重建中或过期时为 false）用于标注否定性结论是否可靠。`full` 档既有 32/34 个工具契约保持不变。
 
 **3.6.1 证据优先与可解释审计（向后兼容；在 3.6.0 上的补丁澄清）：**
 - `jcode_config` `trace`：brief 的 `evidence[]` 纳入命中的绑定，带 `file`、`line`、`field_path`、`matched_key`、`match_type`（`exact` / `parent_prefix` / `child_binding`）与可读 `note`；answer 与 `report.summary` 给出 `bindings_by_match`、`value_reads_note`，有字段绑定时 answer 直接附完整字段路径示例。`field_path` 是所属 `FIELD` 符号的完整限定名（如 `com.example.CacheProperties.redis`，不重复字段名）；`Environment` 读取点属于 `METHOD`，只给所属方法限定名，不伪造字段路径。`parent_prefix` 表示查询的是子键、绑定落在父配置对象上，**不是**该叶子键作为独立字段存在的证明。`value_reads=0` 只表示“当前静态可解析范围内未发现 `@Value` 读取点”，不等于配置无人使用或没有被读取。
@@ -21,12 +21,21 @@
 - `summary_only=true`：信封只含 `answer`、`counts`、`verify`、`next`、`index`（可选 `index_notice`）、`truncated`、`expanded:false`、`detail_omitted:true`，不返回 `evidence`、`report` 或明细列表。`counts.returned` 恒为 `0`、`expanded:false`，`has_more` 与 `total` 是“可展开匹配总数”账本，`note` 说明如何展开；`truncated`/`pagination` 不再作为“已返回行被截断”的内部计数出现。小型聚合分布和 `filters` 保留在 counts。`summary_only` 返回的 `next.cursor` 去掉 `summary_only` 后从同一 offset 展开；`summary_only`、`brief`↔`verbose` 等投影切换不使 cursor 失效，改动筛选条件仍返回明确的不匹配错误。`index_commit_line` 改用“无脏文件摘要（不适用或未知）”或“脏文件数未知/摘要 <digest>”，不再输出“? 个”。
 - **3.6.1 补丁澄清**：仅由 `parent_prefix` 承接的 trace 结果明确写“未精确命中该子键，也未由子键绑定证实该叶子键存在”，仍保留父键绑定证据与 `parent_prefix_only:true`；不再以“找到”误导为已证实。brief 的 `evidence[]` 仍保留 5 条紧凑上限，但省略时显式给 `evidence_truncated:true`、`evidence_total`、`evidence_omitted`、`evidence_note` 与被省略的列表名，`verbose:true` / `detail:"full"` 保留完整的配置项与绑定列表；`truncated` 只表示分页/结果字节截断，不混同紧凑展示上限。`summary_only` / brief 的 `has_more`、`truncated` 与 `next.cursor` 只描述主匹配集合：`jcode_audit` 候选为 0 时不再因为辅助诊断列表（`framework_usage`、`read_write_asymmetry` 或 uncertain）非空而返回 cursor；被过滤候选看 `filtered_out_candidates` / `uncertain_filtered_out`，查看诊断信息请去掉 `summary_only`。`jcode_config(mode:"trace")` 将配置项与绑定作为一个匹配集合分页。
 
+**3.7.0 传递影响与调用链（`jcode_impact` 新增 `mode:"paths"`，[#17](https://github.com/Lincoln-cn/JCodeIndexer/issues/17)）：**
+- 参数：`mode:"paths"`；起点 `name`（方法限定名、唯一后缀、简单名或类名）或 `symbol_id`；`direction` = `callers`（默认，谁调用它）/ `callees`（它调用了谁）/ `both`；`depth` 0–5（默认 3，超过 5 截断到 5，负数返回错误）；`limit` 默认 5、上限 200（每页路径条数）；`cursor`、`summary_only`、`verbose`、`detail`、`max_result_bytes`、`fields`、`project` 沿用统一信封语义。
+- 返回路径：`paths[]` 每项 `{root, symbol, depth, confidence, path:[{from, to, kind, confidence, file, line, note}]}`；`root` 是起点限定名，`symbol` 是终点；`path[]` 按 `callers`（叶子→根）或 `callees`（根→叶子）方向有序。`both` 两个方向分别展开。
+- 边类型与置信度：`direct_call`（`exact` = `callee_method` 完整限定名在索引中命中；`inferred` = 接收者 `scope` 是当前类的字段，按字段声明类型解析，含 `this` / `this.field`；`name_only` = 简单名唯一候选）；`interface_impl`（接口/抽象父类型方法 → 实现类/子类同名方法，`inferred`，按同名 + 参数类型匹配）；`override`（父类方法 → 子类重写，`inferred`，同上）。置信度取整条路径上最低的边：`exact` > `inferred` > `name_only`。
+- 诊断：`cycles[]`（调用环/自调用终止遍历并记录）、`unresolved[]`（`{from, callee, file, line, reason}`，`reason` = `ambiguous` / `unresolved`）、`boundary_nodes[]`（达到深度上限或节点预算边界的节点）、`risks[]`（文本提示：仅 name_only 边、含 inferred 边、截断等）、`entry_points[]`（仅 `callers` / `both`：可达节点归类为 `api_route`（带 `http_method`、`path`、`file`）、`entry_annotation`（`@Scheduled`、`@EventListener` 等，带 `annotation`、`file`、`line`）或 `test_mapping`（带 `test_class`、`mapping_type`、`file`））。
+- 预算与截断：每次分析最多扩展 200 个节点；超过节点预算置 `node_budget_hit:true`，到达 `depth` 的节点置 `depth_limited:true`，二者都进入 `boundary_nodes`；分页截断、节点预算截断或 brief 字节预算截断时 `truncated:true` 并给出 `truncated_reason`。`counts` 含 `roots_count`、`paths_total`、`paths_returned`、`edges`、`exact_edges`、`inferred_edges`、`name_only_edges`、`unresolved`、`cycles`、`entry_points`、`boundary_nodes`、`node_budget_hit`、`depth_limited`、`has_more`、`total`、`returned`、`note`；`report` 含 `summary`、`total`、`returned`、`pagination` 等。
+- `summary_only=true` 返回统一摘要信封（`counts.returned=0`、`paths_returned=0`、`expanded:false`、`detail_omitted:true`），`next.cursor` 去掉 `summary_only` 后从同一 offset 展开同页；`verbose:true` / `detail:"full"` 额外返回完整 `report`。`verify` 最多 2 条：起点解析为方法时给对方法简单名的 `git grep -n -F '<simpleName>'`，以及首个命中 evidence 的 `read <file>:<line>`。
+- 边界：基于索引内 `calls` 表的名称级边与字段声明类型推断，**不启用** JavaParser 符号求解器；参数/局部变量/链式/表达式接收者不做类型解析；反射、动态代理、字符串/SpEL/配置驱动调用与容器事件总线不产生边；重载共用同一方法限定名节点；跨模块或未索引源码不在图内。零结果沿用 facade 的否定性结论策略（仅当索引 `fresh` 且 AST 用法完整时可作否定证据）；`paths` 是索引内有名调用的有界子图，不是完整调用图。
+
 - `full`（默认）：下表的既有工具保持不变（单项目 32 个；多项目额外有 `list_projects` / `search_all_projects`，共 34 个）。full 档调用任何 `jcode_*` 返回 `tool_not_available_in_full_profile`。
 - `core`：`tools/list` 只暴露 6 个任务型 facade；调用既有工具（包括 `search_code`）返回 `tool_not_available_in_core_profile`。
 
 | Facade | `mode` | 底层工具 |
 |---|---|---|
-| `jcode_impact` | `references`（默认）/ `implementations` / `overrides` / `tests` | `find_references` / `find_implementations` / `find_overrides` / `find_related_tests` |
+| `jcode_impact` | `references`（默认）/ `implementations` / `overrides` / `tests` / `precheck` / `changes` / `paths`（3.7.0） | `find_references` / `find_implementations` / `find_overrides` / `find_related_tests`（`precheck`、`changes`、`paths` 为 facade 聚合模式） |
 | `jcode_routes` | 无 mode（列表/定位） | `find_api_routes` |
 | `jcode_beans` | `dependencies`（默认）/ `dependents` / `conditional` / `by_annotation` | `get_bean_dependencies` / `get_bean_dependents` / `find_conditional_beans` / `find_by_annotation` |
 | `jcode_config` | `trace`（默认）/ `bindings` / `audit` | `trace_config_key` / `find_config_bindings` / `audit_config_tree` |

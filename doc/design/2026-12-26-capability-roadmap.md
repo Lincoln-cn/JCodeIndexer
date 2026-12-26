@@ -1,6 +1,6 @@
 # JCodeIndex 能力路线图（2026-12-26 使用方能力交接）
 
-> 状态：**计划与建议，不构成交付承诺**。优先级仅表示相对顺序；版本号是提议节奏，最终以维护者确认为准。当前已发布基线为 JCodeIndex 核心 **3.6.1**，下表中的 C1–C12 **均尚未实现**。
+> 状态：**计划与建议，不构成交付承诺**。优先级仅表示相对顺序；版本号是提议节奏，最终以维护者确认为准。截至 2026-12-26，JCodeIndex 核心 **3.7.0** 已交付 C1（传递影响与调用链）；其余 C2–C12 仍为计划中或探索中。
 >
 > 来源：[使用方能力交接（2026-12-26）](https://github.com/Lincoln-cn/JCodeIndexer/issues/32)，基于对 `model-router` 的实测。各能力的正式讨论与验收以对应 issue 为准。
 
@@ -10,19 +10,20 @@
 
 方向结论：JCodeIndex 定位为 **JVM 结构化代码索引与影响分析引擎**（Java / Kotlin / Scala），并对 Java/Spring 提供语义级结构知识：HTTP 路由到 handler、Bean 装配、配置绑定；所有结论以 `file:line` 证据、显式置信度与静态分析边界呈现。不是通用语义搜索 / 知识图谱问答 / 运行期证明，也不以“完整调用图”为承诺能力。
 
-## 2. 当前基线（3.6.1）
+## 2. 当前基线（3.7.0）
 
 - 6 个 core facade：`jcode_index`（索引状态与刷新）、`jcode_impact`（影响分析）、`jcode_routes`（HTTP 路由到 handler）、`jcode_beans`（Bean 装配与依赖）、`jcode_config`（配置绑定与追踪）、`jcode_audit`（死代码与接线审计）。详见 [MCP 工具契约](../reference/mcp-tools.md)。
 - 默认 `brief` 信封：`answer`、`evidence`（`file:line`）、`next`（`cursor` 或 `null`）、`index`（`state`/`commit`）、`truncated`、`counts`/`report` 等；`summary_only` 只返回摘要与 `verify`。
 - `jcode_config` 三类匹配：`exact` / `parent_prefix` / `child_binding`；`value_reads=0` 仅指可静态解析的 `@Value` 读取点。
 - `jcode_audit` 带 `reason_code`、`reason_label`、`review_priority`、`review_bucket`、`confidence_reason` 与 `min_confidence`/`reason` 过滤。
 - 静态分析边界：本地 SQLite；索引基于快照 commit；零结果区分“静态确定没有 / 覆盖不足 / 索引过期”；死代码与读写不对称是待核实候选，不替代测试。
+- 3.7.0（C1）：`jcode_impact mode="paths"` 提供有界多跳调用链，带边类型/置信度/证据、入口归类、环与截断报告；不启用符号求解器，参数/局部变量接收者不做类型解析。契约见 [MCP 工具契约](../reference/mcp-tools.md)。
 
 ## 3. 能力建议总表（C1–C12）
 
 | 编号 | 能力 | 优先级 | 状态 | 建议目标版本 | Issue |
 | --- | --- | --- | --- | --- | --- |
-| C1 | 传递影响与调用链（Transitive Impact & Call Chains） | P0 | Planned | 3.7.0 | [#17](https://github.com/Lincoln-cn/JCodeIndexer/issues/17) |
+| C1 | 传递影响与调用链（Transitive Impact & Call Chains） | P0 | Implemented（3.7.0） | 3.7.0 已交付 | [#17](https://github.com/Lincoln-cn/JCodeIndexer/issues/17) |
 | C2 | 最小测试选择（Impacted Test Selection） | P0 | Planned | 3.8.0（依赖 C1） | [#18](https://github.com/Lincoln-cn/JCodeIndexer/issues/18) |
 | C3 | 配置到行为链路（Config-to-Behavior Trace） | P0 | Planned | 3.9.0 | [#19](https://github.com/Lincoln-cn/JCodeIndexer/issues/19) |
 | C4 | 变更风险摘要（Change Risk Summary） | P0 | Planned | 3.10.0（聚合 C1–C3） | [#20](https://github.com/Lincoln-cn/JCodeIndexer/issues/20) |
@@ -39,13 +40,13 @@
 
 ## 4. 分步版本节奏
 
-**第 0 步（本次，不占版本号）**：文档与仓库介绍更新——重写双语 README（按“为什么 → 当前能力 → 边界 → Roadmap”组织）、抽取 `doc/reference/` 长尾参考、新增本文档、更新 GitHub About/Topics、同步插件仓库 README 与 issues。无代码变更、不 bump 版本、不打 tag、不写“已发布”。
+**第 0 步（2026-12-26 已完成，不占版本号）**：文档与仓库介绍更新——重写双语 README（按“为什么 → 当前能力 → 边界 → Roadmap”组织）、抽取 `doc/reference/` 长尾参考、新增本文档、更新 GitHub About/Topics、同步插件仓库 README 与 issues。当时无代码变更、不 bump 版本、不打 tag、不写“已发布”。
 
 之后**一版一个能力**，先 P0 后 P1/P2：
 
 | 版本（建议） | 主题 | 核心交付 |
 | --- | --- | --- |
-| 3.7.0 | C1 传递影响与调用链 | `jcode_impact` 增加有界多跳的传递影响与调用链，带证据、置信度与截断报告 |
+| 3.7.0（已交付） | C1 传递影响与调用链 | `jcode_impact mode="paths"`：有界多跳传递影响与调用链，带证据、置信度、入口归类与截断报告 |
 | 3.8.0 | C2 最小测试选择 | 基于 C1 可达路径给出最小测试集，每个测试带可达路径/置信度/证据 |
 | 3.9.0 | C3 配置到行为链路 | 基于现有 trace 给出“配置项 → 绑定字段 → 读取点 → Bean → 入口路由”链路 |
 | 3.10.0 | C4 变更风险摘要 | 聚合 C1–C3，输出结构化变更风险摘要与建议关注测试 |
@@ -66,11 +67,13 @@
 
 ## 5. 各项能力要点（摘要；完整验收问题见各自 issue）
 
-### C1 传递影响与调用链（P0，3.7.0）
+### C1 传递影响与调用链（P0，3.7.0，已实现）
 
 - 问题：`jcode_impact` 仅覆盖直接引用/实现/测试，缺少“改动会影响哪些入口、服务、调用者/被调用者”的有界多跳视图。
 - 最小形态：在 `jcode_impact` 增加有界传递影响/调用链（上游调用方与下游被调用方，或二者皆可），支持深度/节点/路径数/超时预算；每条路径带证据 `file:line` 与边类型，区分 resolved/inferred/unresolved，截断显式。
 - 验收要点：fixture 多跳调用链顺序与证据正确；预算/超时触发时报告截断；接口多实现与重载显式列出不静默丢弃；现有 mode 与输出不变。
+
+> 交付记录（3.7.0，2026-12-26）：`jcode_impact mode="paths"`（`direction` / `depth` / `limit` / `summary_only` / `cursor`）与 `StorageService.findApiRoutesBySymbolId`、`ImpactPathsAnalyzer` 已实现，7 个新测试与全量 764 个测试通过。实现不引入超时参数，预算为节点上限 200 与深度上限 5；详见 [MCP 工具契约](../reference/mcp-tools.md) 与 [CHANGELOG 3.7.0](../../CHANGELOG.md)。
 
 ### C2 最小测试选择（P0，3.8.0，依赖 C1）
 
