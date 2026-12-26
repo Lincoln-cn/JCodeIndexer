@@ -766,6 +766,9 @@ public class McpServer {
         Map<String, Object> deadCodeParams = new LinkedHashMap<>();
         deadCodeParams.put("limit", Map.of("type", "integer", "description", "最大返回条数（1-500）", "default", 50));
         deadCodeParams.put("include_fields", Map.of("type", "boolean", "description", "是否把字段也列为候选（默认 false：字段受序列化/依赖注入/反射影响最大，默认折叠）", "default", false));
+        deadCodeParams.put("include_uncertain", Map.of("type", "boolean", "description", "是否展开证据不足的 uncertain 符号（默认 false，仅计数）", "default", false));
+        deadCodeParams.put("min_confidence", Map.of("type", "string", "enum", List.of("low", "medium", "high"), "description", "最低置信度（默认 low；high 先看高信号项）。同时作用于 dead_code/uncertain", "default", "low"));
+        deadCodeParams.put("reason", Map.of("type", "string", "description", "按稳定原因码精确过滤（如 used_only_by_tests、public_api_no_internal_usage、ambiguous_usage）；汇总原因分布见 summary.dead_code_reason_distribution / uncertain_top_reasons"));
         deadCodeParams.put("export", Map.of("type", "boolean", "description", "是否把完整未截断的候选清单（dead_code/uncertain/framework_usage/read_write_asymmetry 全量）导出为项目 .jindexer/exports/ 下的 JSON 文件；默认 false。适合大结果被字节预算截断时一次性取全", "default", false));
         if (multiProject) deadCodeParams.put("project", projectParam);
         toolsArray.add(createTool("detect_dead_code",
@@ -1853,34 +1856,100 @@ public class McpServer {
         int limit = args.has("limit") ? args.get("limit").getAsInt() : 50;
 
         var routes = storage.searchApiRoutes(query, httpMethod, limit);
+        Map<String, List<Symbol>> symbolsByFile = new HashMap<>();
         return Map.of(
             "project", resolveProjectName(args),
-            "routes", routes.stream().map(r -> {
-                // 查找对应的 Controller 信息
-                String controllerName = "";
-                String methodName = "";
-                try {
-                    var symbols = storage.findSymbolsByFile(r.filePath());
-                    for (var s : symbols) {
-                        if (s.kind() == Symbol.SymbolKind.CLASS) {
-                            controllerName = s.name();
-                        }
-                    }
-                } catch (Exception e) {
-                    // ignore
-                }
-                return Map.of(
-                    "http_method", r.httpMethod(),
-                    "path", r.path(),
-                    "base_path", r.basePath() != null ? r.basePath() : "",
-                    "method_path", r.methodPath() != null ? r.methodPath() : "",
-                    "controller", controllerName,
-                    "file", r.filePath(),
-                    "line", r.startLine()
-                );
-            }).toList(),
+            "routes", routes.stream().map(r -> routeItem(storage, r, symbolsByFile)).toList(),
             "total", routes.size()
         );
+    }
+
+    /**
+     * 把 api_routes 记录补全为可区分多条路由的 handler 证据。旧索引的 symbol_id 可能指向 CLASS，
+     * 因此不信任该列，而是在同文件 METHOD 符号里按 startLine 精确匹配（兼容同一索引热升级）。
+     */
+    private static Map<String, Object> routeItem(StorageService storage, ApiRoute r, Map<String, List<Symbol>> cache) {
+        List<Symbol> symbols;
+        if (cache.containsKey(r.filePath())) {
+            symbols = cache.get(r.filePath());
+        } else {
+            try {
+                symbols = storage.findSymbolsByFile(r.filePath());
+            } catch (Exception e) {
+                symbols = List.of();
+            }
+            cache.put(r.filePath(), symbols);
+        }
+        Symbol handler = null;
+        String controllerName = "";
+        String controllerQualifiedName = "";
+        for (Symbol s : symbols) {
+            if (s.kind() == Symbol.SymbolKind.CLASS && controllerName.isEmpty()) {
+                controllerName = s.name();
+                controllerQualifiedName = s.qualifiedName();
+            }
+            if (s.kind() == Symbol.SymbolKind.METHOD) {
+                if (s.startLine() == r.startLine()) {
+                    handler = s;
+                } else if (handler == null && s.startLine() <= r.startLine() && s.endLine() >= r.startLine()) {
+                    handler = s;
+                }
+            }
+        }
+        if (handler != null && handler.parentClass() != null && !handler.parentClass().isBlank()) {
+            controllerName = handler.parentClass();
+        }
+        String methodPath = r.methodPath() == null ? "" : r.methodPath();
+        String basePath = r.basePath() == null ? "" : r.basePath();
+        String fullPath = r.path() == null ? "" : r.path();
+        String httpMethod = r.httpMethod() == null ? "" : r.httpMethod();
+        String signature = handler != null && handler.signature() != null ? handler.signature() : "";
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("kind", "http_route");
+        m.put("http_method", httpMethod);
+        m.put("full_path", fullPath);
+        m.put("path", fullPath);
+        m.put("base_path", basePath);
+        m.put("method_path", methodPath);
+        m.put("controller", controllerName);
+        m.put("controller_qualified_name", controllerQualifiedName);
+        m.put("handler", handler != null ? handler.qualifiedName() : "");
+        m.put("java_method", handler != null ? handler.name() : "");
+        m.put("symbol", handler != null ? handler.qualifiedName() : (controllerQualifiedName.isEmpty() ? controllerName : controllerQualifiedName));
+        m.put("handler_symbol_id", handler != null ? handler.id() : 0L);
+        m.put("handler_resolved", handler != null);
+        m.put("signature", signature);
+        m.put("parameters", routeSignatureParameters(signature));
+        m.put("return_type", handler != null && handler.returnType() != null ? handler.returnType() : "");
+        m.put("file", r.filePath());
+        m.put("line", r.startLine());
+        m.put("note", handler != null
+            ? httpMethod + " " + fullPath + " → " + handler.name() + "（" + controllerName + "）"
+            : httpMethod + " " + fullPath + " → 未能解析 handler 方法（旧索引或解析降级）");
+        return m;
+    }
+
+    /** 从 "ReturnType method(Type a, Map<String, X> b)" 签名中提取参数列表（忽略泛型里的逗号）。 */
+    private static List<String> routeSignatureParameters(String signature) {
+        if (signature == null) return List.of();
+        int open = signature.indexOf('(');
+        int close = signature.lastIndexOf(')');
+        if (open < 0 || close <= open) return List.of();
+        String inside = signature.substring(open + 1, close).trim();
+        if (inside.isEmpty()) return List.of();
+        List<String> out = new ArrayList<>();
+        int depth = 0, start = 0;
+        for (int i = 0; i < inside.length(); i++) {
+            char c = inside.charAt(i);
+            if (c == '<' || c == '(' || c == '[') depth++;
+            else if ((c == '>' || c == ')' || c == ']') && depth > 0) depth--;
+            else if (c == ',' && depth == 0) {
+                out.add(inside.substring(start, i).trim());
+                start = i + 1;
+            }
+        }
+        out.add(inside.substring(start).trim());
+        return out;
     }
 
     private Map<String, Object> callFindRoute(JsonObject args) throws Exception {
@@ -2325,13 +2394,19 @@ public class McpServer {
 
         List<Map<String, Object>> configEntries = new ArrayList<>();
         int entryMatchCount = 0;
+        Map<String, Integer> entriesByMatch = new LinkedHashMap<>();
         for (ConfigEntry e : storage.findAllConfigEntries()) {
-            if (!entryMatches(e, key)) continue;
+            String entryKey = normalizedEntryKey(e);
+            String matchType = configMatchType(key, entryKey, false);
+            if (matchType == null) continue;
             entryMatchCount++;
+            entriesByMatch.merge(matchType, 1, Integer::sum);
             if (configEntries.size() >= limit) continue;
             Map<String, Object> item = new LinkedHashMap<>();
             item.put("key", e.key());
-            item.put("normalized_key", ConfigBindingExtractor.canonicalPropertyName(e.key()));
+            item.put("normalized_key", entryKey);
+            item.put("match_type", matchType);
+            item.put("match_label", configMatchLabel(matchType));
             item.put("value", e.value());
             item.put("config_type", e.configType().name());
             item.put("file", e.filePath());
@@ -2343,10 +2418,13 @@ public class McpServer {
         List<Map<String, Object>> bindings = new ArrayList<>();
         int bindingMatchCount = 0;
         int cpCount = 0, valueCount = 0, envCount = 0;
+        Map<String, Integer> bindingsByMatch = new LinkedHashMap<>();
         for (ConfigBinding b : storage.findAllConfigBindings()) {
             String bKey = ConfigBindingExtractor.canonicalPropertyName(b.configKey());
-            if (!relatedConfigKey(key, bKey)) continue;
+            String matchType = configMatchType(key, bKey, true);
+            if (matchType == null) continue;
             bindingMatchCount++;
+            bindingsByMatch.merge(matchType, 1, Integer::sum);
             if ("ConfigurationProperties".equals(b.bindingType())) cpCount++;
             else if ("Value".equals(b.bindingType())) valueCount++;
             else if ("Environment".equals(b.bindingType())) envCount++;
@@ -2354,6 +2432,9 @@ public class McpServer {
             Map<String, Object> item = new LinkedHashMap<>();
             item.put("config_key", b.configKey());
             item.put("normalized_key", bKey);
+            item.put("matched_key", bKey);
+            item.put("match_type", matchType);
+            item.put("match_label", configMatchLabel(matchType));
             item.put("field_name", b.fieldName());
             item.put("binding_type", b.bindingType());
             item.put("file", b.filePath());
@@ -2361,11 +2442,17 @@ public class McpServer {
             if (b.symbolId() > 0) {
                 Optional<Symbol> owner = storage.findSymbolById(b.symbolId());
                 if (owner.isPresent()) {
-                    item.put("owner_qualified_name", owner.get().qualifiedName());
-                    item.put("owner_name", owner.get().name());
-                    item.put("owner_kind", owner.get().kind().name());
-                    if (owner.get().returnType() != null) item.put("type", owner.get().returnType());
-                    if (owner.get().signature() != null) item.put("signature", owner.get().signature());
+                    Symbol ownerSymbol = owner.get();
+                    item.put("owner_qualified_name", ownerSymbol.qualifiedName());
+                    item.put("owner_name", ownerSymbol.name());
+                    item.put("owner_kind", ownerSymbol.kind().name());
+                    // FIELD 符号的 qualifiedName 已是完整字段路径（类限定名 + 字段名），不能再拼一次 fieldName。
+                    // Environment 读取点的所属符号是 METHOD，此时没有可用字段路径，只保留 owner_qualified_name。
+                    if (ownerSymbol.kind() == Symbol.SymbolKind.FIELD && b.fieldName() != null && !b.fieldName().isBlank()) {
+                        item.put("field_path", ownerSymbol.qualifiedName());
+                    }
+                    if (ownerSymbol.returnType() != null) item.put("type", ownerSymbol.returnType());
+                    if (ownerSymbol.signature() != null) item.put("signature", ownerSymbol.signature());
                 }
             }
             bindings.add(item);
@@ -2377,6 +2464,9 @@ public class McpServer {
         summary.put("configuration_properties_bindings", cpCount);
         summary.put("value_reads", valueCount);
         summary.put("environment_reads", envCount);
+        summary.put("config_entries_by_match", entriesByMatch);
+        summary.put("bindings_by_match", bindingsByMatch);
+        summary.put("value_reads_note", configValueReadsNote(valueCount));
         summary.put("config_entries_returned", configEntries.size());
         summary.put("bindings_returned", bindings.size());
 
@@ -2388,6 +2478,7 @@ public class McpServer {
         out.put("bindings", bindings);
         out.put("summary", summary);
         out.put("coverage", "键名按 relaxed binding 规范化（点分段 + kebab-case），支持父键/子键前缀关联；.env 键按下划线转点号近似匹配。"
+            + "bindings.match_type：exact=精确叶子键绑定，parent_prefix=父键前缀承接子键（查询子键、绑定在父配置对象），child_binding=查询父键、命中其子键绑定；config_entries.match_type 同样区分 exact / child_entry / parent_entry。"
             + "覆盖范围仅限静态可解析内容：@ConfigurationProperties 字段（camelCase 自动转 kebab-case）、字段上的 @Value(\"${key:default}\")、"
             + "接收者名称含 env 的 getProperty/getRequiredProperty/containsProperty(\"key\") 字面量调用。"
             + "常量拼接、嵌套占位符、构造器参数/方法参数上的 @Value、通过 java.util.Properties 或自定义封装读取的配置、第三方 jar 不在覆盖范围；"
@@ -2396,14 +2487,45 @@ public class McpServer {
     }
 
     private static boolean entryMatches(ConfigEntry e, String normalizedKey) {
-        String entryKey = ConfigBindingExtractor.canonicalPropertyName(e.key());
-        if (relatedConfigKey(normalizedKey, entryKey)) return true;
+        return configMatchType(normalizedKey, normalizedEntryKey(e), false) != null;
+    }
+
+    /** 配置项规范化键；.env 的 APP_JWT_ENABLED 先转成 app.jwt.enabled 再规范化。 */
+    private static String normalizedEntryKey(ConfigEntry e) {
         if (e.configType() == ConfigEntry.ConfigType.ENV) {
-            // .env 通常写作 APP_JWT_ENABLED：下划线转点号后近似匹配 app.jwt.enabled
             String envKey = e.key() != null ? e.key().toLowerCase(Locale.ROOT).replace('_', '.') : "";
-            return relatedConfigKey(normalizedKey, ConfigBindingExtractor.canonicalPropertyName(envKey));
+            return ConfigBindingExtractor.canonicalPropertyName(envKey);
         }
-        return false;
+        return ConfigBindingExtractor.canonicalPropertyName(e.key());
+    }
+
+    /**
+     * 配置追踪命中类型。bindings 为 true 时区分精确键、父键前缀承接（查询子键、绑定在父对象）与
+     * 查询父键下挂的子键绑定；entries 为 false 时用 child_entry/parent_entry 避免与字段绑定混淆。
+     */
+    private static String configMatchType(String key, String candidateKey, boolean bindings) {
+        if (key == null || candidateKey == null || key.isEmpty() || candidateKey.isEmpty()) return null;
+        if (key.equals(candidateKey)) return "exact";
+        if (candidateKey.startsWith(key + ".")) return bindings ? "child_binding" : "child_entry";
+        if (key.startsWith(candidateKey + ".")) return bindings ? "parent_prefix" : "parent_entry";
+        return null;
+    }
+
+    private static String configMatchLabel(String matchType) {
+        return switch (matchType) {
+            case "exact" -> "精确键匹配";
+            case "parent_prefix" -> "父键前缀承接";
+            case "child_binding" -> "查询父键下的子键绑定";
+            case "child_entry" -> "查询父键下的子键配置项";
+            case "parent_entry" -> "父键配置项（按查询子键关联）";
+            default -> "相关键";
+        };
+    }
+
+    private static String configValueReadsNote(int valueCount) {
+        return "value_reads=" + valueCount + "：仅统计静态可解析的 @Value(\"${...}\") 读取点；"
+            + (valueCount == 0 ? "0 表示当前静态可解析范围内未发现读取点，不等同于配置未被使用或未被读取。" : "环境读取请另看 environment_reads；配置绑定字段读取不在此计数内。")
+            + " 配置绑定（bindings）只说明静态绑定关系，是否读取仍需结合字段用法、grep 或运行态复核。";
     }
 
     /**
@@ -2786,9 +2908,14 @@ public class McpServer {
             && args.get("include_uncertain").getAsBoolean();
         boolean export = args.has("export") && !args.get("export").isJsonNull()
             && args.get("export").getAsBoolean();
+        String minConfidence = args.has("min_confidence") && !args.get("min_confidence").isJsonNull()
+            ? args.get("min_confidence").getAsString() : null;
+        String reason = args.has("reason") && !args.get("reason").isJsonNull()
+            ? args.get("reason").getAsString() : null;
 
         boolean indexing = isProjectIndexing(projectName, ctx);
-        DeadCodeAudit audit = computeDeadCodeAudit(ctx.config(), storage, projectName, indexing, includeFields, includeUncertain);
+        DeadCodeAudit audit = computeDeadCodeAudit(ctx.config(), storage, projectName, indexing, includeFields,
+            includeUncertain, minConfidence, reason);
         var report = audit.report();
         if (!report.usageEvidenceComplete()) {
             // 检测到用法证据不完整（如版本元数据缺失/待重试文件）时，立即让健康度缓存失效，
@@ -2799,7 +2926,13 @@ public class McpServer {
         Map<String, Object> out = audit.output();
         if (export) {
             Map<String, Object> exportResult = writeDeadCodeExport(projectName, ctx, report, audit.asymmetry(), audit.frameworkUsage(), includeFields);
-            if (exportResult != null) out.put("export", exportResult);
+            if (exportResult != null) {
+                if ((minConfidence != null && !minConfidence.isBlank()) || (reason != null && !reason.isBlank())) {
+                    exportResult.put("unfiltered", true);
+                    exportResult.put("hint", "导出文件始终包含未过滤的完整清单；本次查询的 min_confidence/reason 只过滤响应。可用 jq/python 按 reason_code/confidence 再筛选。");
+                }
+                out.put("export", exportResult);
+            }
         }
         return out;
     }
@@ -2815,12 +2948,31 @@ public class McpServer {
      */
     public static DeadCodeAudit computeDeadCodeAudit(Config projectConfig, StorageService storage, String projectName,
                                               boolean indexing, boolean includeFields, boolean includeUncertain) throws Exception {
+        return computeDeadCodeAudit(projectConfig, storage, projectName, indexing, includeFields, includeUncertain, null, null);
+    }
+
+    /**
+     * 带可选筛选的审计核心计算。minConfidence=high 只保留 high；medium 保留 high/medium；low/null 全保留。
+     * reason 为稳定原因码的精确匹配。筛选同时作用于 dead_code 与（请求展开时的）uncertain。
+     */
+    public static DeadCodeAudit computeDeadCodeAudit(Config projectConfig, StorageService storage, String projectName,
+                                              boolean indexing, boolean includeFields, boolean includeUncertain,
+                                              String minConfidence, String reason) throws Exception {
         var detector = new com.sodlinken.jindexer.analysis.DeadCodeDetector(storage, projectConfig.getProjectRoot());
         var report = detector.analyze(includeFields, indexing);
-        java.util.List<com.sodlinken.jindexer.analysis.DeadCodeDetector.DeadCodeInfo> candidates = report.candidates();
+        String effectiveMinConfidence = normalizeMinConfidence(minConfidence);
+        String reasonCode = reason == null || reason.trim().isEmpty() ? null : reason.trim();
+        java.util.List<com.sodlinken.jindexer.analysis.DeadCodeDetector.DeadCodeInfo> allCandidates =
+            report.candidates() == null ? List.of() : report.candidates();
+        java.util.List<com.sodlinken.jindexer.analysis.DeadCodeDetector.DeadCodeInfo> allUncertain =
+            report.uncertain() == null ? List.of() : report.uncertain();
+        java.util.List<com.sodlinken.jindexer.analysis.DeadCodeDetector.DeadCodeInfo> candidates =
+            filterAuditItems(allCandidates, effectiveMinConfidence, reasonCode);
+        java.util.List<com.sodlinken.jindexer.analysis.DeadCodeDetector.DeadCodeInfo> uncertain =
+            filterAuditItems(allUncertain, effectiveMinConfidence, reasonCode);
         int highCount = (int) candidates.stream().filter(d -> DeadCodeDetector.CONFIDENCE_HIGH.equals(d.confidence())).count();
         int mediumCount = candidates.size() - highCount;
-        int uncertainTotal = report.uncertain() == null ? 0 : report.uncertain().size();
+        int uncertainTotal = allUncertain.size();
         List<com.sodlinken.jindexer.analysis.DeadCodeDetector.DeadCodeInfo> frameworkUsage =
             report.frameworkUsage() == null ? List.of() : report.frameworkUsage();
 
@@ -2832,16 +2984,30 @@ public class McpServer {
                 frameworkConsumedWriteOwners(storage, allSymbolsForAsymmetry));
 
         Map<String, Object> summary = new LinkedHashMap<>();
-        summary.put("total_candidates", report.candidateCount());
-        summary.put("returned", report.candidateCount());
+        summary.put("total_candidates", candidates.size());
+        summary.put("returned", candidates.size());
         summary.put("truncated", 0);
+        summary.put("all_candidates_total", allCandidates.size());
+        summary.put("filtered_out_candidates", allCandidates.size() - candidates.size());
+        Map<String, Object> filters = new LinkedHashMap<>();
+        filters.put("min_confidence", effectiveMinConfidence);
+        if (reasonCode != null) filters.put("reason", reasonCode);
+        summary.put("filters", filters);
         summary.put("include_fields", includeFields);
         summary.put("include_uncertain", includeUncertain);
         summary.put("high_confidence", highCount);
         summary.put("medium_confidence", mediumCount);
         summary.put("uncertain_total", uncertainTotal);
         summary.put("uncertain_expanded", includeUncertain);
+        summary.put("uncertain_filtered_total", uncertain.size());
+        summary.put("uncertain_filtered_out", allUncertain.size() - uncertain.size());
         summary.put("uncertain_by_reason", report.uncertainByReason() == null ? Map.of() : report.uncertainByReason());
+        summary.put("uncertain_top_reasons", auditReasonDistribution(allUncertain, 5));
+        summary.put("uncertain_top_reason_share", auditTopReasonShare(allUncertain));
+        summary.put("dead_code_by_reason", allCandidates.stream().collect(java.util.stream.Collectors.groupingBy(
+            com.sodlinken.jindexer.analysis.DeadCodeDetector.DeadCodeInfo::reason,
+            LinkedHashMap::new, java.util.stream.Collectors.counting())));
+        summary.put("dead_code_reason_distribution", auditReasonDistribution(allCandidates, Integer.MAX_VALUE));
         summary.put("framework_usage_total", frameworkUsage.size());
         summary.put("framework_usage_by_reason", frameworkUsage.stream().collect(java.util.stream.Collectors.groupingBy(
             com.sodlinken.jindexer.analysis.DeadCodeDetector.DeadCodeInfo::reason,
@@ -2869,10 +3035,10 @@ public class McpServer {
         out.put("evidence_mode", report.usagesIndexed() > 0 ? "symbol_usages" : "legacy_fallback");
         out.put("summary", summary);
         out.put("dead_code", candidates.stream().map(McpServer::deadCodeItem).toList());
-        if (includeUncertain) out.put("uncertain", report.uncertain().stream().map(McpServer::deadCodeItem).toList());
+        if (includeUncertain) out.put("uncertain", uncertain.stream().map(McpServer::deadCodeItem).toList());
         out.put("framework_usage", frameworkUsage.stream().map(McpServer::deadCodeItem).toList());
         out.put("read_write_asymmetry", asymmetry.stream().map(McpServer::asymmetryItem).toList());
-        out.put("total", report.candidateCount());
+        out.put("total", candidates.size());
         out.put("excluded_by", report.excludedBy());
         out.put("text_scan", textScan);
         out.put("coverage", report.coverage());
@@ -2896,6 +3062,114 @@ public class McpServer {
             + "read_write_asymmetry 列出“读取型方法有生产调用、写入型方法生产调用为 0”的半接线组件。dead_code/uncertain/framework_usage 的每一项在 evidence 内附 prod_refs/test_refs/last_test，并附 confidence_reason 与 verify_commands（git grep 核实命令）。"
             + "注解字符串（SpEL/EL/类名等）中的同名标识符只作为低置信线索 annotation_string_mention，不计入 text_occurrences。反射求值、动态代理、模板、跨模块未索引调用方无法覆盖，删除前必须人工复核。");
         return new DeadCodeAudit(report, asymmetry, frameworkUsage, out);
+    }
+
+    private static String normalizeMinConfidence(String value) {
+        String v = value == null || value.trim().isEmpty() ? "low" : value.trim().toLowerCase(Locale.ROOT);
+        if (!Set.of("low", "medium", "high").contains(v)) {
+            throw new IllegalArgumentException("invalid_min_confidence: 仅支持 low、medium、high，收到 " + value);
+        }
+        return v;
+    }
+
+    private static int auditConfidenceRank(String confidence) {
+        if (DeadCodeDetector.CONFIDENCE_HIGH.equals(confidence)) return 3;
+        if (DeadCodeDetector.CONFIDENCE_MEDIUM.equals(confidence)) return 2;
+        return 1;
+    }
+
+    private static java.util.List<com.sodlinken.jindexer.analysis.DeadCodeDetector.DeadCodeInfo> filterAuditItems(
+            java.util.List<com.sodlinken.jindexer.analysis.DeadCodeDetector.DeadCodeInfo> items,
+            String minConfidence, String reason) {
+        int floor = auditConfidenceRank(minConfidence);
+        return items.stream().filter(d -> auditConfidenceRank(d.confidence()) >= floor)
+            .filter(d -> reason == null || reason.equals(d.reason())).toList();
+    }
+
+    private static java.util.List<Map<String, Object>> auditReasonDistribution(
+            java.util.List<com.sodlinken.jindexer.analysis.DeadCodeDetector.DeadCodeInfo> items, int limit) {
+        Map<String, Long> counts = new LinkedHashMap<>();
+        for (var d : items) counts.merge(d.reason() == null ? "" : d.reason(), 1L, Long::sum);
+        long total = items.size();
+        java.util.List<Map.Entry<String, Long>> entries = new ArrayList<>(counts.entrySet());
+        entries.sort((a, b) -> {
+            int c = Long.compare(b.getValue(), a.getValue());
+            return c != 0 ? c : a.getKey().compareTo(b.getKey());
+        });
+        java.util.List<Map<String, Object>> out = new ArrayList<>();
+        for (var e : entries) {
+            if (out.size() >= limit) break;
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("reason", e.getKey());
+            m.put("label", auditReasonLabel(e.getKey()));
+            m.put("count", e.getValue());
+            m.put("share_pct", total == 0 ? 0.0 : Math.round(e.getValue() * 1000.0 / total) / 10.0);
+            out.add(m);
+        }
+        return out;
+    }
+
+    private static double auditTopReasonShare(java.util.List<com.sodlinken.jindexer.analysis.DeadCodeDetector.DeadCodeInfo> items) {
+        if (items.isEmpty()) return 0.0;
+        int top = items.stream().collect(java.util.stream.Collectors.groupingBy(
+            d -> d.reason() == null ? "" : d.reason(), java.util.stream.Collectors.summingInt(d -> 1)))
+            .values().stream().mapToInt(Integer::intValue).max().orElse(0);
+        return Math.round(top * 1000.0 / items.size()) / 10.0;
+    }
+
+    static String auditReasonLabel(String reason) {
+        String r = reason == null ? "" : reason;
+        return switch (r) {
+            case "public_api_no_internal_usage" -> "可能是对外 API（public/protected 无内部引用）";
+            case "no_usage_evidence" -> "私有/包级成员无使用证据";
+            case "ambiguous_usage" -> "存在歧义用法";
+            case "used_only_by_tests" -> "仅测试使用";
+            case "text_mention_only" -> "仅文本提及";
+            case "self_reference_only" -> "仅自身引用";
+            case "usage_index_incomplete" -> "用法索引不完整";
+            case "annotation_string_mention" -> "仅注解字符串提及";
+            case "string_literal_mention" -> "仅字符串字面量提及";
+            case "injected_field" -> "依赖注入字段（框架使用）";
+            case "record_accessor" -> "record 框架访问器";
+            case "record_method" -> "record 方法";
+            case "lombok_generated_accessor" -> "Lombok 生成或相关访问器";
+            case "lombok_class_method" -> "Lombok 类方法";
+            case "configuration_binding_accessor" -> "配置绑定访问器";
+            case "configuration_bound_class_method" -> "配置绑定类方法";
+            case "persistence_accessor" -> "持久化框架访问器";
+            case "logback_reflection_setter" -> "Logback 反射 setter";
+            case "logback_xml_class" -> "Logback XML 类";
+            case "jackson_accessor" -> "Jackson 序列化访问器";
+            case "jackson_annotated_field" -> "Jackson 注解字段";
+            case "framework_entrypoint" -> "框架入口注解";
+            case "explicit_used_by_annotation_attribute" -> "被注解属性引用";
+            case "implicit_stream_or_optional_method_reference" -> "方法引用使用";
+            case "used_by_config_or_route_metadata" -> "配置或路由元数据引用";
+            default -> r.isEmpty() ? "未分类静态线索" : "其他静态线索：" + r;
+        };
+    }
+
+    private static int auditReviewPriority(DeadCodeDetector.DeadCodeInfo d) {
+        if (!DeadCodeDetector.CATEGORY_CANDIDATE.equals(d.category())) return 3;
+        if (DeadCodeDetector.CONFIDENCE_HIGH.equals(d.confidence())) return 1;
+        if (DeadCodeDetector.CONFIDENCE_MEDIUM.equals(d.confidence())) return 2;
+        return 3;
+    }
+
+    private static String auditReviewBucket(DeadCodeDetector.DeadCodeInfo d) {
+        if (DeadCodeDetector.CATEGORY_CANDIDATE.equals(d.category())) {
+            if (DeadCodeDetector.CONFIDENCE_HIGH.equals(d.confidence())) return "likely_safe_to_delete";
+            if (DeadCodeDetector.CONFIDENCE_MEDIUM.equals(d.confidence())) return "needs_review";
+        }
+        return "probably_still_used";
+    }
+
+    private static String auditReviewLabel(String bucket) {
+        return switch (bucket) {
+            case "likely_safe_to_delete" -> "可安全删除（静态高置信，删除前按 verify 复核）";
+            case "needs_review" -> "需确认";
+            default -> "大概率仍在用";
+        };
     }
 
     /**
@@ -3072,8 +3346,14 @@ public class McpServer {
         m.put("file", d.filePath());
         m.put("line", d.startLine());
         m.put("reason", d.reason());
+        m.put("reason_code", d.reason());
+        m.put("reason_label", auditReasonLabel(d.reason()));
         m.put("confidence", d.confidence());
         m.put("category", d.category());
+        m.put("review_priority", auditReviewPriority(d));
+        String reviewBucket = auditReviewBucket(d);
+        m.put("review_bucket", reviewBucket);
+        m.put("review_label", auditReviewLabel(reviewBucket));
         m.put("text_occurrences", d.textOccurrences());
         if (d.isField()) m.put("is_field", true);
         Map<String, Object> evidence = new LinkedHashMap<>();
@@ -3509,8 +3789,8 @@ public class McpServer {
         String currentDigest = health.get("current_worktree_digest") == null ? null : String.valueOf(health.get("current_worktree_digest"));
         Object indexedDirty = health.get("indexed_worktree_dirty_files");
         Object currentDirty = health.get("current_worktree_dirty_files");
-        String indexedPart = indexedDigest == null ? "脏摘要未知" : "脏文件 " + (indexedDirty == null ? "?" : indexedDirty) + " 个/摘要 " + indexedDigest;
-        String currentPart = currentDigest == null ? "脏摘要未知" : "脏文件 " + (currentDirty == null ? "?" : currentDirty) + " 个/摘要 " + currentDigest;
+        String indexedPart = worktreeSummaryForDisplay(indexedDigest, indexedDirty);
+        String currentPart = worktreeSummaryForDisplay(currentDigest, currentDirty);
         String line = "索引对应提交 " + (indexed == null ? "未知" : indexed) + "（" + indexedPart + "） vs 当前 HEAD "
             + (head == null ? "未知" : head) + "（" + currentPart + "）";
         String state = String.valueOf(health.get("state"));
@@ -3518,6 +3798,17 @@ public class McpServer {
         if (indexing) line += " —— 后台索引中";
         else if (!"fresh".equals(state)) line += " —— 索引状态 " + state + "，请先调用 reindex 重建索引";
         return line;
+    }
+
+    /**
+     * 工作区摘要的人类可读形式。没有摘要表示不适用或未知；有摘要但没有条目数通常是旧索引缺字段，
+     * 此时明确写“脏文件数未知”，不再输出含糊的“? 个”。JSON 字段仍保留 null（未知），
+     * 与 0（干净）和正整数（脏条目数）区分。
+     */
+    private static String worktreeSummaryForDisplay(Object digest, Object dirtyFiles) {
+        if (digest == null) return "无脏文件摘要（不适用或未知）";
+        if (dirtyFiles == null) return "脏文件数未知/摘要 " + digest;
+        return "脏文件 " + dirtyFiles + " 个/摘要 " + digest;
     }
 
     private static String shortShaOf(Object sha) {
@@ -4384,7 +4675,7 @@ public class McpServer {
     private static final List<String> CORE_FACADE_TOOLS = List.of(
         "jcode_impact", "jcode_routes", "jcode_beans", "jcode_config", "jcode_audit", "jcode_index");
     private static final Set<String> CORE_QUERY_EXCLUDED = Set.of(
-        "cursor", "offset", "limit", "page_size", "verbose", "detail", "fields", "max_result_bytes");
+        "cursor", "offset", "limit", "page_size", "verbose", "detail", "fields", "max_result_bytes", "summary_only");
 
     private static void fpPut(Map<String, Object> props, String name, String type, String desc, Object... def) {
         Map<String, Object> m = new LinkedHashMap<>();
@@ -4396,9 +4687,9 @@ public class McpServer {
 
     private static void facilityCommonParams(Map<String, Object> props, boolean multiProject, Map<String, Object> projectParam) {
         fpPut(props, "limit", "integer", "每页条数（默认 5，上限 200；先用 summary_only 看数量再决定）", 5);
-        fpPut(props, "summary_only", "boolean", "true 时只返回 answer+counts+verify+index（不返回 evidence/report/列表），用于先看数量与结论再决定是否下钻", false);
-        fpPut(props, "cursor", "string", "不透明分页游标：把上一次返回的 next.cursor 原样传入，不要修改或自行构造");
-        fpPut(props, "verbose", "boolean", "true 时附带底层完整整形结果（等价 detail=full）；默认 brief 只返回 answer/evidence/next/index/report", false);
+        fpPut(props, "summary_only", "boolean", "true 时只返回 answer/counts/verify/next/index/truncated/expanded/detail_omitted（不返回 evidence/report/明细列表）；counts.returned=0、has_more/total 说明可展开总量，用 next.cursor 去掉 summary_only 后展开", false);
+        fpPut(props, "cursor", "string", "不透明分页游标：把上一次返回的 next.cursor 原样传入，不要修改或自行构造；同一查询下可从 summary_only/brief 切到展开/verbose 继续，改筛选条件会报明确错误");
+        fpPut(props, "verbose", "boolean", "true 时附带底层完整整形结果（等价 detail=full）；默认 brief 只返回 answer/evidence/verify/next/index/report 等信封字段", false);
         fpPut(props, "detail", "string", "brief（默认）或 full（完整底层结果）", "brief");
         fpPut(props, "max_result_bytes", "integer", "单次响应 UTF-8 字节预算（1024..524288），默认取服务端 max_result_bytes 配置");
         Map<String, Object> fields = new LinkedHashMap<>();
@@ -4462,10 +4753,12 @@ public class McpServer {
         fpPut(audit, "mode", "string", "dead_code（默认，零引用候选+uncertain+框架/反射使用+读写不对称摘要）| half_wired（读写不对称半接线组件 + 配置绑定未读字段计数）| all", "dead_code");
         fpPut(audit, "include_uncertain", "boolean", "dead_code/all：是否展开 uncertain 符号（默认 false，仅计数）", false);
         fpPut(audit, "include_fields", "boolean", "dead_code/all：是否包含字段级候选", false);
+        fpPut(audit, "min_confidence", "string", "dead_code/all：最低置信度过滤（low 默认；medium/high 用于先看高信号项）。同时作用于 dead_code 与展开的 uncertain", "low");
+        fpPut(audit, "reason", "string", "dead_code/all：按稳定原因码精确过滤（如 used_only_by_tests、public_api_no_internal_usage、ambiguous_usage）；可先看 summary 的原因分布");
         fpPut(audit, "export", "boolean", "dead_code/all：是否把完整未截断候选清单导出到 .jindexer/exports/dead-code-<ts>.json", false);
         facilityCommonParams(audit, multiProject, projectParam);
         out.add(createTool("jcode_audit",
-            "【死代码与半接线体检】一次拿到零引用候选、证据不足（uncertain）、框架/反射使用归类、读写不对称（读取侧有调用而写入侧为 0）的摘要；half_wired 聚焦半接线组件。大结果用 next.cursor 分页。",
+            "【死代码与半接线体检】一次拿到零引用候选、证据不足（uncertain）、框架/反射使用归类、读写不对称（读取侧有调用而写入侧为 0）的摘要；每个候选附稳定 reason_code、reason_label、review_priority 与 review_bucket（likely_safe_to_delete/needs_review/probably_still_used），summary 给出原因分布；可按 min_confidence 与 reason 过滤。half_wired 聚焦半接线组件。大结果用 next.cursor 分页。",
             audit));
 
         Map<String, Object> idx = new LinkedHashMap<>();
@@ -4669,9 +4962,9 @@ public class McpServer {
         String stopReason = shaped.get("stop_reason") != null ? String.valueOf(shaped.get("stop_reason"))
             : (pag != null && pag.get("stop_reason") != null ? String.valueOf(pag.get("stop_reason")) : null);
         Map<String, Object> indexStamp = facadeIndexStamp(args, pendingAutoRefresh, refreshOutcome);
-        boolean indexFresh = "fresh".equals(indexStamp.get("state")) && !Boolean.TRUE.equals(indexStamp.get("refreshing"));
-        String answer = facadeAnswer(toolName, mode, primaryKey, shapedForAnswer, reportExtra, hasMore, indexFresh, String.valueOf(indexStamp.get("state")));
+        String answer = facadeAnswer(toolName, mode, primaryKey, shapedForAnswer, reportExtra, hasMore, indexStamp);
         List<String> verify = facadeVerify(toolName, mode, primaryKey, args, shapedForAnswer);
+        List<Map<String, Object>> evidence = facadeEvidence(shaped, primaryKey);
 
         Map<String, Object> report = new LinkedHashMap<>();
         if (shaped.get("summary") != null) report.put("summary", shaped.get("summary"));
@@ -4694,13 +4987,17 @@ public class McpServer {
         if (summaryOnly) {
             Map<String, Object> envelope = new LinkedHashMap<>();
             envelope.put("answer", answer);
-            envelope.put("counts", facadeCounts(shapedForAnswer, primaryKey));
+            envelope.put("counts", facadeCounts(shapedForAnswer, primaryKey, true, hasMore));
             envelope.put("verify", verify);
-            envelope.put("next", hasMore ? Map.of("cursor", encodeFacadeCursor(toolName, nextOffset, queryHash)) : JsonNull.INSTANCE);
+            // summary_only 没有消费任何明细页：next.cursor 指向当前 offset，调用方去掉 summary_only 后可从这里展开，
+            // 不能把隐藏页的 nextOffset 交出去（否则会跳过第一页）。
+            envelope.put("next", hasMore ? Map.of("cursor", encodeFacadeCursor(toolName, offset, queryHash)) : JsonNull.INSTANCE);
             envelope.put("index", indexStamp);
             Map<String, Object> noticeOnly = facadeIndexNotice(args, pendingAutoRefresh, refreshOutcome);
             if (noticeOnly != null) envelope.put("index_notice", noticeOnly);
             envelope.put("truncated", hasMore || "byte_budget".equals(stopReason));
+            envelope.put("expanded", false);
+            envelope.put("detail_omitted", true);
             sendFacadeToolResult(id, envelope);
             return;
         }
@@ -4709,7 +5006,8 @@ public class McpServer {
             envelope.putAll(shaped);
         }
         envelope.put("answer", answer);
-        envelope.put("evidence", facadeEvidence(shaped, primaryKey));
+        envelope.put("evidence", evidence);
+        if (evidence.isEmpty()) envelope.put("evidence_note", facadeEvidenceNote(shaped, primaryKey));
         envelope.put("verify", verify);
         envelope.put("next", hasMore ? Map.of("cursor", encodeFacadeCursor(toolName, nextOffset, queryHash)) : JsonNull.INSTANCE);
         envelope.put("index", indexStamp);
@@ -5309,6 +5607,7 @@ public class McpServer {
         if (verbose) out.putAll(raw);
         out.put("answer", answer);
         out.put("evidence", List.of());
+        out.put("evidence_note", "索引状态/管理类响应不包含代码 evidence；请查看 report、index 与 answer 中的新鲜度和 AST 完整性标记。");
         out.put("next", JsonNull.INSTANCE);
         out.put("index", facadeIndexStamp(args));
         out.put("truncated", false);
@@ -5352,7 +5651,11 @@ public class McpServer {
             stamp.put("state", health.get("state") != null ? health.get("state") : "unknown");
             stamp.put("refreshing", indexing);
             stamp.put("fresh", "fresh".equals(stamp.get("state")) && !indexing);
-            stamp.put("negative_claim_safe", Boolean.TRUE.equals(stamp.get("fresh")));
+            boolean astComplete = Boolean.TRUE.equals(health.get("ast_usage_complete"));
+            stamp.put("ast_usage_complete", astComplete);
+            stamp.put("ast_usage_pending_files", health.get("ast_usage_pending_files"));
+            // 只有索引 fresh 且 AST 用法证据完整时才允许把零结果当否定证据；不能把“索引新”误当“用法覆盖完整”。
+            stamp.put("negative_claim_safe", Boolean.TRUE.equals(stamp.get("fresh")) && astComplete);
             stamp.put("commit", health.get("last_indexed_commit") != null ? health.get("last_indexed_commit") : JsonNull.INSTANCE);
             stamp.put("head", health.get("head_commit") != null ? health.get("head_commit") : JsonNull.INSTANCE);
             stamp.put("committed_line", indexCommitLine(health));
@@ -5361,6 +5664,7 @@ public class McpServer {
             stamp.put("state", "unknown");
             stamp.put("refreshing", false);
             stamp.put("fresh", false);
+            stamp.put("ast_usage_complete", false);
             stamp.put("negative_claim_safe", false);
             stamp.put("error", e.getMessage());
             attachRefreshInfo(stamp, refresh);
@@ -5426,32 +5730,87 @@ public class McpServer {
 
     private static List<Map<String, Object>> facadeEvidence(Map<String, Object> shaped, String primaryKey) {
         List<Map<String, Object>> out = new ArrayList<>();
-        if (!(shaped.get(primaryKey) instanceof List<?> list)) return out;
         String fallbackSymbol = null;
         if (shaped.get("query") != null) {
             String q = String.valueOf(shaped.get("query"));
             int eq = q.indexOf('=');
             fallbackSymbol = eq >= 0 ? q.substring(eq + 1) : q;
         }
-        for (Object o : list) {
-            if (out.size() >= 5) break;
-            if (!(o instanceof Map<?, ?> im)) continue;
-            Map<String, Object> item = castMap(im);
-            String file = firstStr(item, "file", "from_file", "test_file", "file_path", "yaml_file", "source_file");
-            Object line = firstVal(item, "line", "from_line", "start_line", "yaml_line");
-            String symbol = firstStr(item, "symbol", "qualified_name", "name", "method", "interface", "bean", "source_class", "test_class", "controller", "class_name");
-            if ((symbol == null || symbol.isBlank()) && fallbackSymbol != null) symbol = fallbackSymbol;
-            String kind = firstStr(item, "kind", "ref_kind", "mapping_type", "category", "component");
-            Map<String, Object> ev = new LinkedHashMap<>();
-            ev.put("file", file == null ? "" : file);
-            ev.put("line", line instanceof Number n ? n.intValue() : 0);
-            ev.put("symbol", symbol == null ? "" : symbol);
-            ev.put("kind", kind == null ? primaryKey : kind);
-            String note = firstStr(item, "note", "signature", "reason", "confidence_reason", "mapping_type", "confidence");
-            if (note != null && !note.isBlank()) ev.put("note", note);
-            out.add(ev);
+        // jcode_config(trace) 的主列表是配置项，但命中的绑定同样关键：brief 必须同时给出绑定所在字段，
+        // 否则会出现 answer 说命中、evidence 为空，调用方只能加 verbose 才能知道绑到哪里。
+        if ("config_entries".equals(primaryKey) && shaped.get("bindings") instanceof List<?> bindings) {
+            for (Object o : bindings) {
+                if (out.size() >= 5) break;
+                if (!(o instanceof Map<?, ?> im)) continue;
+                addFacadeEvidenceItem(out, castMap(im), primaryKey, fallbackSymbol, true, true);
+            }
+        }
+        if (shaped.get(primaryKey) instanceof List<?> list) {
+            for (Object o : list) {
+                if (out.size() >= 5) break;
+                if (!(o instanceof Map<?, ?> im)) continue;
+                addFacadeEvidenceItem(out, castMap(im), primaryKey, fallbackSymbol, false, "config_entries".equals(primaryKey));
+            }
         }
         return out;
+    }
+
+    private static void addFacadeEvidenceItem(List<Map<String, Object>> out, Map<String, Object> item, String primaryKey,
+                                               String fallbackSymbol, boolean bindingItem, boolean configItem) {
+        String file = firstStr(item, "file", "from_file", "test_file", "file_path", "yaml_file", "source_file");
+        Object line = firstVal(item, "line", "from_line", "start_line", "yaml_line");
+        String symbol = firstStr(item, "symbol", "qualified_name", "name", "method", "interface", "bean",
+            "source_class", "test_class", "controller", "class_name", "field_path", "owner_qualified_name",
+            "field_name", "config_key", "normalized_key", "key");
+        if ((symbol == null || symbol.isBlank()) && fallbackSymbol != null) symbol = fallbackSymbol;
+        String kind = firstStr(item, "kind", "ref_kind", "mapping_type", "category", "component");
+        Map<String, Object> ev = new LinkedHashMap<>();
+        ev.put("file", file == null ? "" : file);
+        ev.put("line", line instanceof Number n ? n.intValue() : 0);
+        ev.put("symbol", symbol == null ? "" : symbol);
+        if (bindingItem) kind = "config_binding";
+        ev.put("kind", kind == null ? primaryKey : kind);
+        String note = firstStr(item, "note", "match_label", "signature", "reason", "confidence_reason", "mapping_type", "confidence");
+        if (note != null && !note.isBlank()) ev.put("note", note);
+        // 同控制器多条路由必须能仅凭 evidence 区分 HTTP 方法、完整路径与 handler 方法。
+        for (String key : List.of("http_method", "full_path", "path", "base_path", "method_path",
+            "java_method", "handler", "controller", "controller_qualified_name",
+            "handler_symbol_id", "handler_resolved", "signature", "parameters", "return_type")) {
+            Object v = item.get(key);
+            if (v != null) ev.put(key, v);
+        }
+        // 审计 brief 证据直接携带分层、原因码和排序依据，不能只给“中置信”标签。
+        for (String key : List.of("reason_code", "reason_label", "review_bucket", "review_label", "review_priority",
+            "confidence", "confidence_reason", "category")) {
+            Object v = item.get(key);
+            if (v != null) ev.put(key, v);
+        }
+        if (configItem) {
+            for (String key : List.of("match_type", "match_label", "config_key", "normalized_key", "matched_key",
+                "key", "field_name", "field_path", "owner_qualified_name", "binding_type", "value", "value_reads",
+                "value_reads_note")) {
+                Object v = item.get(key);
+                if (v != null) ev.put(key, v);
+            }
+        }
+        out.add(ev);
+    }
+
+    private static String facadeEvidenceNote(Map<String, Object> shaped, String primaryKey) {
+        if (shaped.get("error") != null) return "查询失败，未产生可列出的代码证据；请查看 answer 与 report.error。";
+        if (facadeIsZeroResult(shaped, primaryKey)) {
+            return "本次查询零命中，没有代码 evidence；能否作为否定证据取决于 answer 中的 negative_claim_safe（索引 fresh 且 AST 用法证据完整）。";
+        }
+        if (shaped.get(primaryKey) instanceof List<?> l && l.isEmpty()) {
+            return "当前页未返回明细条目（可能 offset 已超过返回范围）；请查看 report.total 或按说明重新从首条查询。";
+        }
+        return "本次结果没有 file:line 级 evidence；请用 answer、verify 与 report 复核，不能仅凭 evidence 为空认定无命中。";
+    }
+
+    private static boolean facadeIsZeroResult(Map<String, Object> shaped, String primaryKey) {
+        if (shaped.get("error") != null) return false;
+        if (shaped.get("total") instanceof Number n) return n.intValue() == 0;
+        return shaped.get(primaryKey) instanceof List<?> l && l.isEmpty() && shaped.get("total") == null;
     }
 
     private static Object firstVal(Map<String, Object> m, String... keys) {
@@ -5467,21 +5826,42 @@ public class McpServer {
         return v == null ? null : String.valueOf(v);
     }
 
-    private static Map<String, Object> facadeCounts(Map<String, Object> shaped, String primaryKey) {
+    private static Map<String, Object> facadeCounts(Map<String, Object> shaped, String primaryKey, boolean summaryOnly, boolean hasMore) {
         Map<String, Object> counts = new LinkedHashMap<>();
         if (shaped.get("error") != null) counts.put("error", shaped.get("error"));
         if (shaped.get("summary") instanceof Map<?, ?> sm) {
             for (Map.Entry<?, ?> e : sm.entrySet()) {
                 Object v = e.getValue();
-                if (v instanceof Number || v instanceof Boolean || v instanceof String) counts.put(String.valueOf(e.getKey()), v);
+                String key = String.valueOf(e.getKey());
+                if (v instanceof Number || v instanceof Boolean || v instanceof String) counts.put(key, v);
+                // 小型聚合分布是摘要的一部分（不是明细页）：summary_only 也要让调用方看到过滤条件与“为什么中置信/uncertain”。
+                else if (v instanceof Map<?, ?> && "filters".equals(key)) {
+                    counts.put(key, v);
+                }
+                else if (v instanceof List<?> && ("dead_code_reason_distribution".equals(key) || "uncertain_top_reasons".equals(key))) {
+                    counts.put(key, v);
+                }
             }
         }
         if (shaped.get("total") != null) counts.put("total", shaped.get("total"));
-        if (shaped.get("returned") != null) counts.put("returned", shaped.get("returned"));
         int page = shaped.get(primaryKey) instanceof List<?> l ? l.size() : 0;
-        counts.putIfAbsent("returned", page);
-        counts.put("has_more", Boolean.TRUE.equals(shaped.get("has_more")));
-        if (shaped.get("pagination") instanceof Map<?, ?> pag) counts.put("pagination", pag);
+        if (summaryOnly) {
+            // counts 是“可展开总账”，不是内部已截断的明细页：summary_only 永远不返回明细行。
+            counts.remove("returned");
+            counts.remove("truncated");
+            counts.remove("has_more");
+            counts.remove("pagination");
+            counts.put("returned", 0);
+            counts.put("expanded", false);
+            counts.put("has_more", hasMore);
+            counts.put("total_scope", "matched_results");
+            counts.put("note", "summary_only=true：未返回明细列表；has_more=true 表示还有明细可展开，用 next.cursor 去掉 summary_only 后从当前 offset 查看。");
+        } else {
+            if (shaped.get("returned") != null) counts.put("returned", shaped.get("returned"));
+            counts.putIfAbsent("returned", page);
+            counts.put("has_more", Boolean.TRUE.equals(shaped.get("has_more")) || hasMore);
+            if (shaped.get("pagination") instanceof Map<?, ?> pag) counts.put("pagination", pag);
+        }
         return counts;
     }
 
@@ -5513,17 +5893,33 @@ public class McpServer {
         return out.size() <= 2 ? out : new ArrayList<>(out.subList(0, 2));
     }
 
-    private static String facadeAnswer(String toolName, String mode, String primaryKey, Map<String, Object> shaped, Map<String, Object> extra, boolean hasMore, boolean fresh, String state) {
+    private static String facadeAnswer(String toolName, String mode, String primaryKey, Map<String, Object> shaped,
+                                        Map<String, Object> extra, boolean hasMore, Map<String, Object> indexStamp) {
         String base = facadeAnswerCore(toolName, mode, primaryKey, shaped, extra, hasMore);
+        if (shaped.get("error") != null) return base;
+        boolean fresh = Boolean.TRUE.equals(indexStamp.get("fresh"));
+        boolean refreshing = Boolean.TRUE.equals(indexStamp.get("refreshing"));
+        boolean astComplete = Boolean.TRUE.equals(indexStamp.get("ast_usage_complete"));
+        boolean negativeSafe = Boolean.TRUE.equals(indexStamp.get("negative_claim_safe"));
+        String state = String.valueOf(indexStamp.get("state"));
+        boolean zero = facadeIsZeroResult(shaped, primaryKey);
         if (!fresh) {
-            return base + " 索引状态=" + state + "（非 fresh/refreshing：零结果与「未使用」类结论不可靠，请先 jcode_index status 并重建索引后再判断）";
+            return base + " 索引状态=" + state + (refreshing ? "（后台刷新中）" : "")
+                + "（非 fresh 或 AST 用法不完整：negative_claim_safe=false；零结果与「未使用」类结论不可靠，请先 jcode_index status，待索引 fresh 且 AST 用法完整后再判断）";
+        }
+        if (!negativeSafe || !astComplete) {
+            return base + " 索引状态=fresh，但 AST 用法证据不完整（ast_usage_complete=false，negative_claim_safe=false）：零结果只能视为未命中，不能作为否定证据，请先重建或等待 AST 用法回填完成后再复核。";
         }
         if ("references".equals(primaryKey)) {
             int total = shaped.get("total") instanceof Number n ? n.intValue() : -1;
             if (total == 0) {
                 Object em = shaped.get("evidence_mode");
-                return base + " 证据模式=" + (em == null ? "未知" : em) + "；零结果请用 verify 的 git grep 复核，ambiguous/unresolved 不能当未使用。";
+                return base + " 索引 fresh 且 AST 用法信息完整（negative_claim_safe=true）：零结果可作为否定证据。证据模式="
+                    + (em == null ? "未知" : em) + "；请用 verify 的 git grep 复核，ambiguous/unresolved 不能当未使用。";
             }
+        }
+        if (zero) {
+            return base + " 索引 fresh 且 AST 用法信息完整（negative_claim_safe=true）：本次静态查询零命中，可作为否定证据；动态/反射/运行态仍需用 verify 命令复核。";
         }
         return base;
     }
@@ -5559,13 +5955,66 @@ public class McpServer {
                     int unread = shaped.get("bound_but_unread_fields") instanceof List<?> l ? l.size() : 0;
                     return "配置审计本页返回未绑定键 " + unbound + " 个、已绑定但无生产读取的字段 " + unread + " 个；完整计数与分页见 report。";
                 }
+                if ("trace".equals(mode)) {
+                    Object bindings = summary.get("bindings");
+                    Object entries = summary.get("config_entries");
+                    StringBuilder text = new StringBuilder("配置查询（trace）找到 " + (total >= 0 ? total : page) + " 条结果")
+                        .append(tail).append("：配置项 ").append(entries == null ? "?" : entries)
+                        .append("，绑定 ").append(bindings == null ? "?" : bindings).append("。");
+                    if (summary.get("bindings_by_match") instanceof Map<?, ?> m && !m.isEmpty()) {
+                        text.append("绑定命中类型：");
+                        boolean first = true;
+                        for (Map.Entry<?, ?> e : m.entrySet()) {
+                            if (!first) text.append("，");
+                            first = false;
+                            text.append(e.getKey()).append("=").append(e.getValue());
+                        }
+                        text.append("（exact=精确叶子键绑定，parent_prefix=父键前缀承接，child_binding=父键下的子键绑定）。");
+                        if (shaped.get("bindings") instanceof List<?> matches) {
+                            for (Object match : matches) {
+                                if (!(match instanceof Map<?, ?> mm)) continue;
+                                String fieldPath = firstStr(castMap(mm), "field_path");
+                                if (fieldPath != null && !fieldPath.isBlank()) {
+                                    text.append("字段路径示例：").append(fieldPath).append("。");
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        text.append("未命中配置绑定。");
+                    }
+                    Object note = summary.get("value_reads_note");
+                    if (note != null) text.append(String.valueOf(note));
+                    return text.toString();
+                }
                 return "配置查询（" + mode + "）找到 " + (total >= 0 ? total : page) + " 条结果" + tail + "。";
             }
             case "jcode_audit" -> {
                 if ("half_wired".equals(mode)) {
                     return "发现读写不对称组件 " + (total >= 0 ? total : page) + " 个" + tail + "；配置绑定未读字段计数=" + extra.get("config_bound_but_unread_total") + "。";
                 }
-                return "死代码候选 " + summary.getOrDefault("dead_code", page) + " 个；证据不足 uncertain " + summary.getOrDefault("uncertain_total", "见 report") + "；框架/反射使用 " + summary.getOrDefault("framework_usage_total", "见 report") + "；读写不对称 " + summary.getOrDefault("read_write_asymmetry_total", "见 report") + "。";
+                Object candidateCount = summary.containsKey("total_candidates")
+                    ? summary.get("total_candidates") : summary.getOrDefault("dead_code", page);
+                StringBuilder text = new StringBuilder("死代码候选 ").append(candidateCount).append(" 个")
+                    .append("（高置信 ").append(summary.getOrDefault("high_confidence", "?")).append("，中置信 ")
+                    .append(summary.getOrDefault("medium_confidence", "?")).append("）")
+                    .append("；证据不足 uncertain ").append(summary.getOrDefault("uncertain_total", "见 report"))
+                    .append("（本次过滤后 ").append(summary.getOrDefault("uncertain_filtered_total", "?"))
+                    .append("；").append(Boolean.TRUE.equals(summary.get("uncertain_expanded")) ? "已展开" : "默认折叠，include_uncertain=true 可展开").append("）")
+                    .append("；框架/反射使用 ").append(summary.getOrDefault("framework_usage_total", "见 report"))
+                    .append("；读写不对称 ").append(summary.getOrDefault("read_write_asymmetry_total", "见 report"));
+                if (summary.get("dead_code_reason_distribution") instanceof List<?> dist && !dist.isEmpty()) {
+                    text.append("。候选原因分布：");
+                    boolean firstReason = true;
+                    for (Object item : dist) {
+                        if (!(item instanceof Map<?, ?> rm)) continue;
+                        if (!firstReason) text.append("，");
+                        firstReason = false;
+                        text.append(rm.get("reason")).append("=").append(rm.get("count"));
+                    }
+                }
+                text.append("；原因码、可操作分档、过滤参数与未展开说明见 report.summary 与 evidence。");
+                return text.toString();
             }
             default -> { return "完成 " + toolName + " 查询。"; }
         }

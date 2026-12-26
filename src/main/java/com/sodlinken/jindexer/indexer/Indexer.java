@@ -668,16 +668,9 @@ public class Indexer {
             for (Symbol s : fileSymbols) {
                 methodSymbolMap.put(s.qualifiedName(), s.id());
             }
-            long classSymbolId = -1;
-            for (Symbol s : fileSymbols) {
-                if (s.kind() == Symbol.SymbolKind.CLASS) {
-                    classSymbolId = s.id();
-                    break;
-                }
-            }
             List<ApiRoute> routesToInsert = new ArrayList<>();
             for (ApiRoute route : result.apiRoutes()) {
-                long symbolId = route.httpMethod() != null ? classSymbolId : -1;
+                long symbolId = route.httpMethod() != null ? routeHandlerSymbolId(fileSymbols, route) : -1;
                 if (symbolId > 0) {
                     routesToInsert.add(new ApiRoute(0, symbolId, route.httpMethod(), route.path(),
                         route.basePath(), route.methodPath(), relativePath, route.startLine()));
@@ -905,6 +898,24 @@ public class Indexer {
         } catch (Exception e) {
             log.debug("计算代码度量失败: {}", relativePath, e);
         }
+    }
+
+    /**
+     * api_routes.symbol_id 指向真正的 handler METHOD（旧版本错误地指向 CLASS）。
+     * 路由 startLine 与方法符号 startLine 来自同一 JavaParser 节点，优先精确匹配；对解析差异回退为
+     * “起始行不晚于路由且包含该行的最内层方法”。查询侧仍需兼容旧索引里的 class symbolId。
+     */
+    private static long routeHandlerSymbolId(List<Symbol> fileSymbols, ApiRoute route) {
+        Symbol best = null;
+        for (Symbol s : fileSymbols) {
+            if (s.kind() != Symbol.SymbolKind.METHOD) continue;
+            if (s.startLine() == route.startLine()) return s.id();
+            if (s.startLine() <= route.startLine() && s.endLine() >= route.startLine()
+                    && (best == null || s.startLine() > best.startLine())) {
+                best = s;
+            }
+        }
+        return best != null ? best.id() : -1;
     }
 
     /**

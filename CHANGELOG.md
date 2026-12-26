@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.6.0] - 2026-12-26
+
+### Added
+- **P1 配置 trace 的证据前移**：`jcode_config(mode:"trace")` 的 brief `evidence[]` 携带命中的绑定（`file`、`line`、`field_path`、`matched_key`、`match_type`、`match_label`、类型/签名等），并区分 `exact` 精确叶子键、`parent_prefix` 父键前缀承接子键、`child_binding` 父键下子键绑定。answer 与 `report.summary` 给出 `bindings_by_match`、`config_entries_by_match`、`value_reads_note`，有字段绑定时 answer 附完整字段路径示例；`field_path` 对 `FIELD` 符号使用字段完整限定名（不重复字段名），`Environment` 读取点属于 `METHOD`，不伪造字段路径。`value_reads=0` 明示“仅静态可解析的 @Value 范围内未发现读取点”，不推断配置未使用。
+- **P1 审计可解释、可过滤、三分层**：`jcode_audit` 每个候选新增 `reason_code`、`reason_label`、`review_priority`、`review_bucket` / `review_label`（`likely_safe_to_delete` / `needs_review` / `probably_still_used`）与可读 `confidence_reason`。`report.summary`（及 summary_only 的 `counts`）新增 dead code 与 uncertain 的原因分布、`uncertain_top_reasons`、`uncertain_top_reason_share`、生效过滤与过滤前总量。`min_confidence`（low/medium/high）和 `reason`（稳定原因码精确匹配）同时过滤候选与展开的 uncertain；非法置信度报 `invalid_min_confidence`。
+- **P2 路由 evidence 元数据**：`jcode_routes` evidence 含 `http_method`、`full_path`、`java_method`、`handler`、`controller`、`signature`、`parameters`、`return_type`；同 Controller 路由可按 handler 区分。索引写入 `api_routes.symbol_id` 改为真正的方法符号 id；旧索引读取仍兼容。
+- **P2 否定性结论就地说明**：facade 零结果 answer 直接写明是否可作为否定证据及依据；仅当索引 fresh 且 AST 用法完整时允许，否则明示不可靠并要求先查 `jcode_index(status)`。
+- **P3 状态与 cursor**：`index_commit_line` 对未知/不适用脏文件摘要改用明确措辞，不再输出 `? 个`；`evidence:[]` 附 `evidence_note`；`summary_only→展开`、`brief→verbose` 等投影切换可复用同一 `next.cursor` 从正确 offset 开始，真正改变查询条件仍返回明确不匹配错误。
+
+### Changed
+- **P2 `summary_only` 语义对齐**：仅返回摘要信封（`answer`/`counts`/`verify`/`next`/`index`/可选 `index_notice`/`truncated`/`expanded:false`/`detail_omitted:true`），不返回 `evidence`/`report`/明细列表或 `pagination`。`counts.returned` 恒为 0、`expanded:false`；`has_more`、`total` 为可展开匹配账本并带 `note` 说明，`truncated`/`pagination` 不再作为页内计数暴露；小型原因分布与 `filters` 保留在 counts。
+- 版本 `3.6.0`；索引格式、数据库 schema、六个 facade 名称、`full` 档契约与 `/v1/refresh` 保持兼容。旧索引的 `api_routes.symbol_id` 类型兼容读取，但只有重建索引后新写入值才指向 handler 方法。
+
+### Tests
+- 扩充 `CoreFacadeProfileTest` 到 23 个用例，覆盖 P1–P3 验收：父键承接 brief evidence、完整字段路径不重复、`Environment` 读取点不伪造字段路径与 `value_reads` 说明、exact/reason/confidence 过滤与原因分布、路由 GET/PUT handler 区分与元数据、summary_only 字段与计数语义、cursor projection 切换与 query 改变明确报错、fresh/stale/不完整零结果分支、未知脏文件数文案。
+- 全量 `mvn -o test`（JDK 21）：755 tests，0 failures，0 errors，0 skipped，BUILD SUCCESS。
+- 插件适配见 `doc/plugin-integration-3.6.0.md`（jcodeindex 插件 1.8.0 捆绑此版本，供 jairouter 开发 agent 复测反馈）。
+
 ## [3.5.0] - 2026-12-26
 
 ### Added
