@@ -1,23 +1,18 @@
-# Java Code Indexer
+# JCodeIndex 文档索引
 
-Java 项目的 MCP 代码索引工具，基于 JavaParser + SQLite，为 AI 编程助手提供结构化代码搜索能力。
+JCodeIndex（Java Code Indexer）是面向 JVM 项目的本地结构化代码索引与影响分析服务，对 Java/Spring 提供路由、Bean、配置与审计等深度感知，并通过 MCP 暴露给 AI 编程助手。当前版本 3.6.1：`core` 档（默认）提供 6 个任务型 facade，`full` 档提供 32/34 个底层工具。
 
-## 功能概览
+## 推荐阅读
 
-- **符号索引**：自动提取类、方法、字段定义
-- **调用关系**：方法级调用图构建
-- **代码块提取**：按类/方法切分代码，支持内容搜索
-- **多项目支持**：独立数据库，互不干扰
-- **MCP 协议**：34 个工具，支持 Qwen Code / Claude 等 AI 助手
-
-## 快速开始
-
-查看 [快速入门](getting-started/index.md) 了解安装和配置方法。
-
-## 文档结构
-
-| 目录 | 内容 |
+| 文档 | 内容 |
 |------|------|
-| [快速入门](getting-started/index.md) | 安装、配置、基本使用 |
-| [设计文档](design/index.md) | 架构设计、Schema、MCP 工具 |
-| [API 参考](api/index.md) | MCP 工具接口文档 |
+| [English README](../README.md) / [中文 README](../README.zh-CN.md) | 项目定位、当前能力、安装与快速开始 |
+| [MCP 工具契约](reference/mcp-tools.md) | 6 个 facade 与 `full` 档底层工具的参数、返回字段与证据边界 |
+| [CLI 参考](reference/cli.md) | 命令行选项与 `audit dead-code|config|half-wired|all` 离线审计子命令 |
+| [配置参考](reference/configuration.md) | 完整配置示例、优先级与逐项说明 |
+| [能力路线图](design/2026-12-26-capability-roadmap.md) | 2026-12-26 能力交接后的 C1–C12 与版本节奏（3.7–3.10 为计划，未发布） |
+| [变更记录](../CHANGELOG.md) | 各版本新增、修复与验证记录 |
+
+## 历史设计文档
+
+[快速入门](getting-started/index.md)、[设计文档索引](design/index.md) 与 [API 参考](api/index.md) 记录 3.0–3.2 阶段的架构与工具形态，部分命令与工具数量已经过时。当前契约以 [MCP 工具契约](reference/mcp-tools.md) 与 [变更记录](../CHANGELOG.md) 为准；[插件集成文档](plugin-integration-3.6.1.md) 记录 3.6.1 的 DSH 插件侧集成要点。
