@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.7.1] - 2026-12-26
+
+### Fixed
+- **`jcode_impact` `mode:"paths"` 的 `summary_only` 回答与计数一致（[#35](https://github.com/Lincoln-cn/JCodeIndexer/issues/35)）**
+  - `summary_only=true` 时不返回 `paths` 明细、`counts.returned/paths_returned` 为 0；`answer` 不再声称“本页返回 N 条”，改为说明摘要模式并提示去掉 `summary_only` 后用同一参数或 `next.cursor` 展开。非摘要模式保留“本页返回 N 条”。分页游标与展开行为不变。
+- **`jcode_impact` `mode:"precheck"` 仅传模式专属寻址别名时不再返回 `JsonNull`（[#36](https://github.com/Lincoln-cn/JCodeIndexer/issues/36)）**
+  - 只传 `symbol_name` / `interface_name` / `class_name`（不传 `name`）时，三个子查询缺失的寻址值回退到入口已校验的 `name`，行为与直接传 `name` 等价；修复既有版本中 `-32603 Tool execution failed: JsonNull` 的存量缺口。
+
+### Tests
+- 全量离线 `mvn -o test`（JDK 21）：765 tests，0 failures，0 errors，0 skipped，BUILD SUCCESS。`ImpactPathsFacadeTest` 增加 `summary_only` 小页时 answer/counts 一致性断言；`ImpactPrecheckFacadeTest` 增加 `name` / `symbol_name` / `interface_name` / `class_name` 四种寻址方式的等价性用例。
+
 ## [3.7.0] - 2026-12-26
 
 ### Added

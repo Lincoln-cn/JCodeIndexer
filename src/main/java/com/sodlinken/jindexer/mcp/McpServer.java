@@ -5363,6 +5363,11 @@ public class McpServer {
         String refQuery = firstNonBlank(args, "symbol_name", "name");
         String implQuery = firstNonBlank(args, "interface_name", "name");
         String testClass = firstNonBlank(args, "class_name", "name");
+        // 仅传模式专属别名（symbol_name / interface_name / class_name）时，入口已用 name 校验通过；
+        // 三个子查询各自缺失的寻址值必须回退到该校验过的 name，而不是写成 JsonNull（#36）。
+        if (refQuery == null) refQuery = name;
+        if (implQuery == null) implQuery = name;
+        if (testClass == null) testClass = name;
         int pageSize = args.has("limit") && !args.get("limit").isJsonNull() ? args.get("limit").getAsInt() : 5;
         if (pageSize < 1) pageSize = 1;
         if (pageSize > 200) pageSize = 200;
@@ -5758,8 +5763,14 @@ public class McpServer {
             String rootsText = rootList.size() <= 3 ? String.join("、", rootList)
                 : String.join("、", rootList.subList(0, 3)) + " 等 " + rootList.size() + " 个";
             ans.append("jcode_impact paths（").append(direction).append("，depth=").append(res.depth).append("）：根 ").append(rootsText)
-                .append(" 在已发现子图中可达 ").append(total).append(" 条最短路径（含根节点），本页返回 ").append(returned)
-                .append(" 条；exact 边 ").append(exactEdges).append(" 条、inferred 边 ").append(inferredEdges)
+                .append(" 在已发现子图中可达 ").append(total).append(" 条最短路径（含根节点）");
+            if (summaryOnly) {
+                // #35：summary_only 不展开 paths 明细，counts.returned/paths_returned 为 0；answer 不得再声称“本页返回 N 条”。
+                ans.append("；摘要模式（summary_only=true）不返回 paths 明细（counts.returned=0），去掉 summary_only 后用同一参数或 next.cursor 展开");
+            } else {
+                ans.append("，本页返回 ").append(returned).append(" 条");
+            }
+            ans.append("；exact 边 ").append(exactEdges).append(" 条、inferred 边 ").append(inferredEdges)
                 .append(" 条、name_only 边 ").append(nameOnlyEdges).append(" 条；未解析/歧义 ").append(res.unresolvedTotal)
                 .append(" 条、环 ").append(res.cyclesTotal).append(" 处");
             if (!"callees".equals(direction)) ans.append("、入口 ").append(res.entryPointsTotal).append(" 个");

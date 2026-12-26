@@ -262,4 +262,46 @@ class ImpactPrecheckFacadeTest {
         assertTrue(r.getAsJsonArray("risks").toString().contains("零命中可能"), r.toString());
         assertTrue(r.getAsJsonArray("verify").toString().contains("git grep"), r.toString());
     }
+
+    private static void assertSamePrecheck(JsonObject expected, JsonObject actual) {
+        assertEquals(expected.get("answer").getAsString(), actual.get("answer").getAsString(), "answer 不一致");
+        assertEquals(expected.getAsJsonObject("counts"), actual.getAsJsonObject("counts"), "counts 不一致");
+        assertEquals(expected.getAsJsonObject("references"), actual.getAsJsonObject("references"), "references 不一致");
+        assertEquals(expected.getAsJsonObject("implementations"), actual.getAsJsonObject("implementations"), "implementations 不一致");
+        assertEquals(expected.getAsJsonObject("related_tests"), actual.getAsJsonObject("related_tests"), "related_tests 不一致");
+        assertEquals(expected.getAsJsonArray("next_steps"), actual.getAsJsonArray("next_steps"), "next_steps 不一致");
+    }
+
+    /**
+     * #36：仅用模式专属别名寻址（不传通用 name）时，三个子查询必须回退到入口校验过的 name，
+     * 不得把缺失值写成 JsonNull 触发 -32603 内部错误；结果应与等价 name 调用一致。
+     */
+    @Test
+    void modeSpecificAliasesFallBackToValidatedNameWithoutJsonNull() throws Exception {
+        JsonObject nameGreeter = tool("jcode_impact", "{\"mode\":\"precheck\",\"name\":\"Greeter\",\"limit\":5}");
+        JsonObject symbolGreeter = tool("jcode_impact", "{\"mode\":\"precheck\",\"symbol_name\":\"Greeter\",\"limit\":5}");
+        JsonObject interfaceGreeter = tool("jcode_impact", "{\"mode\":\"precheck\",\"interface_name\":\"Greeter\",\"limit\":5}");
+        assertSamePrecheck(nameGreeter, symbolGreeter);
+        assertSamePrecheck(nameGreeter, interfaceGreeter);
+
+        JsonObject nameImpl = tool("jcode_impact", "{\"mode\":\"precheck\",\"name\":\"GreeterImpl\",\"limit\":5}");
+        JsonObject classImpl = tool("jcode_impact", "{\"mode\":\"precheck\",\"class_name\":\"GreeterImpl\",\"limit\":5}");
+        assertSamePrecheck(nameImpl, classImpl);
+
+        JsonObject nameMethod = tool("jcode_impact", "{\"mode\":\"precheck\",\"name\":\"Greeter.greet\",\"limit\":5}");
+        JsonObject symbolMethod = tool("jcode_impact", "{\"mode\":\"precheck\",\"symbol_name\":\"Greeter.greet\",\"limit\":5}");
+        assertSamePrecheck(nameMethod, symbolMethod);
+
+        // 别名调用实际返回了体检结构而非 JSON-RPC 错误 / JsonNull
+        for (JsonObject r : new JsonObject[]{symbolGreeter, interfaceGreeter, classImpl, symbolMethod}) {
+            assertFalse(r.toString().contains("JsonNull"), r.toString());
+            assertTrue(r.has("answer") && r.has("counts") && r.has("references") && r.has("implementations")
+                && r.has("related_tests") && r.has("risks") && r.has("verify"), r.toString());
+            assertTrue(r.get("answer").getAsString().startsWith("改动前体检 "), r.toString());
+        }
+        assertEquals("Greeter", interfaceGreeter.getAsJsonArray("next_steps").get(0).getAsJsonObject().get("name").getAsString(),
+            interfaceGreeter.toString());
+        assertEquals("Greeter.greet", symbolMethod.getAsJsonArray("next_steps").get(1).getAsJsonObject().get("name").getAsString(),
+            symbolMethod.toString());
+    }
 }

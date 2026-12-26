@@ -131,8 +131,9 @@ java -jar java-code-indexer-VERSION.jar --project-root /path/to/your/java-projec
 
 > `command` 必须指向 Java 21+ 运行时。若 `JAVA_HOME` 已指向 JDK 21，可使用 `"${JAVA_HOME}/bin/java"`。
 
-## 当前版本能力亮点（3.7.0）
+## 当前版本能力亮点（3.7.1）
 
+- **3.7.1 补丁修复**：`jcode_impact` 的 `paths` 在 `summary_only:true` 时 `answer` 不再声称“本页返回 N 条”（该模式不返回 `paths` 明细，`counts.returned=0`，去掉 `summary_only` 或用 `next.cursor` 展开）；`precheck` 仅传 `symbol_name`/`interface_name`/`class_name` 时回退到已校验的 `name`，不再返回 `JsonNull`（[#36](https://github.com/Lincoln-cn/JCodeIndexer/issues/36)）。不改变工具参数与 schema。
 - **传递影响与调用链（`jcode_impact mode="paths"`，3.7.0，[#17](https://github.com/Lincoln-cn/JCodeIndexer/issues/17)）**：有界多跳调用链。`direction` 为 `callers`（默认，谁调用它）/ `callees`（它调用了谁）/ `both`，`depth` 为 0–5（默认 3）；起点用 `name`（方法限定名、唯一后缀、简单名或类名）或 `symbol_id`。`paths[]` 每项带 `root`、`symbol`、`depth`、`confidence` 与 `edges[]`（每跳 `from`、`to`、`kind`、`confidence`、`file:line`）；`entry_points` 每项为 `{kind, node, symbol, detail, file, line}`，`kind` 取 `http_route`（命中 `api_routes`）、`scheduled`、`event_listener`、`messaging_listener`（`@KafkaListener`、`@RabbitListener` 等）或 `test`（`test_mappings` 关联测试类），仅 `callers`/`both` 返回。边类型 `direct_call` / `interface_impl` / `override`，置信度 `exact`（限定名命中）/ `inferred`（字段声明类型或上下级类型推断）/ `name_only`（简单名唯一候选）。调用环会终止并以 `{symbols, edges}` 写入 `cycles`；节点上限 200，`node_budget_hit` 报告节点预算耗尽，`depth_limited` 时顶层附 `boundary_nodes`（深度边界节点限定名列表），`truncated`/`truncated_reason` 报告截断；未解析/歧义调用单列在 `unresolved`（`{from, name, reason, candidates, file, line}`）；`summary_only`、`next.cursor` 与 `verify` 沿用统一信封。静态边界见下。
 - **配置追踪证据前移（`jcode_config mode="trace"`）**：brief 的 `evidence[]` 纳入命中的绑定，带 `file`、`line`、`field_path`、`matched_key`、`match_type`（`exact` / `parent_prefix` / `child_binding`）与可读 `note`；answer 与 `report.summary` 汇总 `bindings_by_match`、`value_reads_note`。`field_path` 是所属 `FIELD` 符号的完整限定名；`Environment` 读取点属于 `METHOD`，只给方法限定名、不伪造字段路径。`parent_prefix` 表示查询的是子键而绑定落在父配置对象上，**不是**该叶子键独立存在的证明——仅由父键前缀承接时，answer 明确说明未精确命中该子键（`parent_prefix_only:true`）。`value_reads=0` 只表示“当前静态可解析的 `@Value` 读取点中未发现”，不等于配置无人使用。
 - **brief 证据省略显式披露**：brief 的 `evidence[]` 保留 5 条紧凑上限；超出时返回 `evidence_truncated:true`、`evidence_total`、`evidence_omitted`、`evidence_note` 与被省略的列表名；`verbose:true` / `detail:"full"` 保留完整的配置项与绑定列表。`truncated` 只表示分页或结果字节截断，不混同紧凑展示上限。
@@ -213,7 +214,7 @@ mvn package -q -DskipTests
 # 索引本项目
 java -jar target/java-code-indexer-*-shaded.jar --project-root . --index
 
-# 运行全量测试（3.7.0：764 tests，JDK 21 离线 mvn -o test）
+# 运行全量测试（3.7.1：765 tests，JDK 21 离线 mvn -o test）
 mvn test
 ```
 
