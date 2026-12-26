@@ -125,7 +125,9 @@ jobs:
             runner: ubuntu-latest
           - os: darwin
             arch: arm64
-            runner: macos-latest
+            # macos-latest 映射到容量紧张的 macOS 26 arm64 池，公开仓库排队 15 分钟经常拿不到 runner
+            # 被取消；固定 macos-15（同为 arm64）以使用更可用的镜像池。
+            runner: macos-15
           - os: windows
             arch: amd64
             runner: windows-latest
