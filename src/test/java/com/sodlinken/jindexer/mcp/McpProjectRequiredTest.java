@@ -227,4 +227,62 @@ class McpProjectRequiredTest {
         assertNotNull(routes);
         assertFalse(routes.getAsJsonObject("inputSchema").has("required"), "单项目下不应强制 project");
     }
+
+    @Test
+    void projectPathAndUniqueDirectoryNameResolveToCanonicalAlias() throws Exception {
+        Path rootC = tempDir.resolve("gamma/alpha");
+        write(rootC, "src/main/java/demo/GammaService.java", """
+            package demo;
+            public class GammaService {
+                public String gammaPing() { return "gamma"; }
+            }
+            """);
+        if (server != null) server.shutdown();
+        outBuffer.reset();
+        Config config = new Config();
+        config.setDataDir(tempDir.resolve("workspace-alias/.jindexer"));
+        config.setWatchEnabled(false);
+        config.setAutoIndexOnStart(false);
+        config.setAutoRefresh(false);
+        config.setToolProfile("core");
+        // 别名与目录名刻意不同：alpha-dir -> core-api、beta -> worker、嵌套 alpha -> gamma
+        config.setProjects(List.of(
+            new Config.Project("core-api", rootA),
+            new Config.Project("worker", rootB),
+            new Config.Project("gamma", rootC)));
+        server = new McpServer(config);
+        HANDLE_MESSAGE.invoke(server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}");
+
+        // 绝对路径（反斜杠由 Gson 正确转义）应落到配置别名，而不是把项目路径当作未知项目名。
+        JsonObject byPath = tool("jcode_routes", "{\"project\":" + new com.google.gson.Gson().toJson(rootB.toString()) + "}");
+        JsonObject pathIndex = byPath.getAsJsonObject("index");
+        assertEquals("worker", pathIndex.get("project").getAsString(), byPath.toString());
+        assertEquals(rootB.toAbsolutePath().normalize().toString().replace('\\', '/'), pathIndex.get("project_root").getAsString(), byPath.toString());
+
+        // 唯一目录名（beta 不属于任何别名）仅在唯一匹配时解析为 worker。
+        JsonObject byDir = tool("jcode_routes", "{\"project\":\"beta\"}");
+        assertEquals("worker", byDir.getAsJsonObject("index").get("project").getAsString(), byDir.toString());
+
+        // 唯一相对路径后缀（gamma/alpha）只命中 gamma，不模糊命中 core-api 的 alpha。
+        JsonObject bySuffix = tool("jcode_routes", "{\"project\":\"gamma/alpha\"}");
+        assertEquals("gamma", bySuffix.getAsJsonObject("index").get("project").getAsString(), bySuffix.toString());
+        JsonObject byParentSuffix = tool("jcode_routes", "{\"project\":" + new com.google.gson.Gson().toJson(tempDir.getFileName() + "/beta") + "}");
+        assertEquals("worker", byParentSuffix.getAsJsonObject("index").get("project").getAsString(), byParentSuffix.toString());
+        JsonObject unknownSuffix = callRaw("jcode_routes", "{\"project\":" + new com.google.gson.Gson().toJson(tempDir.getFileName() + "/gamma/missing") + "}");
+        assertTrue(errorText(unknownSuffix).contains("项目不存在"), errorText(unknownSuffix));
+
+        // 同名目录 alpha 有两个项目：必须拒绝歧义，不能静默挑第一个。
+        JsonObject ambiguous = callRaw("jcode_routes", "{\"project\":\"alpha\"}");
+        String ambiguousText = errorText(ambiguous);
+        assertTrue(ambiguousText.contains("项目目录名不唯一"), ambiguousText);
+        assertTrue(ambiguousText.contains("core-api") && ambiguousText.contains("gamma"), ambiguousText);
+        assertFalse(ambiguousText.contains("answer"), "歧义时不得生成任何查询结论: " + ambiguousText);
+
+        // 不存在的路径不得模糊匹配到第一个项目。
+        Path missingRoot = tempDir.resolve("other/not-configured");
+        JsonObject unknownPath = callRaw("jcode_routes", "{\"project\":" + new com.google.gson.Gson().toJson(missingRoot.toString()) + "}");
+        String unknownText = errorText(unknownPath);
+        assertTrue(unknownText.contains("项目不存在"), unknownText);
+        assertFalse(unknownPath.toString().contains("改动前体检"), unknownText);
+    }
 }

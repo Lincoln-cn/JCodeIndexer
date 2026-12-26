@@ -638,6 +638,13 @@ multi-project / `auto_discover` mode each project's own database lives in `<modu
 
 ### Maintenance and storage metrics
 
+- **Workspace-ready impact entry (3.5.0)**: in multi-project mode `project` accepts the configured alias, a configured
+  project root (normalized or real path), or a unique relative path suffix/directory name; ambiguous or unknown values
+  still fail without falling back. `jcode_impact` adds `mode:"changes"` with optional `base` (default `HEAD`): it reads
+  tracked working-tree changes plus untracked non-ignored files, focuses changed source symbols (default 6, max 20,
+  up to 50 scanned source files) and reuses precheck summaries. The bounded result reports `changes`, `impacts`, `risks`,
+  `verify`, `next_steps`, `counts`, `index`, `truncated` and `next:null`; config/XML-only changes, unindexed files, or
+  empty/stale results are not proof of no impact. See `doc/plugin-integration-3.5.0.md`.
 - **Project-scoped facades and pre-edit impact (3.4.2)**: in multi-project mode, business tools no longer fall back
   to the first configured project. A missing, `null` or blank `project` fails with `PROJECT_REQUIRED` and the error
   lists the available projects; explicit names still work and single-project mode stays compatible. `jcode_impact`

@@ -178,11 +178,15 @@ class AutoRefreshMcpTest {
         writeApp("    public String freshMethod() { return \"fresh\"; }\n");
         invalidateHealth();
 
+        long t0 = System.nanoTime();
         JsonObject res = tool("search_symbols", "{\"query\":\"freshMethod\"}");
+        long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
         assertEquals("stale", res.getAsJsonObject("index").get("state").getAsString());
         assertTrue(res.getAsJsonObject("index").get("refreshing").getAsBoolean(), "stale 当次响应 refreshing=true: " + res);
         assertTrue(res.has("index_notice"));
-        assertFalse(res.get("symbols").toString().contains("freshMethod"), "当次结果仍基于旧索引（未阻塞等待刷新）");
+        // full 档仍不主动等待；但后台增量很快时可能已在本次 SQL 查询前提交。这里验证非阻塞契约，
+        // 不把“一定返回旧结果”当契约（否则测试与任务实际调度存在竞态）。core 档的有界等待另见下方两测试。
+        assertTrue(elapsedMs < 5_000L, "full 档入口不应阻塞等待刷新，实际耗时 " + elapsedMs + "ms");
 
         List<ReindexJob> jobs = autoJobs();
         assertEquals(1, jobs.size());

@@ -17,6 +17,7 @@ import com.sodlinken.jindexer.search.CodeSearchEngine;
 import com.sodlinken.jindexer.search.SearchProvider;
 import com.sodlinken.jindexer.storage.DatabaseManager;
 import com.sodlinken.jindexer.storage.StorageService;
+import com.sodlinken.jindexer.util.GitInfo;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -495,7 +496,7 @@ public class McpServer {
         // 项目参数定义（多项目时所有项目作用域工具必须显式传入；不允许静默回退到第一个项目）
         Map<String, Object> projectParam = new LinkedHashMap<>();
         projectParam.put("type", "string");
-        projectParam.put("description", "目标项目名称（多项目模式下必需：必须显式传当前工作区对应的名字；单项目模式可省略）。缺失/空白会返回 PROJECT_REQUIRED 并列出可用项目。");
+        projectParam.put("description", "目标项目（多项目模式下必需：必须显式传当前工作区对应的配置别名；也可传已配置项目根目录的绝对路径、唯一相对路径后缀或唯一目录名；单项目模式可省略）。缺失/空白会返回 PROJECT_REQUIRED 并列出可用项目。");
         projectParam.put("required", Boolean.TRUE);
 
         // 1. list_projects（仅多项目模式下可用）
@@ -4226,10 +4227,81 @@ public class McpServer {
             }
             return defaultProjectName;
         }
-        if (!projects.containsKey(explicit)) {
-            throw new IllegalArgumentException("项目不存在: " + explicit + "，可用项目: " + projects.keySet());
+        if (projects.containsKey(explicit)) return explicit;
+        // 模型常直接传 IDE 工作区路径或目录名；显式配置别名优先，其次做严格的根目录匹配，最后只在唯一时按目录名解析。
+        // 任何歧义都拒绝，绝不退回第一个项目，也不做模糊子串匹配。
+        List<String> matchedByRoot = new ArrayList<>();
+        Path requestedPath = null;
+        Path requestedReal = null;
+        try {
+            requestedPath = Path.of(explicit).toAbsolutePath().normalize();
+            if (Files.exists(requestedPath)) requestedReal = requestedPath.toRealPath();
+        } catch (java.nio.file.InvalidPathException ignored) {
+        } catch (Exception ignored) {
         }
-        return explicit;
+        if (requestedPath != null) {
+            for (Map.Entry<String, ProjectContext> entry : projects.entrySet()) {
+                try {
+                    Path root = entry.getValue().config().getProjectRoot().toAbsolutePath().normalize();
+                    Path canonicalRoot = root;
+                    try {
+                        if (Files.exists(root)) canonicalRoot = root.toRealPath();
+                    } catch (Exception ignored) {
+                    }
+                    if (root.equals(requestedPath) || (requestedReal != null && canonicalRoot.equals(requestedReal))) {
+                        matchedByRoot.add(entry.getKey());
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        if (matchedByRoot.size() == 1) return matchedByRoot.get(0);
+        if (matchedByRoot.size() > 1) {
+            throw new IllegalArgumentException("项目路径匹配到多个配置别名: " + explicit + " -> " + matchedByRoot
+                + "；请显式传配置中的 project 名称: " + projects.keySet());
+        }
+        boolean looksLikePath = explicit.contains("/") || explicit.contains("\\");
+        if (looksLikePath) {
+            // 相对路径只按已配置根目录的唯一后缀解析（如 demo/service 或 service-module），不做模糊子串匹配。
+            String requestedSuffix = explicit.replace('\\', '/').trim();
+            while (requestedSuffix.startsWith("./")) requestedSuffix = requestedSuffix.substring(2);
+            while (requestedSuffix.endsWith("/")) requestedSuffix = requestedSuffix.substring(0, requestedSuffix.length() - 1);
+            String suffixLower = requestedSuffix.toLowerCase(Locale.ROOT);
+            if (!suffixLower.isEmpty() && !suffixLower.startsWith("/") && !suffixLower.startsWith("../")
+                && !suffixLower.contains("/../") && !suffixLower.matches("^[a-z]:.*")) {
+                List<String> matchedBySuffix = new ArrayList<>();
+                for (Map.Entry<String, ProjectContext> entry : projects.entrySet()) {
+                    try {
+                        Path root = entry.getValue().config().getProjectRoot().toAbsolutePath().normalize();
+                        String rootLower = root.toString().replace('\\', '/').toLowerCase(Locale.ROOT);
+                        if (rootLower.endsWith("/" + suffixLower)) matchedBySuffix.add(entry.getKey());
+                    } catch (Exception ignored) {
+                    }
+                }
+                if (matchedBySuffix.size() == 1) return matchedBySuffix.get(0);
+                if (matchedBySuffix.size() > 1) {
+                    throw new IllegalArgumentException("项目路径后缀不唯一: " + explicit + " 同时匹配 " + matchedBySuffix
+                        + "；请显式传配置中的 project 名称或绝对路径: " + projects.keySet());
+                }
+            }
+        }
+        if (!looksLikePath) {
+            List<String> matchedByDir = new ArrayList<>();
+            for (Map.Entry<String, ProjectContext> entry : projects.entrySet()) {
+                try {
+                    Path fileName = entry.getValue().config().getProjectRoot().toAbsolutePath().normalize().getFileName();
+                    if (fileName != null && fileName.toString().equalsIgnoreCase(explicit)) matchedByDir.add(entry.getKey());
+                } catch (Exception ignored) {
+                }
+            }
+            if (matchedByDir.size() == 1) return matchedByDir.get(0);
+            if (matchedByDir.size() > 1) {
+                throw new IllegalArgumentException("项目目录名不唯一: " + explicit + " 同时匹配 " + matchedByDir
+                    + "；请改用配置中的 project 名称或绝对路径: " + projects.keySet());
+            }
+        }
+        throw new IllegalArgumentException("项目不存在: " + explicit + "，可用项目: " + projects.keySet()
+            + "；project 也可传已配置项目根目录的绝对路径、唯一相对路径后缀或唯一目录名");
     }
 
     // ==================== Response Helpers ====================
@@ -4340,14 +4412,16 @@ public class McpServer {
         JsonArray out = new JsonArray();
 
         Map<String, Object> impact = new LinkedHashMap<>();
-        fpPut(impact, "mode", "string", "references（默认，引用）| implementations（实现类）| overrides（重写）| tests（相关测试）| precheck（改动前一次返回 references+implementations+related_tests 摘要、风险、验证命令与下钻建议）", "references");
+        fpPut(impact, "mode", "string", "references（默认，引用）| implementations（实现类）| overrides（重写）| tests（相关测试）| precheck（改动前一次返回 references+implementations+related_tests 摘要、风险、验证命令与下钻建议）| changes（按 git 变更范围自动聚焦变更符号并逐个做 precheck 摘要）", "references");
         fpPut(impact, "name", "string", "符号名（按 mode 自动映射到 symbol_name / interface_name / method_name / class_name）；precheck 需要要改动的符号/接口/类名");
+        fpPut(impact, "base", "string", "changes 模式：比较基准 commit/ref，默认 HEAD；包含工作区已跟踪改动与未跟踪的新源文件");
         fpPut(impact, "symbol_name", "string", "references 模式：符号名或限定名（支持 * 通配）");
         fpPut(impact, "symbol_id", "integer", "references 模式：符号 ID（精确）");
         fpPut(impact, "interface_name", "string", "implementations 模式：接口名");
         fpPut(impact, "method_name", "string", "overrides 模式：方法名");
         fpPut(impact, "class_name", "string", "overrides / tests 模式：类名（tests 可用 name 代替）");
         facilityCommonParams(impact, multiProject, projectParam);
+        fpPut(impact, "limit", "integer", "每页条数（默认 5，上限 200）；changes 模式为最多聚焦的变更符号数（默认 6，上限 20）；先用 summary_only 看数量再决定是否下钻", 5);
         out.add(createTool("jcode_impact",
             "【影响分析】改签名/改字段前先查：谁引用了它（references）、有哪些实现类（implementations）、被子类重写（overrides）、影响哪些测试（tests）；或 mode=precheck 一次拿三类摘要、risks、verify 与 next_steps（先看数量再决定是否下钻）。默认 brief（每页 5 条）：answer+evidence+verify+next.cursor；只要数量时传 summary_only=true；分页时把 next.cursor 原样传入。",
             impact));
@@ -4429,9 +4503,9 @@ public class McpServer {
                 if (waitedAssessor != null) waitedAssessor.invalidate();
             }
         }
-        // 等待成功：不强行额外标 refreshing，让本次查询直接看到新索引并返回 fresh。
-        // 超时/全量/空索引：保持原有非阻塞标记；已终止但失败：不谎称 refreshing，由真实的 stale/notice 表达。
-        boolean pendingAutoRefresh = refreshOutcome.triggered() && !waitedTerminal;
+        // 只有任务此刻仍在运行才标 refreshing。等待成功、等待期间已失败或超时后恰好终结，都不谎称 refreshing；
+        // 真实状态由索引健康度/notice 与 attachRefreshInfo 的 refresh_status 表达。
+        boolean pendingAutoRefresh = refreshOutcome.triggered() && refreshOutcome.job().isActive();
         boolean verbose = (args.has("verbose") && !args.get("verbose").isJsonNull() && args.get("verbose").getAsBoolean())
             || (args.has("detail") && !args.get("detail").isJsonNull() && "full".equalsIgnoreCase(args.get("detail").getAsString()));
         boolean summaryOnly = args.has("summary_only") && !args.get("summary_only").isJsonNull() && args.get("summary_only").getAsBoolean();
@@ -4455,6 +4529,10 @@ public class McpServer {
         String keyArg = args.has("key") && !args.get("key").isJsonNull() ? args.get("key").getAsString() : null;
         if ("jcode_impact".equals(toolName) && "precheck".equals(mode)) {
             sendFacadeToolResult(id, buildImpactPrecheck(args, refreshOutcome, pendingAutoRefresh, summaryOnly, verbose));
+            return;
+        }
+        if ("jcode_impact".equals(toolName) && "changes".equals(mode)) {
+            sendFacadeToolResult(id, buildChangesImpact(args, refreshOutcome, pendingAutoRefresh, summaryOnly, verbose));
             return;
         }
         String underlying;
@@ -4484,7 +4562,7 @@ public class McpServer {
                         if (!base.has("class_name")) throw new IllegalArgumentException("jcode_impact tests 需要 class_name（或 name）");
                         underlying = "find_related_tests"; primaryKey = "related_tests";
                     }
-                    default -> throw new IllegalArgumentException("jcode_impact 不支持的 mode: " + mode + "（references|implementations|overrides|tests）");
+                    default -> throw new IllegalArgumentException("jcode_impact 不支持的 mode: " + mode + "（references|implementations|overrides|tests|precheck|changes）");
                 }
             }
             case "jcode_routes" -> {
@@ -4640,6 +4718,311 @@ public class McpServer {
         envelope.put("truncated", hasMore || "byte_budget".equals(stopReason));
         envelope.put("report", report);
         sendFacadeToolResult(id, envelope);
+    }
+
+    /**
+     * jcode_impact changes：按 git 变更范围自动聚焦变更源文件中的公开/受保护方法及类型，
+     * 对每个符号复用 precheck 的三类静态影响摘要。它减少模型自己拼 git diff + 多次工具调用，
+     * 但仍是静态预检：不做运行时证明，也不代替逐符号下钻与测试验证。
+     */
+    private Map<String, Object> buildChangesImpact(JsonObject args, AutoRefreshOutcome refreshOutcome,
+                                                   boolean pendingAutoRefresh, boolean summaryOnly, boolean verbose) throws Exception {
+        String projectName = resolveProjectName(args);
+        ProjectContext ctx = resolveProject(args);
+        Path root = ctx.config().getProjectRoot().toAbsolutePath().normalize();
+        String base = firstNonBlank(args, "base", "since");
+        if (base == null) base = "HEAD";
+        List<String> diffPaths = GitInfo.changedPathsAgainst(root, base);
+        if (diffPaths == null) {
+            throw new IllegalArgumentException("jcode_impact changes 无法读取 git 变更：base=" + base
+                + " 不是有效提交，或项目不是 git 仓库/未安装 git。不会把“无法读取变更”当作“没有影响”。");
+        }
+        List<String> untracked = GitInfo.untrackedPaths(root);
+        boolean untrackedKnown = untracked != null;
+        LinkedHashSet<String> allPaths = new LinkedHashSet<>();
+        for (String p : diffPaths) if (p != null && !p.isBlank()) allPaths.add(p.replace('\\', '/'));
+        if (untracked != null) for (String p : untracked) if (p != null && !p.isBlank()) allPaths.add(p.replace('\\', '/'));
+
+        int focusLimit = args.has("limit") && !args.get("limit").isJsonNull() ? args.get("limit").getAsInt() : 6;
+        if (focusLimit < 1) focusLimit = 1;
+        if (focusLimit > 20) focusLimit = 20;
+        final int detailFileLimit = summaryOnly ? 15 : 50;
+        final int maxSourceScan = 50;
+        int sourceFiles = 0, testFiles = 0, configFiles = 0, otherFiles = 0;
+        int scannedSourceFiles = 0, indexedSourceFiles = 0, indexedSymbols = 0;
+        boolean sourceScanTruncated = false;
+        List<String> unindexedSources = new ArrayList<>();
+        List<Map<String, Object>> fileRows = new ArrayList<>();
+        List<Symbol> candidates = new ArrayList<>();
+        Set<String> candidateKeys = new LinkedHashSet<>();
+        for (String rawPath : allPaths) {
+            String path = rawPath.startsWith("./") ? rawPath.substring(2) : rawPath;
+            String lower = path.toLowerCase(Locale.ROOT);
+            boolean sourceLanguage = lower.endsWith(".java") || lower.endsWith(".kt") || lower.endsWith(".scala");
+            boolean isTest = lower.startsWith("src/test/") || lower.contains("/src/test/")
+                || lower.startsWith("test/") || lower.contains("/test/") || lower.startsWith("tests/") || lower.contains("/tests/");
+            boolean isConfig = !sourceLanguage && (lower.endsWith(".yml") || lower.endsWith(".yaml") || lower.endsWith(".properties")
+                || lower.endsWith(".xml") || lower.endsWith(".gradle") || lower.endsWith(".json") || lower.endsWith(".toml"));
+            String category = sourceLanguage ? (isTest ? "test" : "source") : (isConfig ? "config" : "other");
+            if ("test".equals(category)) testFiles++;
+            else if ("source".equals(category)) sourceFiles++;
+            else if ("config".equals(category)) configFiles++;
+            else otherFiles++;
+
+            Map<String, Object> row = fileRows.size() < detailFileLimit ? new LinkedHashMap<>() : null;
+            if (row != null) {
+                row.put("path", path);
+                row.put("category", category);
+            }
+            if ("source".equals(category)) {
+                if (scannedSourceFiles >= maxSourceScan) {
+                    sourceScanTruncated = true;
+                } else {
+                    scannedSourceFiles++;
+                    List<Symbol> syms = ctx.storage().findSymbolsByFile(path);
+                    if (syms == null) syms = List.of();
+                    if (row != null) row.put("indexed_symbols", syms.size());
+                    if (syms.isEmpty()) {
+                        unindexedSources.add(path);
+                    } else {
+                        indexedSourceFiles++;
+                        indexedSymbols += syms.size();
+                        for (Symbol candidate : focusSymbolsForChangedFile(syms)) {
+                            String key = candidate.filePath() + "#" + candidate.startLine() + ":" + candidate.kind() + ":" + candidate.name();
+                            if (candidateKeys.add(key)) candidates.add(candidate);
+                        }
+                    }
+                }
+            }
+            if (row != null) fileRows.add(row);
+        }
+        int filesReturned = fileRows.size();
+        boolean filesTruncated = allPaths.size() > detailFileLimit;
+        boolean focusMore = candidates.size() > focusLimit;
+        int focusTotal = candidates.size();
+        List<Symbol> selected = candidates.size() <= focusLimit ? candidates : new ArrayList<>(candidates.subList(0, focusLimit));
+        Map<String, Object> indexStamp = facadeIndexStamp(args, pendingAutoRefresh, refreshOutcome);
+        boolean indexFresh = "fresh".equals(indexStamp.get("state")) && !Boolean.TRUE.equals(indexStamp.get("refreshing"));
+
+        List<Map<String, Object>> impacts = new ArrayList<>();
+        List<Map<String, Object>> evidence = new ArrayList<>();
+        List<String> risks = new ArrayList<>();
+        List<String> verify = new ArrayList<>();
+        List<Map<String, Object>> nextSteps = new ArrayList<>();
+        risks.add("静态 AST/命名索引无法覆盖反射、动态代理、字符串/SpEL/配置驱动的调用；changes 只聚焦变更源文件中的公开/受保护方法与类型，不是运行时影响证明，也不覆盖私有实现细节。");
+        if (!indexFresh) {
+            risks.add("索引状态=" + indexStamp.get("state") + "（非 fresh 或正在刷新）：变更文件映射及引用统计可能缺失，不能作为确定性影响结论；请先查看 index/job_id，等待刷新成功后重试。");
+        }
+        if (allPaths.isEmpty()) {
+            risks.add("相对 base=" + base + " 没有已跟踪改动或未跟踪新文件；若基线不对，请显式传 base（例如 origin/main、release tag 或提交 SHA）。");
+        }
+        if (sourceScanTruncated) {
+            risks.add("变更源文件超过扫描上限 " + maxSourceScan + " 个；多余文件未做符号映射，truncated=true，结论只覆盖已扫描部分。");
+        }
+        if (!unindexedSources.isEmpty()) {
+            List<String> sample = unindexedSources.size() <= 5 ? unindexedSources : unindexedSources.subList(0, 5);
+            risks.add(unindexedSources.size() + " 个变更源文件未在索引中找到符号（可能新增待刷新、已删除、仅注释改动或索引未覆盖）：" + sample
+                + (unindexedSources.size() > 5 ? " 等" : ""));
+        }
+        if (focusMore) {
+            risks.add("变更源文件共映射到 " + focusTotal + " 个候选符号，本次只对前 " + focusLimit
+                + " 个做摘要；还有 " + (focusTotal - focusLimit) + " 个未检查，可提高 limit（最多 20）或按文件/符号逐个 precheck。");
+        }
+        if (sourceFiles + testFiles + configFiles + otherFiles == 0) {
+            // 没有文件时不追加无意义的风险，answer 会明确说明没有变更。
+        } else if (impacts.isEmpty() && sourceFiles > 0 && !sourceScanTruncated) {
+            risks.add("已扫描的变更源文件没有可聚焦的公开/受保护方法或类型（可能只改了私有实现，或索引尚无对应符号）。请检查具体 diff 并对相关符号调用 precheck。");
+        }
+
+        int withRefs = 0, withImpls = 0, withTests = 0;
+        boolean anyAmbiguous = false;
+        for (Symbol sym : selected) {
+            JsonObject preArgs = new JsonObject();
+            preArgs.addProperty("mode", "precheck");
+            preArgs.addProperty("name", sym.name());
+            preArgs.addProperty("limit", 3);
+            preArgs.addProperty("summary_only", true);
+            if (args.has("project")) preArgs.add("project", args.get("project"));
+            @SuppressWarnings("unchecked")
+            Map<String, Object> pre = buildImpactPrecheck(preArgs, refreshOutcome, pendingAutoRefresh, true, false);
+            @SuppressWarnings("unchecked")
+            Map<String, Object> pc = pre.get("counts") instanceof Map<?, ?> m ? castMap(m) : Map.of();
+            int refs = toIntOr(pc.get("references_total"), 0);
+            int exact = toIntOr(pc.get("references_exact"), 0);
+            int ambiguous = toIntOr(pc.get("references_ambiguous"), 0);
+            int unresolved = toIntOr(pc.get("unresolved_same_name_usages"), 0);
+            int impls = toIntOr(pc.get("implementations_total"), 0);
+            int tests = toIntOr(pc.get("related_tests_total"), 0);
+            if (refs > 0) withRefs++;
+            if (impls > 0) withImpls++;
+            if (tests > 0) withTests++;
+            if (ambiguous > 0) anyAmbiguous = true;
+            List<String> flags = new ArrayList<>();
+            if (!indexFresh) flags.add("index_not_fresh");
+            if (refs > 0) flags.add("has_references");
+            if (refs == 0) flags.add("references_zero_needs_verification");
+            if (ambiguous > 0) flags.add("ambiguous_references");
+            if (unresolved > 0) flags.add("unresolved_same_name_usages");
+            if (impls > 0) flags.add("has_implementations");
+            if (tests > 0) flags.add("has_related_tests");
+
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("name", sym.name());
+            item.put("qualified_name", sym.qualifiedName());
+            item.put("kind", sym.kind().name());
+            item.put("file", sym.filePath());
+            item.put("line", sym.startLine());
+            item.put("references_total", refs);
+            item.put("references_exact", exact);
+            item.put("references_ambiguous", ambiguous);
+            item.put("unresolved_same_name_usages", unresolved);
+            item.put("implementations_total", impls);
+            item.put("related_tests_total", tests);
+            item.put("risk_flags", flags);
+            item.put("summary", pre.get("answer"));
+            impacts.add(item);
+
+            if (ambiguous > 0) risks.add(sym.name() + " 有 " + ambiguous + " 条 ambiguous 引用：同名/重载无法唯一解析，实际受影响目标可能更多，请按 references 下钻并人工核实。");
+            if (unresolved > 0) risks.add(sym.name() + " 有 " + unresolved + " 条同名未解析用法：可能包含真实调用者，不能当作无影响。");
+            if (refs == 0) risks.add(sym.name() + " 的 references 零命中：可能确实无引用、动态调用或索引覆盖不足；请用 git grep/读代码复核，不能据此判定可安全修改。");
+
+            if (!summaryOnly && pre.get("evidence") instanceof List<?> evs) {
+                for (Object o : evs) {
+                    if (evidence.size() >= 15) break;
+                    if (o instanceof Map<?, ?> em) {
+                        Map<String, Object> copy = castMap(em);
+                        copy.put("focus_symbol", sym.name());
+                        evidence.add(copy);
+                    }
+                }
+            }
+            if ((refs > 0 || ambiguous > 0 || unresolved > 0) && nextSteps.size() < 5) {
+                Map<String, Object> step = new LinkedHashMap<>();
+                step.put("tool", "jcode_impact");
+                step.put("mode", "references");
+                step.put("name", sym.name());
+                step.put("project", projectName);
+                step.put("reason", ambiguous > 0 || unresolved > 0
+                    ? "下钻核对同名/重载歧义与调用上下文，不能只看聚合数量" : "查看引用上下文，确认实际改动范围与回归测试");
+                nextSteps.add(step);
+            }
+        }
+        if (focusMore) {
+            Map<String, Object> more = new LinkedHashMap<>();
+            more.put("tool", "jcode_impact");
+            more.put("mode", "changes");
+            more.put("base", base);
+            more.put("limit", Math.min(20, Math.max(focusLimit * 2, focusLimit + 1)));
+            more.put("project", projectName);
+            more.put("reason", "本次只返回前 " + focusLimit + " 个变更符号，提高 limit 或按文件逐个 precheck");
+            nextSteps.add(more);
+        }
+        verify.add("git diff --stat " + quoteForAdvisory(base));
+        verify.add("git status --short");
+        for (Map<String, Object> item : impacts) {
+            if (verify.size() >= 4) break;
+            String n = String.valueOf(item.get("name"));
+            if (n.matches("[A-Za-z_$][A-Za-z0-9_$]*")) verify.add("git grep -n -F '" + n + "'");
+        }
+
+        StringBuilder answer = new StringBuilder("变更影响体检（base=").append(base).append("，project=").append(projectName).append("）：共 ")
+            .append(allPaths.size()).append(" 个变更文件（生产源码 ").append(sourceFiles).append("，测试源码 ").append(testFiles)
+            .append("，配置 ").append(configFiles).append("，其他 ").append(otherFiles).append("）；扫描 ")
+            .append(scannedSourceFiles).append(" 个变更源码文件，已索引 ").append(indexedSourceFiles).append(" 个、")
+            .append(indexedSymbols).append(" 个符号。");
+        if (allPaths.isEmpty()) {
+            answer.append(" 没有检测到未提交/未跟踪的变更；若基线不对请显式传 base。");
+        } else if (impacts.isEmpty()) {
+            answer.append(" 未聚焦到可检查的变更符号，请按 risks/verify 人工复核。");
+        } else {
+            answer.append(" 聚焦 ").append(impacts.size()).append(" 个变更符号").append(focusMore ? "（还有更多，truncated=true）" : "").append("：");
+            for (int i = 0; i < impacts.size(); i++) {
+                Map<String, Object> it = impacts.get(i);
+                if (i > 0) answer.append("；");
+                answer.append(it.get("name")).append("(refs=").append(it.get("references_total"))
+                    .append(",impls=").append(it.get("implementations_total")).append(",tests=").append(it.get("related_tests_total")).append(")");
+            }
+            answer.append("。");
+            if (!indexFresh) answer.append(" 索引状态=").append(indexStamp.get("state")).append("（非 fresh 或正在刷新）：当前数量和变更映射不可作为确定性影响结论，请先等待刷新成功并重试。");
+            else if (anyAmbiguous || withRefs < impacts.size() || verify.size() > 2) answer.append(" 零命中、同名歧义与非 fresh 场景须按 risks/verify 复核，静态摘要不等于安全证明。");
+        }
+        if (sourceScanTruncated || filesTruncated) answer.append(" 结果已截断，详见 truncated 与 counts。");
+
+        Map<String, Object> counts = new LinkedHashMap<>();
+        counts.put("changed_files", allPaths.size());
+        counts.put("changed_source_files", sourceFiles);
+        counts.put("changed_test_files", testFiles);
+        counts.put("changed_config_files", configFiles);
+        counts.put("changed_other_files", otherFiles);
+        counts.put("source_files_scanned", scannedSourceFiles);
+        counts.put("source_files_indexed", indexedSourceFiles);
+        counts.put("source_files_without_symbols", unindexedSources.size());
+        counts.put("indexed_symbols", indexedSymbols);
+        counts.put("focus_symbols_total", focusTotal);
+        counts.put("focus_symbols_returned", impacts.size());
+        counts.put("impacts_with_references", withRefs);
+        counts.put("impacts_with_implementations", withImpls);
+        counts.put("impacts_with_related_tests", withTests);
+        counts.put("files_returned", filesReturned);
+        counts.put("risk_items", risks.size());
+
+        Map<String, Object> changes = new LinkedHashMap<>();
+        changes.put("base", base);
+        changes.put("files", fileRows);
+        changes.put("files_returned", filesReturned);
+        changes.put("files_truncated", filesTruncated);
+        changes.put("source_scan_limit", maxSourceScan);
+        changes.put("untracked_included", untrackedKnown);
+
+        Map<String, Object> envelope = new LinkedHashMap<>();
+        envelope.put("answer", answer.toString());
+        if (!summaryOnly) envelope.put("evidence", evidence);
+        envelope.put("counts", counts);
+        envelope.put("changes", changes);
+        envelope.put("impacts", impacts);
+        envelope.put("risks", risks);
+        envelope.put("verify", verify);
+        envelope.put("next_steps", nextSteps);
+        envelope.put("next", JsonNull.INSTANCE);
+        envelope.put("index", indexStamp);
+        Map<String, Object> notice = facadeIndexNotice(args, pendingAutoRefresh, refreshOutcome);
+        if (notice != null) envelope.put("index_notice", notice);
+        envelope.put("truncated", filesTruncated || sourceScanTruncated || focusMore);
+        return envelope;
+    }
+
+    /** changes 模式的候选排序：每个变更文件优先取公开/受保护方法（最多两个），再取类型本身。 */
+    private static List<Symbol> focusSymbolsForChangedFile(List<Symbol> syms) {
+        List<Symbol> methods = new ArrayList<>();
+        List<Symbol> allMethods = new ArrayList<>();
+        List<Symbol> classes = new ArrayList<>();
+        for (Symbol s : syms) {
+            if (s.kind() == Symbol.SymbolKind.CLASS) {
+                classes.add(s);
+            } else if (s.kind() == Symbol.SymbolKind.METHOD && s.name() != null && !s.name().isBlank() && !s.name().startsWith("<")) {
+                allMethods.add(s);
+                int mod = s.modifiers();
+                if (java.lang.reflect.Modifier.isPublic(mod) || java.lang.reflect.Modifier.isProtected(mod)) methods.add(s);
+            }
+        }
+        methods.sort(Comparator.comparingInt(Symbol::startLine));
+        allMethods.sort(Comparator.comparingInt(Symbol::startLine));
+        List<Symbol> pickedMethods = methods.isEmpty() ? allMethods : methods;
+        if (pickedMethods.size() > 2) pickedMethods = pickedMethods.subList(0, 2);
+        Comparator<Symbol> classOrder = Comparator
+            .comparing((Symbol s) -> s.parentClass() != null)
+            .thenComparingInt(Symbol::startLine);
+        classes.sort(classOrder);
+        List<Symbol> out = new ArrayList<>(pickedMethods);
+        if (!classes.isEmpty()) out.add(classes.get(0));
+        return out;
+    }
+
+    private static String quoteForAdvisory(String value) {
+        String safe = value == null ? "HEAD" : value.replaceAll("[\\r\\n\\t]", " ").trim();
+        if (safe.length() > 120) safe = safe.substring(0, 120);
+        if (safe.matches("[A-Za-z0-9_./@{}~^:+-]+")) return safe;
+        return "'" + safe.replace("'", "'\\''") + "'";
     }
 
     /**
@@ -4961,6 +5344,8 @@ public class McpServer {
         try {
             String projectName = resolveProjectName(args);
             ProjectContext ctx = resolveProject(args);
+            stamp.put("project", projectName);
+            stamp.put("project_root", ctx.config().getProjectRoot().toAbsolutePath().normalize().toString().replace('\\', '/'));
             boolean indexing = isProjectIndexing(projectName, ctx) || extraRefreshing;
             IndexHealthAssessor assessor = healthAssessors.get(projectName);
             Map<String, Object> health = assessor != null ? assessor.assess(indexing) : new LinkedHashMap<>();

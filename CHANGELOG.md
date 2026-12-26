@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.5.0] - 2026-12-26
+
+### Added
+- **#16 `jcode_impact` 新增 `mode:"changes"`：从 git 变更直接进入影响预检**。`base`（兼容 `since`，默认 `HEAD`）对照工作区已跟踪改动，并纳入未跟踪的非忽略文件；按 `.java/.kt/.scala` 源码、测试、配置与其他文件分类计数。默认聚焦最多 6 个（`limit`，上限 20）变更符号：每个源码文件优先取公开/受保护方法（没有则取其他方法，最多 2 个）加首个类型；对每个符号复用 `precheck` 的三类证据摘要。返回 `answer`、`counts`、`changes`（`base`、有界 `files[]`、截断标记、扫描上限、`untracked_included`）、`impacts[]`、`risks[]`、`verify[]`、`next_steps[]`、`index`、`truncated`、`next:null`；非 `summary_only` 时保留 `evidence[]`。最多扫描 50 个变更源码文件、详情文件默认 15（非摘要 50）；仅资源/配置变更、空结果、索引不新鲜、未索引源码、扫描或聚焦截断均以风险/下一步明示，不能当作“无影响”的证明，也不替代逐符号下钻与测试验证。
+- 工作区定位增强：业务工具的 `project` 先按配置别名精确匹配，再按配置根目录的规范化路径/真实路径匹配；仍找不到时可接受唯一的相对路径后缀或唯一目录名（如 `service`、`gamma/alpha`），`index` 仍回传规范别名与项目根。同名目录、重复后缀或歧义路径一律报错并列出候选，不猜第一个项目。
+
+### Tests
+- 新增 `ChangeImpactFacadeTest`（3 个用例）：无改动/无效 base 的诚实降级、未跟踪新源码与 XML-only 变更的区分、有界聚焦/截断与 `summary_only` 字段；扩充 `McpProjectRequiredTest`（4 个用例）覆盖绝对路径、唯一目录名、相对路径后缀、歧义拒绝和单项目兼容。受影响测试类合计 10 个用例通过；全量 `mvn -o -q test`：100 个测试报告、747 个用例全部通过（0 失败/错误/跳过）。
+
+### Compatibility
+- 工具清单（core 6 个 facade；full 旧工具保留）、索引格式 4、数据库 schema、`/v1/refresh` 契约与既有 `jcode_impact` 模式不变；新增 `changes` 模式与 `base`/`since` 参数。多项目省略 `project` 仍按 #13 拒绝。
+
 ## [3.4.2] - 2026-12-26
 
 ### Added

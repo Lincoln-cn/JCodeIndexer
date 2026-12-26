@@ -109,6 +109,41 @@ public final class GitInfo {
     }
 
     /**
+     * 列出工作区相对 baseCommit 的变更文件（已提交差异 + 暂存/未暂存改动，不含未跟踪文件），
+     * 返回相对 projectRoot、以 / 分隔的路径。base 会先解析为真实 commit，避免把选项当成 ref；
+     * 非 git 仓库、base 无效或 git 不可用时返回 null（调用方不得把 null 当作“没有变更”）。
+     */
+    public static List<String> changedPathsAgainst(Path projectRoot, String baseCommit) {
+        if (projectRoot == null || baseCommit == null || baseCommit.isBlank()) return null;
+        String base = baseCommit.trim();
+        if (base.startsWith("-") || base.chars().anyMatch(Character::isISOControl)) return null;
+        String resolved = runGit(projectRoot, 5, "rev-parse", "--verify", "--quiet", base + "^{commit}");
+        if (resolved == null) return null;
+        String commit = resolved.trim();
+        if (!isSha(commit)) return null;
+        String out = runGit(projectRoot, 5, "diff", "--name-only", "--no-renames", "--relative", commit);
+        if (out == null) return null;
+        return normalizePaths(out);
+    }
+
+    /** 列出工作区未跟踪且未被 .gitignore 忽略的文件；git 不可用返回 null。 */
+    public static List<String> untrackedPaths(Path projectRoot) {
+        if (projectRoot == null) return null;
+        String out = runGit(projectRoot, 5, "ls-files", "--others", "--exclude-standard");
+        if (out == null) return null;
+        return normalizePaths(out);
+    }
+
+    private static List<String> normalizePaths(String output) {
+        List<String> paths = new ArrayList<>();
+        for (String line : output.split("\\R")) {
+            String trimmed = line.trim();
+            if (!trimmed.isEmpty()) paths.add(trimmed.replace('\\', '/'));
+        }
+        return paths;
+    }
+
+    /**
      * 工作区脏文件条目（git status --porcelain=v1，含未跟踪文件），已排序；git 不可用返回 null。
      * 用于记录建索引时的工作区状态并在后续查询中判断未提交改动是否已进入索引。
      */

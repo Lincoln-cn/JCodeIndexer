@@ -472,6 +472,8 @@ auto_discover: true
 
 **并发写与状态一致性（3.4.1）**：SQLite 单连接改为互斥访问——写事务全程独占连接、拒绝嵌套/重入；语句从创建到 `close()` 持有连接锁；事务遇 `SQLITE_BUSY`/`SQLITE_LOCKED` 回滚后按 100/200 ms 退避，最多尝试 3 次；后台索引任务仍遇忙锁时整体重跑至多 3 次（250/500 ms 退避，期间 `job.status` 保持 `running`），非忙锁错误不吞。状态侧，`index_status`、MCP `health`、`list_projects`、`GET /v1/status`、`GET /v1/overview` 与查询结果附带的 `index` 戳在后台索引/刷新进行中（`indexing`/`refreshing` 为 true 或 `job.status` 为 `queued`/`running`）绝不报告 `state:"fresh"`：收尾窗口（元数据已写完但任务尚未终态、此前健康度缓存为 `fresh`）统一返回 `state:"stale"`、`detection:"indexing"`，且 `indexing`/`refreshing` 与 `state` 来自同一份评估快照；任务进入 `succeeded`/`failed` 后下一次读取收敛为 `fresh` 且 `indexing:false`/`refreshing:false`（若索引确实新鲜）。调用方应以 `job.status` 终态判断任务完成，不要把 `stale` + `refreshing:true` 当作需要人工重建的信号。详见 [doc/plugin-integration-3.4.1.md](doc/plugin-integration-3.4.1.md)。
 
+**工作区直达影响预检（3.5.0）**：多项目 `project` 支持配置别名、已配置项目根的规范化绝对路径/真实路径，以及唯一的相对路径后缀或目录名；同名目录/重复后缀/不存在仍拒绝，不回落第一个项目。`jcode_impact` 新增 `mode:"changes"`（`base` 可选，默认 `HEAD`；兼容 `since`）：读取工作区已跟踪改动与未跟踪非忽略文件，把变更源码聚焦为最多 6 个（`limit` 1–20）符号并逐个复用 precheck 摘要；最多扫描 50 个源码文件，结果附 `changes`、`impacts`、`risks`、`verify`、`next_steps`、`counts`、`index`、`truncated`（`next:null`）。仅配置/XML/SQL 改动、空 diff/空索引、未索引源码或截断都会明确写入风险和验证线索，不得视为“无影响”。详见 [doc/plugin-integration-3.5.0.md](doc/plugin-integration-3.5.0.md)。
+
 ### 完整配置项说明
 
 | 配置项 | 类型 | 默认值 | 说明 |
