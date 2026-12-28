@@ -114,6 +114,8 @@ public final class IndexHealthAssessor {
             error.put("current_worktree_digest", null);
             error.put("indexed_worktree_dirty_files", null);
             error.put("current_worktree_dirty_files", null);
+            error.put("snapshot_kind", null);
+            error.put("commit_verified", false);
             error.put("detection", "error");
             error.put("message", "无法评估索引新鲜度: " + e.getMessage());
             return error;
@@ -152,6 +154,8 @@ public final class IndexHealthAssessor {
             out.put("current_worktree_digest", null);
             out.put("indexed_worktree_dirty_files", null);
             out.put("current_worktree_dirty_files", null);
+            out.put("snapshot_kind", null);
+            out.put("commit_verified", false);
             out.put("detection", "config_error");
             out.put("message", "扫描范围配置非法：" + e.getMessage()
                 + "。当前沿用上一次有效配置；修正配置后再重建索引，此期间索引结果可能不可信。");
@@ -171,6 +175,8 @@ public final class IndexHealthAssessor {
         if (storedScopeFingerprint != null && storedScopeFingerprint.isBlank()) storedScopeFingerprint = null;
         String astUsageVersion = storage.getIndexMetadata(Indexer.META_AST_USAGE_VERSION).orElse(null);
         if (astUsageVersion != null && astUsageVersion.isBlank()) astUsageVersion = null;
+        String snapshotKind = storage.getIndexMetadata(Indexer.META_SNAPSHOT_KIND).orElse(null);
+        if (snapshotKind != null && snapshotKind.isBlank()) snapshotKind = null;
         List<String> astUsagePending = new ArrayList<>();
         String storedPending = storage.getIndexMetadata(Indexer.META_AST_USAGE_FAILED_FILES).orElse("");
         if (storedPending != null) {
@@ -220,6 +226,9 @@ public final class IndexHealthAssessor {
         out.put("current_worktree_digest", currentDirtyDigest);
         out.put("indexed_worktree_dirty_files", storedDirtyCount);
         out.put("current_worktree_dirty_files", currentDirtyCount);
+        // #44：索引快照来源与提交可核对性——只读观测字段，供 callIndexStatus 与 negative_claim_safe 使用。
+        out.put("snapshot_kind", snapshotKind);
+        out.put("commit_verified", lastCommit != null && head != null && lastCommit.equals(head));
         out.put("detection", "mtime");
         out.put("message", "");
 

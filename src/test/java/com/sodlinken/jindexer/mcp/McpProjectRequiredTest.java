@@ -163,6 +163,37 @@ class McpProjectRequiredTest {
     }
 
     @Test
+    void missingProjectIsInvalidParamsErrorNotInternalFailure() throws Exception {
+        start("core");
+        for (String args : new String[]{"{}", "{\"project\":null}", "{\"project\":\"   \"}"}) {
+            JsonObject response = callRaw("jcode_index", args);
+            JsonObject error = response.getAsJsonObject("error");
+            assertNotNull(error, "缺少 project 必须返回 JSON-RPC error: " + response);
+            assertEquals(-32602, error.get("code").getAsInt(), "参数错误应返回 -32602: " + response);
+            String message = error.get("message").getAsString();
+            assertTrue(message.contains("PROJECT_REQUIRED"), message);
+            assertTrue(message.contains("alpha") && message.contains("beta"), message);
+            assertFalse(message.contains("Tool execution failed"), "参数错误不得伪装成 -32603 执行失败: " + message);
+            JsonObject data = error.getAsJsonObject("data");
+            assertNotNull(data, "错误应带 data: " + response);
+            assertEquals("PROJECT_REQUIRED", data.get("code").getAsString(), response.toString());
+            JsonArray available = data.getAsJsonArray("available_projects");
+            List<String> names = new ArrayList<>();
+            available.forEach(e -> names.add(e.getAsString()));
+            assertTrue(names.contains("alpha") && names.contains("beta"), response.toString());
+        }
+        JsonObject explicit = tool("jcode_index", "{\"project\":\"beta\"}");
+        assertTrue(explicit.has("report"), explicit.toString());
+
+        start("full");
+        JsonObject legacyMissing = callRaw("search_symbols", "{\"query\":\"alpha\"}");
+        JsonObject legacyError = legacyMissing.getAsJsonObject("error");
+        assertNotNull(legacyError, legacyMissing.toString());
+        assertEquals(-32602, legacyError.get("code").getAsInt(), "full 档参数错误也应是 -32602: " + legacyMissing);
+        assertTrue(legacyError.get("message").getAsString().contains("PROJECT_REQUIRED"), legacyMissing.toString());
+    }
+
+    @Test
     void fullLegacySearchAlsoRequiresProjectAndSchemasAdvertiseIt() throws Exception {
         start("core");
         JsonObject coreList = rpc("tools/list", "{}");

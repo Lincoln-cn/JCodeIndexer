@@ -69,6 +69,15 @@ public class Indexer {
     public static final String META_WORKTREE_DIGEST = "worktree_dirty_digest";
     /** 建索引时工作区脏文件数量。 */
     public static final String META_WORKTREE_DIRTY_FILES = "worktree_dirty_files";
+    /**
+     * #44：本次索引快照的来源（{@link #SNAPSHOT_FULL} / {@link #SNAPSHOT_REFRESH_INCREMENTAL} /
+     * {@link #SNAPSHOT_WATCHER_INCREMENTAL}）。健康度用它判断「索引来源是否可核对」：
+     * git 项目要求 last_indexed_commit == head_commit；非 git 项目没有 commit 可对，至少要有快照来源记录。
+     */
+    public static final String META_SNAPSHOT_KIND = "snapshot_kind";
+    public static final String SNAPSHOT_FULL = "full";
+    public static final String SNAPSHOT_REFRESH_INCREMENTAL = "refresh_incremental";
+    public static final String SNAPSHOT_WATCHER_INCREMENTAL = "watcher_incremental";
 
     private final Config config;
     private final StorageService storage;
@@ -369,6 +378,7 @@ public class Indexer {
                 storage.deleteIndexMetadata(META_WORKTREE_DIGEST);
                 storage.deleteIndexMetadata(META_WORKTREE_DIRTY_FILES);
             }
+            storage.upsertIndexMetadata(META_SNAPSHOT_KIND, SNAPSHOT_FULL);
 
             // 7. 完整扫描/重建结束后收缩 WAL 并记录回执（busy 或失败不影响索引结果）
             progress.onPhaseStart("清理 WAL", 0);
@@ -1220,24 +1230,33 @@ public class Indexer {
             // 更新索引时间戳
             try {
                 storage.upsertIndexMetadata("last_indexed_at", String.valueOf(System.currentTimeMillis()));
-                // 局部增量后无法保证索引与 HEAD 一致，清空提交记录让新鲜度检查退回 mtime 判定
-                storage.upsertIndexMetadata("last_indexed_commit", "");
+                // #44：局部增量不再清空 last_indexed_commit，避免健康度退化为永远 last_indexed_commit=null。
+                // - watcher 增量（syncReadinessMetadata=false）：保留上一次全量/自动刷新记录的 base commit。
+                //   * HEAD 未变（同一提交上的未提交编辑）：保留的 commit == HEAD，且下面同步当前工作区脏摘要/计数，
+                //     健康度可以评估为 fresh，不再因「17 个脏文件 vs 8 个脏文件」的记录错位反复要求手动 reindex；
+                //   * HEAD 已变（提交/切分支/合并）：保留的旧 commit != HEAD，健康度仍判 behindHead → stale，
+                //     触发自动刷新做全量或补齐增量，来源重新对齐。
+                //   * 此前从未记录过 commit（null）时保持 null，negative_claim_safe 由来源可核对性单独拒绝。
+                // - 自动刷新增量（syncReadinessMetadata=true）：本次已覆盖检测出的全部变更路径，
+                //   写回完成时刻的 HEAD / 扫描范围指纹 / 工作区脏摘要 / 格式版本，与全量索引末尾写入的元数据一致。
+                List<String> dirtyEntries = GitInfo.worktreeDirtyEntries(projectRoot);
+                String dirtyDigest = GitInfo.worktreeDigest(dirtyEntries);
                 if (syncReadinessMetadata) {
-                    // 自动增量刷新已覆盖检测出的全部变更路径：记录完成时刻的 HEAD 与工作区脏摘要，
-                    // 使随后的健康度评估可以回到 fresh（与全量索引末尾写入的元数据一致）。
                     storage.upsertIndexMetadata("last_indexed_commit", GitInfo.headCommit(projectRoot).orElse(""));
                     storage.upsertIndexMetadata(META_SCOPE_FINGERPRINT, scope.fingerprint());
-                    List<String> dirtyEntries = GitInfo.worktreeDirtyEntries(projectRoot);
-                    String dirtyDigest = GitInfo.worktreeDigest(dirtyEntries);
-                    if (dirtyDigest != null) {
-                        storage.upsertIndexMetadata(META_WORKTREE_DIGEST, dirtyDigest);
-                        storage.upsertIndexMetadata(META_WORKTREE_DIRTY_FILES, String.valueOf(dirtyEntries.size()));
-                    } else {
-                        storage.deleteIndexMetadata(META_WORKTREE_DIGEST);
-                        storage.deleteIndexMetadata(META_WORKTREE_DIRTY_FILES);
-                    }
                     storage.upsertIndexMetadata(META_FORMAT_VERSION, INDEX_FORMAT_VERSION);
                     storage.upsertIndexMetadata(META_AST_USAGE_VERSION, AST_USAGE_VERSION);
+                    storage.upsertIndexMetadata(META_SNAPSHOT_KIND, SNAPSHOT_REFRESH_INCREMENTAL);
+                } else {
+                    storage.upsertIndexMetadata(META_SNAPSHOT_KIND, SNAPSHOT_WATCHER_INCREMENTAL);
+                }
+                // watcher 增量与自动刷新增量都同步工作区脏摘要/计数，消除「索引记录 N 个脏文件」的过期错位。
+                if (dirtyDigest != null) {
+                    storage.upsertIndexMetadata(META_WORKTREE_DIGEST, dirtyDigest);
+                    storage.upsertIndexMetadata(META_WORKTREE_DIRTY_FILES, String.valueOf(dirtyEntries.size()));
+                } else {
+                    storage.deleteIndexMetadata(META_WORKTREE_DIGEST);
+                    storage.deleteIndexMetadata(META_WORKTREE_DIRTY_FILES);
                 }
             } catch (Exception e) {
                 if (DatabaseManager.isBusyError(e)) {

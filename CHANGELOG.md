@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.8.2] - 2026-12-28
+
+### Fixed
+- **控制面只读查询超时与索引写入期降级（[#43](https://github.com/Lincoln-cn/JCodeIndexer/issues/43)）**：`/v1/overview` 与 `/v1/status` 的只读查询默认最多等待 3 秒（`-Djcodeindex.control.readTimeoutMs` 可调），超时返回 HTTP 503 `{"error":"control_timeout","timeout_ms":N,"message":"…"}`，不再让插件的 HTTP 客户端等到 4 秒超时；查询被取消或中断同样快速失败。索引任务运行（`project.indexing=true`）期间，`/v1/overview` 对写入中项目不读 SQLite，返回最近一次成功快照的内存降级视图：项目项 `state:"stale"`、`detection:"indexing"`、`indexing:true`、`refreshing:true`、`fresh:false`、`degraded:true`、`degraded_reason:"indexing"`（附运行中 `job`）；顶层同时给 `degraded:true`、`degraded_reason:"indexing"`、`degraded_message`。其它错误映射保持 400/404/405/409/413/500 不变。
+- **索引快照来源可核对与 `negative_claim_safe` 收紧（[#44](https://github.com/Lincoln-cn/JCodeIndexer/issues/44)）**：索引元数据新增 `snapshot_kind`——全量索引写 `full`；刷新触发的增量（同步就绪元数据）写 `refresh_incremental` 并按当前 HEAD 重写 `last_indexed_commit`；监听器增量写 `watcher_incremental`，保留既有 `last_indexed_commit` 而不再清空，同时更新 dirty digest/脏文件数。`index_status` 与所有 facade 的信封 `index`（stamp）新增 `snapshot_kind`、`commit_verified`，并把 `negative_claim_safe` 收紧为：`fresh` 且未在刷新、AST 用法完整、来源可核对（git 项目 `last_indexed_commit == head_commit`；非 git 项目 `snapshot_kind` 非空）三者同时成立。`fresh` 但 `commit_verified=false` 时 `answer` 明写“索引来源不可核对”，零结果只能视为未命中。**升级旧库后首次读取请完整重建一次以写入 `snapshot_kind`**。
+- **增量刷新等待不再受变更文件数限制，并给出 stale 原因与重试时机（[#45](https://github.com/Lincoln-cn/JCodeIndexer/issues/45)）**：`core` 档 facade 入口检测到 stale 时触发的自动刷新，只要调度到（或复用 single-flight 已在跑的）任务是 `incremental`，就在 `core_incremental_wait_ms`（默认 3000 ms）预算内等待其终态（不再因变更文件超过 8 个而跳过等待），等待成功立即按新索引评估；预算耗尽仍返回非阻塞的 refreshing 信息。`index`（以及 `index_notice`）新增 `waited_ms`、`stale_reason`（`refreshing`/`cooldown`/`empty`/`behind_head`/`worktree_changed`/`mtime_changed`/…）、`refresh_blocked_reason`（`refreshing`/`cooldown`/`auto_refresh_disabled`）与 `next_retry_after_ms`（刷新中 1000，冷却中为剩余毫秒，fresh 为 null）；非 fresh 的 facade `answer` 末尾附 `stale_reason`、已等待毫秒与建议重试时间。全量/空索引刷新保持原有非阻塞语义。
+- **参数错误不再伪装成 JSON-RPC `-32603` 内部错误（[#46](https://github.com/Lincoln-cn/JCodeIndexer/issues/46)）**：`tools/call` 中 `IllegalArgumentException`（多项目缺 `project` 的 `PROJECT_REQUIRED`、项目不存在、不支持的模式/参数、参数类型错误等）返回 `-32602`、`Invalid params: <原始消息>`；`PROJECT_REQUIRED` 另附 `error.data = {"code":"PROJECT_REQUIRED","available_projects":[…],"hint":"…"}`，其它参数错误 `error.data.code` 为 `"INVALID_PARAMS"`。未预期异常仍为 `-32603 Tool execution failed`。
+
+### Tests
+- `AutoRefreshMcpTest` 新增 `controlOverviewDegradesToInMemorySnapshotWhileIndexing`、`indexStatusReportsProvenanceAndRefusesNegativeClaimWithoutSnapshotKind`（共 18 个用例）；`McpProjectRequiredTest` 新增 `missingProjectIsInvalidParamsErrorNotInternalFailure`（共 5 个用例），断言缺 `project` 返回 `-32602` + `PROJECT_REQUIRED` + `available_projects`；全量 **778** 个测试通过（JDK 21，离线 `mvn -o test`）。
+
 ## [3.8.1] - 2026-12-26
 
 ### Fixed

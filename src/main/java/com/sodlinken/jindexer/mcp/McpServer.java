@@ -51,14 +51,16 @@ public class McpServer {
     private final Map<String, IndexHealthAssessor> healthAssessors = new LinkedHashMap<>();
     private final Map<String, ReindexJob> reindexJobs = new ConcurrentHashMap<>();
     private final Map<String, ReindexJob> activeJobsByProject = new ConcurrentHashMap<>();
+    /** #43：最近一次成功生成的 overview 项目快照（仅内存）。索引写入期间 /v1/overview 降级返回它，不触碰 SQLite。 */
+    private final Map<String, Map<String, Object>> lastOverviewSnapshots = new ConcurrentHashMap<>();
     /** 自动刷新冷却：同一项目两次自动调度尝试的最小间隔（毫秒）。 */
     static final long DEFAULT_AUTO_REFRESH_COOLDOWN_MS = 15_000L;
-    /** core 档入口对“小增量”自动刷新可吸收的默认等待预算（毫秒）。 */
+    /** core 档入口对增量刷新可吸收的默认等待预算（毫秒）。#45 起对任意规模的增量生效，不再按变更文件数限流。 */
     static final long DEFAULT_CORE_INCREMENTAL_WAIT_MS = 3_000L;
     /** 超过该等待预算上限的配置会被截断，避免单次工具调用被长时间阻塞。 */
     static final long MAX_CORE_INCREMENTAL_WAIT_MS = 30_000L;
-    /** 只对变更文件数不超过该上限的增量刷新做有限等待；更大改动仍走非阻塞后台刷新。 */
-    static final int CORE_INCREMENTAL_WAIT_MAX_CHANGED_FILES = 8;
+    /** #45：后台刷新仍在进行时给调用方的建议重试间隔（毫秒，仅作 next_retry_after_ms 的提示值）。 */
+    static final long REFRESH_RUNNING_RETRY_HINT_MS = 1_000L;
     /** 后台任务因 SQLite 忙锁整体重跑的最大尝试次数（含首次）。 */
     private static final int JOB_BUSY_MAX_ATTEMPTS = 3;
     /** 后台任务忙锁重跑的基础退避毫秒数，按已失败次数线性递增。 */
@@ -888,10 +890,20 @@ public class McpServer {
     }
 
     private void handleToolsCall(JsonElement id, JsonObject params) {
-        String toolName = params.get("name").getAsString();
-        JsonObject arguments = params.has("arguments") ? params.getAsJsonObject("arguments") : new JsonObject();
-
+        String toolName = params.has("name") && params.get("name").isJsonPrimitive()
+            ? params.get("name").getAsString() : "";
         try {
+            if (toolName.isBlank()) {
+                throw new IllegalArgumentException("tools/call 缺少必填参数 name");
+            }
+            JsonObject arguments;
+            if (!params.has("arguments") || params.get("arguments").isJsonNull()) {
+                arguments = new JsonObject();
+            } else if (params.get("arguments").isJsonObject()) {
+                arguments = params.getAsJsonObject("arguments");
+            } else {
+                throw new IllegalArgumentException("tools/call 的 arguments 必须是 JSON 对象");
+            }
             String progressToken = extractProgressToken(params);
             if ("core".equalsIgnoreCase(config.getToolProfile())) {
                 if (!CORE_FACADE_TOOLS.contains(toolName)) {
@@ -948,6 +960,11 @@ public class McpServer {
             };
             var shaped = OutputShaper.shape(toolName, result, arguments, config.getMaxResultBytes());
             sendToolResult(id, decorateIndexNotice(toolName, shaped, autoRefreshTriggered));
+        } catch (IllegalArgumentException e) {
+            // #46：参数校验失败是调用方错误，映射为 JSON-RPC -32602 Invalid params，不再包装成服务端内部错误；
+            // 日志降为 debug，避免用户漏传参数时刷 ERROR 栈。
+            log.debug("工具参数错误: {}: {}", toolName, e.getMessage());
+            sendInvalidParamsError(id, e);
         } catch (Exception e) {
             log.error("工具执行失败: {}", toolName, e);
             sendError(id, -32603, "Tool execution failed: " + e.getMessage());
@@ -3507,9 +3524,18 @@ public class McpServer {
         return autoRefreshOutcomeOnEntry(toolName, args).triggered();
     }
 
-    /** 入口自动刷新的结果；job 仅在本次新提交了 auto_refresh 任务时非空。 */
-    private record AutoRefreshOutcome(boolean triggered, ReindexJob job, boolean smallIncremental) {
-        static final AutoRefreshOutcome NONE = new AutoRefreshOutcome(false, null, false);
+    /**
+     * 入口自动刷新的结果。
+     * <p>triggered：本次调用是否新提交了 auto_refresh 任务；job：本次新提交的任务，或（#45 single-flight 复用）
+     * 已在进行、可有限等待的增量任务；waitableIncremental：该任务是否属于可在 core 档预算内等待的增量刷新；
+     * waitedMs：本次调用在 await 上实际消耗的毫秒数（未等待为 0）。</p>
+     */
+    private record AutoRefreshOutcome(boolean triggered, ReindexJob job, boolean waitableIncremental, long waitedMs) {
+        static final AutoRefreshOutcome NONE = new AutoRefreshOutcome(false, null, false, 0L);
+
+        AutoRefreshOutcome withWaitedMs(long waitedMs) {
+            return new AutoRefreshOutcome(triggered, job, waitableIncremental, waitedMs);
+        }
     }
 
     private AutoRefreshOutcome autoRefreshOutcomeOnEntry(String toolName, JsonObject args) {
@@ -3520,17 +3546,22 @@ public class McpServer {
             ProjectContext ctx = projects.get(projectName);
             IndexHealthAssessor assessor = healthAssessors.get(projectName);
             if (ctx == null || assessor == null) return AutoRefreshOutcome.NONE;
-            // 已有任务（启动自动索引 / 手动 reindex / 自动刷新）在跑：单飞，直接跳过
-            if (isProjectIndexing(projectName, ctx)) return AutoRefreshOutcome.NONE;
+            // 已有任务在跑：不重复提交（single-flight）。#45：若已有任务是增量刷新（含本次会话先前的 auto_refresh
+            // 或控制面发起的 incremental），core 档业务 facade 允许在预算内等待它完成，而不是直接返回旧索引。
+            // 全量/空索引/手动 full 重建等重任务仍不等待，直接标记 refreshing。
+            if (isProjectIndexing(projectName, ctx)) {
+                ReindexJob active = activeJobsByProject.get(projectName);
+                if (active != null && active.isActive() && "incremental".equals(active.mode())) {
+                    return new AutoRefreshOutcome(false, active, true, 0L);
+                }
+                return AutoRefreshOutcome.NONE;
+            }
             Map<String, Object> health = assessor.assess(false);
             ReindexJob job = maybeScheduleAutoRefresh(projectName, ctx, health);
             if (job == null) return AutoRefreshOutcome.NONE;
-            boolean small = "incremental".equals(job.mode());
-            if (small) {
-                int changed = changedPathsOf(ctx, health).size();
-                small = changed > 0 && changed <= CORE_INCREMENTAL_WAIT_MAX_CHANGED_FILES;
-            }
-            return new AutoRefreshOutcome(true, job, small);
+            // #45：去掉 <=8 个变更文件的等待上限——任意规模的增量自动刷新都在 core 档等待预算内吸收；
+            // 全量刷新仍不等待。
+            return new AutoRefreshOutcome(true, job, "incremental".equals(job.mode()), 0L);
         } catch (Exception e) {
             // 例如多项目模式下缺少 project 参数：不自动刷新，交由工具本身返回参数错误
             log.debug("自动刷新入口检测跳过 tool={}: {}", toolName, e.getMessage());
@@ -3975,6 +4006,10 @@ public class McpServer {
         out.put("current_worktree_digest", health.get("current_worktree_digest"));
         out.put("indexed_worktree_dirty_files", health.get("indexed_worktree_dirty_files"));
         out.put("current_worktree_dirty_files", health.get("current_worktree_dirty_files"));
+        // #44：快照来源与提交可核对性（只读观测），负向证据安全与否不再只看 fresh。
+        out.put("snapshot_kind", health.get("snapshot_kind"));
+        out.put("commit_verified", provenanceKnown(health));
+        out.put("negative_claim_safe", computeNegativeClaimSafe(health, indexing));
         out.put("index_commit_line", indexCommitLine(health));
         out.put("notice", health.get("message"));
         // health 内部用于 auto_refresh 的完整变更路径列表不进入 index_status 响应，保持既有响应体积
@@ -4439,9 +4474,46 @@ public class McpServer {
         out.put("pid", ProcessHandle.current().pid());
         out.put("default_project", defaultProjectName);
         List<Map<String, Object>> list = new ArrayList<>();
+        boolean anyDegraded = false;
         for (var entry : projects.entrySet()) {
             String name = entry.getKey();
+            ProjectContext ctx = entry.getValue();
             Map<String, Object> item = new LinkedHashMap<>();
+            if (isProjectIndexing(name, ctx)) {
+                // #43：项目正在写入索引时，overview 只读内存态（最近一次成功快照 + 活动 job），不访问 SQLite。
+                // 否则多个写线程/读线程共用单连接 accessLock，读请求会无界排队，插件 GET /v1/overview 超时。
+                anyDegraded = true;
+                Map<String, Object> snapshot = lastOverviewSnapshots.get(name);
+                if (snapshot != null) item.putAll(snapshot);
+                item.remove("job");
+                item.remove("job_id");
+                item.remove("refresh_status");
+                item.remove("refresh_error");
+                item.put("project", name);
+                item.put("name", name);
+                try {
+                    if (ctx.config() != null && ctx.config().getProjectRoot() != null) {
+                        item.put("root", ctx.config().getProjectRoot().toString());
+                    }
+                } catch (Exception e) {
+                    log.debug("读取项目 '{}' 根路径失败: {}", name, e.getMessage());
+                }
+                item.put("indexing", true);
+                item.put("refreshing", true);
+                // 与 controlStatus/index_status 的语义保持一致：任务 running 时状态是 stale（不是新造的状态词），
+                // detection=indexing 表示原因；degraded=true 说明这是内存快照而非实时数据库读数。
+                item.put("state", "stale");
+                item.put("fresh", false);
+                item.put("detection", "indexing");
+                item.put("degraded", true);
+                item.put("degraded_reason", "indexing");
+                ReindexJob active = activeJobsByProject.get(name);
+                if (active != null) {
+                    item.put("job", active.toMap());
+                }
+                list.add(item);
+                continue;
+            }
             try {
                 JsonObject args = new JsonObject();
                 args.addProperty("project", name);
@@ -4452,13 +4524,19 @@ public class McpServer {
             }
             item.put("name", name);
             try {
-                if (entry.getValue().config() != null && entry.getValue().config().getProjectRoot() != null) {
-                    item.put("root", entry.getValue().config().getProjectRoot().toString());
+                if (ctx.config() != null && ctx.config().getProjectRoot() != null) {
+                    item.put("root", ctx.config().getProjectRoot().toString());
                 }
             } catch (Exception e) {
                 log.debug("读取项目 '{}' 根路径失败: {}", name, e.getMessage());
             }
+            lastOverviewSnapshots.put(name, new LinkedHashMap<>(item));
             list.add(item);
+        }
+        out.put("degraded", anyDegraded);
+        if (anyDegraded) {
+            out.put("degraded_reason", "indexing");
+            out.put("degraded_message", "索引写入进行中：/v1/overview 对写入中的项目返回内存降级快照（不读取 SQLite），不会等待写锁；请轮询到 degraded=false 且项目 state=fresh 后再判定索引状态。");
         }
         out.put("projects", list);
         out.put("total", list.size());
@@ -4637,6 +4715,10 @@ public class McpServer {
     }
 
     private void sendError(JsonElement id, int code, String message) {
+        sendError(id, code, message, null);
+    }
+
+    private void sendError(JsonElement id, int code, String message, Map<String, Object> data) {
         JsonObject response = new JsonObject();
         response.addProperty("jsonrpc", "2.0");
         if (id != null) response.add("id", id);
@@ -4644,9 +4726,30 @@ public class McpServer {
         JsonObject error = new JsonObject();
         error.addProperty("code", code);
         error.addProperty("message", message);
+        if (data != null && !data.isEmpty()) {
+            error.add("data", gson.toJsonTree(data));
+        }
         response.add("error", error);
 
         send(response);
+    }
+
+    /**
+     * #46：把参数校验类异常（IllegalArgumentException / 缺失必填参数）映射为 JSON-RPC -32602 Invalid params。
+     * PROJECT_REQUIRED 额外带结构化 data：{"code":"PROJECT_REQUIRED","available_projects":[...],"hint":"..."}，
+     * 让客户端与指标能把调用方参数错误和真正的服务端故障（-32603）区分开；message 保留 PROJECT_REQUIRED 原文便于旧客户端识别。
+     */
+    private void sendInvalidParamsError(JsonElement id, IllegalArgumentException e) {
+        String raw = e.getMessage() == null || e.getMessage().isBlank() ? "参数无效" : e.getMessage();
+        Map<String, Object> data = new LinkedHashMap<>();
+        if (raw.startsWith("PROJECT_REQUIRED")) {
+            data.put("code", "PROJECT_REQUIRED");
+            data.put("available_projects", new ArrayList<>(projects.keySet()));
+            data.put("hint", "请传 project（多项目模式下必填），可选值见 available_projects");
+        } else {
+            data.put("code", "INVALID_PARAMS");
+        }
+        sendError(id, -32602, "Invalid params: " + raw, data);
     }
 
     private void sendNotification(String method, Object params) {
@@ -4800,16 +4903,19 @@ public class McpServer {
         }
         // 多项目下在进入任何业务查询/刷新逻辑前先校验项目，缺失 project 时不产生任何索引结论。
         resolveProject(args);
-        // 工具调用入口：core 档业务 facade 同样触发自动刷新；仅对变更数有界的小增量做有限等待（#14），
-        // 全量/空索引/大改动仍立即返回旧索引并标记 refreshing。
+        // 工具调用入口：core 档业务 facade 同样触发自动刷新；增量刷新（#45：任意规模，含 single-flight 复用
+        // 已在跑的增量任务）在预算内有限等待，全量/空索引仍立即返回旧索引并标记 refreshing。
         AutoRefreshOutcome refreshOutcome = autoRefreshOutcomeOnEntry(toolName, args);
         boolean waitedTerminal = false;
-        if (refreshOutcome.triggered() && refreshOutcome.smallIncremental() && coreIncrementalWaitMs > 0L) {
+        if (refreshOutcome.job() != null && refreshOutcome.waitableIncremental() && coreIncrementalWaitMs > 0L) {
+            long waitStart = System.nanoTime();
             try {
                 waitedTerminal = refreshOutcome.job().awaitCompletion(coreIncrementalWaitMs);
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
             }
+            long waitedMs = Math.max(0L, (System.nanoTime() - waitStart) / 1_000_000L);
+            refreshOutcome = refreshOutcome.withWaitedMs(waitedMs);
             if (waitedTerminal) {
                 IndexHealthAssessor waitedAssessor = healthAssessors.get(refreshOutcome.job().project());
                 if (waitedAssessor != null) waitedAssessor.invalidate();
@@ -5273,7 +5379,7 @@ public class McpServer {
                     .append(",impls=").append(it.get("implementations_total")).append(",tests=").append(it.get("related_tests_total")).append(")");
             }
             answer.append("。");
-            if (!indexFresh) answer.append(" 索引状态=").append(indexStamp.get("state")).append("（非 fresh 或正在刷新）：当前数量和变更映射不可作为确定性影响结论，请先等待刷新成功并重试。");
+            if (!indexFresh) answer.append(" 索引状态=").append(indexStamp.get("state")).append("（非 fresh 或正在刷新）：当前数量和变更映射不可作为确定性影响结论，请先等待刷新成功并重试。").append(facadeStaleAdvice(indexStamp));
             else if (anyAmbiguous || withRefs < impacts.size() || verify.size() > 2) answer.append(" 零命中、同名歧义与非 fresh 场景须按 risks/verify 复核，静态摘要不等于安全证明。");
         }
         if (sourceScanTruncated || filesTruncated) answer.append(" 结果已截断，详见 truncated 与 counts。");
@@ -5535,7 +5641,7 @@ public class McpServer {
                 answer += " 引用已唯一解析且测试映射有命中；仍需按 risks/verify 复核静态覆盖边界后再改动。";
             }
         } else {
-            answer += " 索引状态=" + indexStamp.get("state") + "（非 fresh 或正在刷新）：零结果与引用数量不可作为确定性影响结论，请先按 index/job_id 等待刷新并重试。";
+            answer += " 索引状态=" + indexStamp.get("state") + "（非 fresh 或正在刷新）：零结果与引用数量不可作为确定性影响结论，请先按 index/job_id 等待刷新并重试。" + facadeStaleAdvice(indexStamp);
         }
         if (truncated) answer += " 本次摘要已截断，请按 next_steps 下钻。";
         if (implTotalLowerBound || testTotalLowerBound) answer += " implementations/related_tests 的 total 为下界（最多探测 " + perSectionProbeLimit + " 条）。";
@@ -5793,7 +5899,7 @@ public class McpServer {
                     ans.append("请查看 risks、unresolved 与 verify。");
                 }
             } else if (!indexFresh) {
-                ans.append(" 索引非 fresh：结果不可作为确定性影响结论，请先等待刷新。");
+                ans.append(" 索引非 fresh：结果不可作为确定性影响结论，请先等待刷新。").append(facadeStaleAdvice(indexStamp));
             } else {
                 ans.append(" 仅为静态调用图推理：反射/动态/未解析边不在图中，请按 risks 与 verify 复核后再下结论。");
             }
@@ -6200,7 +6306,7 @@ public class McpServer {
                 ans.append("建议命令 ").append(res.suggestedCommands.size()).append(" 条（仅建议，未执行）。");
             }
             if (!indexFresh) {
-                ans.append(" 索引非 fresh：结果不可作为确定性结论，请先等待刷新。");
+                ans.append(" 索引非 fresh：结果不可作为确定性结论，请先等待刷新。").append(facadeStaleAdvice(indexStamp));
             } else if (truncated) {
                 ans.append(" 结果有截断（").append(truncatedReason).append("），不代表全部受影响测试；");
                 if (summaryOnly) {
@@ -6480,22 +6586,50 @@ public class McpServer {
             boolean astComplete = Boolean.TRUE.equals(health.get("ast_usage_complete"));
             stamp.put("ast_usage_complete", astComplete);
             stamp.put("ast_usage_pending_files", health.get("ast_usage_pending_files"));
-            // 只有索引 fresh 且 AST 用法证据完整时才允许把零结果当否定证据；不能把“索引新”误当“用法覆盖完整”。
-            stamp.put("negative_claim_safe", Boolean.TRUE.equals(stamp.get("fresh")) && astComplete);
+            // #44：除索引 fresh 且 AST 用法证据完整外，还要求索引来源可核对（git 项目 commit==HEAD；非 git 项目有快照来源记录），
+            // 才允许把零结果当否定证据——fresh 但 last_indexed_commit=null 时不得宣称 negative_claim_safe。
+            boolean commitVerified = provenanceKnown(health);
+            stamp.put("snapshot_kind", health.get("snapshot_kind") != null ? health.get("snapshot_kind") : JsonNull.INSTANCE);
+            stamp.put("commit_verified", commitVerified);
+            stamp.put("negative_claim_safe", Boolean.TRUE.equals(stamp.get("fresh")) && astComplete && commitVerified);
             stamp.put("commit", health.get("last_indexed_commit") != null ? health.get("last_indexed_commit") : JsonNull.INSTANCE);
             stamp.put("head", health.get("head_commit") != null ? health.get("head_commit") : JsonNull.INSTANCE);
             stamp.put("committed_line", indexCommitLine(health));
+            attachStaleInfo(stamp, projectName, health, indexing);
             attachRefreshInfo(stamp, refresh);
         } catch (Exception e) {
             stamp.put("state", "unknown");
             stamp.put("refreshing", false);
             stamp.put("fresh", false);
             stamp.put("ast_usage_complete", false);
+            stamp.put("snapshot_kind", JsonNull.INSTANCE);
+            stamp.put("commit_verified", false);
             stamp.put("negative_claim_safe", false);
             stamp.put("error", e.getMessage());
             attachRefreshInfo(stamp, refresh);
         }
         return stamp;
+    }
+
+    /**
+     * #44：索引来源是否可核对。git 项目必须有 last_indexed_commit 且等于 head_commit；
+     * 非 git 项目没有 commit 可核，只要有快照来源（snapshot_kind）记录即认为可核对。
+     */
+    private static boolean provenanceKnown(Map<String, Object> health) {
+        Object head = health.get("head_commit");
+        if (head instanceof String hs && !hs.isBlank()) {
+            Object commit = health.get("last_indexed_commit");
+            return commit instanceof String cs && cs.equalsIgnoreCase(hs);
+        }
+        Object kind = health.get("snapshot_kind");
+        return kind instanceof String ks && !ks.isBlank();
+    }
+
+    /** #44：negative_claim_safe = fresh 且未在刷新 + AST 用法完整 + 索引来源可核对。 */
+    private static boolean computeNegativeClaimSafe(Map<String, Object> health, boolean indexing) {
+        return "fresh".equals(health.get("state")) && !indexing
+            && Boolean.TRUE.equals(health.get("ast_usage_complete"))
+            && provenanceKnown(health);
     }
 
     /** 把本次入口刷新任务的 job_id/终态写入 index 戳与一次性 notice，供超时/失败后继续追踪。 */
@@ -6504,7 +6638,99 @@ public class McpServer {
         ReindexJob job = refresh.job();
         target.put("job_id", job.jobId());
         target.put("refresh_status", job.status());
+        if (refresh.waitableIncremental() || refresh.waitedMs() > 0L) {
+            target.put("waited_ms", refresh.waitedMs());
+        }
         if (job.error() != null) target.put("refresh_error", job.error());
+    }
+
+    /**
+     * #45：index 戳里给出 stale 的可读原因与下一次重试提示，调用方不必只看到 state=stale 而不知道在等什么。
+     * <ul>
+     *   <li>stale_reason：refreshing / behind_head / worktree_changed / mtime_changed / empty / legacy / scope_changed ...</li>
+     *   <li>refresh_blocked_reason：refreshing（后台任务进行中）/ cooldown（冷却期内不会重新调度）/ auto_refresh_disabled</li>
+     *   <li>next_retry_after_ms：冷却阻塞时为剩余冷却毫秒；后台刷新仍在进行时为建议轮询间隔；fresh 时为 null。</li>
+     * </ul>
+     */
+    private void attachStaleInfo(Map<String, Object> stamp, String projectName, Map<String, Object> health, boolean indexing) {
+        boolean fresh = Boolean.TRUE.equals(stamp.get("fresh"));
+        if (fresh) {
+            stamp.put("next_retry_after_ms", JsonNull.INSTANCE);
+            return;
+        }
+        String reason = staleReasonOf(health, indexing);
+        if (reason != null) stamp.put("stale_reason", reason);
+        String blocked;
+        long retryAfterMs = -1L;
+        if (indexing) {
+            blocked = "refreshing";
+            retryAfterMs = REFRESH_RUNNING_RETRY_HINT_MS;
+        } else if (!config.isAutoRefresh()) {
+            blocked = "auto_refresh_disabled";
+        } else {
+            Long last = autoRefreshLastAttemptAt.get(projectName);
+            if (last != null) {
+                long remaining = autoRefreshCooldownMs - (autoRefreshClock.getAsLong() - last);
+                if (remaining > 0L) {
+                    blocked = "cooldown";
+                    retryAfterMs = remaining;
+                } else {
+                    blocked = null;
+                }
+            } else {
+                blocked = null;
+            }
+        }
+        if (blocked != null) stamp.put("refresh_blocked_reason", blocked);
+        stamp.put("next_retry_after_ms", retryAfterMs > 0L ? retryAfterMs : JsonNull.INSTANCE);
+    }
+
+    /** 把 IndexHealthAssessor 的 state/detection 细化成调用方一眼能懂、且不依赖文案解析的 stale 原因 token。 */
+    private static String staleReasonOf(Map<String, Object> health, boolean indexing) {
+        if (indexing) return "refreshing";
+        String state = health.get("state") == null ? "unknown" : String.valueOf(health.get("state"));
+        if ("fresh".equals(state)) return null;
+        if ("empty".equals(state)) return "empty";
+        String detection = health.get("detection") == null ? "" : String.valueOf(health.get("detection"));
+        return switch (detection) {
+            case "git_commit_and_mtime" -> {
+                Object indexedCommit = health.get("last_indexed_commit");
+                Object head = health.get("head_commit");
+                boolean behindHead = indexedCommit instanceof String ic && head instanceof String hc
+                    && !hc.isBlank() && !ic.equalsIgnoreCase(hc);
+                if (behindHead) yield "behind_head";
+                Object indexedDigest = health.get("index_worktree_digest");
+                Object currentDigest = health.get("current_worktree_digest");
+                boolean worktreeChanged = indexedDigest instanceof String id && currentDigest instanceof String cd
+                    && !cd.equals(id);
+                yield worktreeChanged ? "worktree_changed" : "mtime_changed";
+            }
+            case "mtime" -> "mtime_changed";
+            case "" -> "unknown";
+            default -> detection;
+        };
+    }
+
+    /**
+     * #45：在 stale 场景的 answer 末尾追加可读的重试建议（stale_reason / waited_ms / next_retry_after_ms）。
+     * fresh 时返回空串，保持既有 fresh 响应文案完全不变。
+     */
+    private static String facadeStaleAdvice(Map<String, Object> indexStamp) {
+        if (indexStamp == null || Boolean.TRUE.equals(indexStamp.get("fresh"))) return "";
+        StringBuilder sb = new StringBuilder();
+        Object reason = indexStamp.get("stale_reason");
+        if (reason != null && reason != JsonNull.INSTANCE) sb.append("stale_reason=").append(reason).append("；");
+        Object waited = indexStamp.get("waited_ms");
+        if (waited instanceof Number n && n.longValue() > 0L) sb.append("已等待刷新 ").append(n.longValue()).append(" ms；");
+        Object retry = indexStamp.get("next_retry_after_ms");
+        if (retry instanceof Number n && n.longValue() > 0L) {
+            sb.append("建议约 ").append(n.longValue()).append(" ms 后重试（next_retry_after_ms=").append(n.longValue()).append("）");
+        } else if (Boolean.TRUE.equals(indexStamp.get("refreshing"))) {
+            sb.append("后台刷新仍在进行，请稍后重试并查看 jcode_index status");
+        } else if (indexStamp.get("refresh_blocked_reason") != null) {
+            sb.append("刷新未调度（").append(indexStamp.get("refresh_blocked_reason")).append("）");
+        }
+        return sb.length() == 0 ? "" : "（" + sb + "）。";
     }
 
     /**
@@ -6803,10 +7029,20 @@ public class McpServer {
         boolean zero = facadeIsZeroResult(shaped, primaryKey);
         if (!fresh) {
             return base + " 索引状态=" + state + (refreshing ? "（后台刷新中）" : "")
-                + "（非 fresh 或 AST 用法不完整：negative_claim_safe=false；零结果与「未使用」类结论不可靠，请先 jcode_index status，待索引 fresh 且 AST 用法完整后再判断）";
+                + "（非 fresh 或 AST 用法不完整：negative_claim_safe=false；零结果与「未使用」类结论不可靠，请先 jcode_index status，待索引 fresh 且 AST 用法完整后再判断）"
+                + facadeStaleAdvice(indexStamp);
         }
         if (!negativeSafe || !astComplete) {
-            return base + " 索引状态=fresh，但 AST 用法证据不完整（ast_usage_complete=false，negative_claim_safe=false）：零结果只能视为未命中，不能作为否定证据，请先重建或等待 AST 用法回填完成后再复核。";
+            boolean commitVerified = Boolean.TRUE.equals(indexStamp.get("commit_verified"));
+            StringBuilder why = new StringBuilder();
+            if (!astComplete) why.append("AST 用法证据不完整（ast_usage_complete=false）");
+            if (!negativeSafe) {
+                if (why.length() > 0) why.append("，且");
+                why.append(commitVerified
+                    ? "索引来源不可核对（negative_claim_safe=false）"
+                    : "索引来源不可核对（commit_verified=false：last_indexed_commit 缺失或与 head_commit 不一致，negative_claim_safe=false）");
+            }
+            return base + " 索引状态=fresh，但" + why + "：零结果只能视为未命中，不能作为否定证据，请先重建索引或等待 AST 用法回填完成后再复核。";
         }
         if ("references".equals(primaryKey)) {
             int total = shaped.get("total") instanceof Number n ? n.intValue() : -1;

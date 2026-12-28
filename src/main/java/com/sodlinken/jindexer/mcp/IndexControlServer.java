@@ -34,6 +34,11 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -81,11 +86,14 @@ public class IndexControlServer implements AutoCloseable {
     public static final String SERVICE = "jcodeindex-control";
     /** 控制面请求体上限（字节）。 */
     public static final int MAX_BODY_BYTES = 256 * 1024;
+    /** 只读查询（/v1/overview、/v1/status）的默认处理上限（毫秒）。#43：必须小于插件的 4000 ms 客户端超时。 */
+    public static final long DEFAULT_READ_TIMEOUT_MS = 3_000L;
 
     private final IndexControlApi api;
     private final Path dataDir;
     private final Path controlFile;
     private final String token;
+    private final long readTimeoutMs = Long.getLong("jcodeindex.control.readTimeoutMs", DEFAULT_READ_TIMEOUT_MS);
     private final long startedAtMs = System.currentTimeMillis();
     private final Gson gson = new GsonBuilder().serializeNulls().create();
     private final AtomicBoolean closed = new AtomicBoolean(false);
@@ -239,14 +247,14 @@ public class IndexControlServer implements AutoCloseable {
             }
             case "/v1/overview" -> {
                 if (!requireMethod(exchange, "GET")) return;
-                handleApi(exchange, api::overview);
+                handleApiBounded(exchange, api::overview);
             }
             case "/v1/status" -> {
                 if (!requireMethod(exchange, "GET")) return;
                 Map<String, String> query = parseQuery(exchange.getRequestURI().getRawQuery());
                 String project = nullIfBlank(query.get("project"));
                 String jobId = nullIfBlank(query.get("job_id"));
-                handleApi(exchange, () -> api.status(project, jobId));
+                handleApiBounded(exchange, () -> api.status(project, jobId));
             }
             case "/v1/reindex" -> {
                 if (!requireMethod(exchange, "POST")) return;
@@ -317,6 +325,54 @@ public class IndexControlServer implements AutoCloseable {
         } catch (Exception e) {
             log.warn("控制面任务调用失败: {} {} - {}", exchange.getRequestMethod(), exchange.getRequestURI().getPath(), e.toString());
             respondJson(exchange, 500, error("internal_error", e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+        }
+    }
+
+    /**
+     * #43：只读查询有界执行。即使 API 实现被 SQLite 写锁拖住，也在 readTimeoutMs 内返回
+     * {@code 503 {"error":"control_timeout",...}}，不再让插件的 HTTP 客户端无限等待到 4000 ms 超时。
+     * 超时后 cancel(true) 中断等待中的虚拟线程。
+     */
+    private void handleApiBounded(HttpExchange exchange, ApiCall call) throws IOException {
+        ExecutorService exec = executor;
+        if (readTimeoutMs <= 0 || exec == null) {
+            handleApi(exchange, call);
+            return;
+        }
+        Future<Map<String, Object>> future;
+        try {
+            future = exec.submit(call::run);
+        } catch (RejectedExecutionException e) {
+            handleApi(exchange, call);
+            return;
+        }
+        try {
+            Map<String, Object> result = future.get(readTimeoutMs, TimeUnit.MILLISECONDS);
+            respondJson(exchange, 200, result == null ? Map.of() : result);
+        } catch (TimeoutException e) {
+            future.cancel(true);
+            log.warn("控制面只读查询超过 {} ms 未完成，快速失败: {} {}", readTimeoutMs,
+                exchange.getRequestMethod(), exchange.getRequestURI().getPath());
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("error", "control_timeout");
+            body.put("timeout_ms", readTimeoutMs);
+            body.put("message", "控制面只读查询超过 " + readTimeoutMs
+                + " ms 未完成（索引写入期间 SQLite 读锁可能被占用）；请稍后重试。");
+            respondJson(exchange, 503, body);
+        } catch (InterruptedException e) {
+            future.cancel(true);
+            Thread.currentThread().interrupt();
+            respondJson(exchange, 503, error("control_timeout", "控制面请求被中断"));
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause() == null ? e : e.getCause();
+            if (cause instanceof ProjectBusyException pbe) {
+                respondJson(exchange, 409, projectBusy(pbe.getMessage()));
+            } else if (cause instanceof IllegalArgumentException iae) {
+                respondJson(exchange, 400, error("bad_request", iae.getMessage()));
+            } else {
+                log.warn("控制面任务调用失败: {} {} - {}", exchange.getRequestMethod(), exchange.getRequestURI().getPath(), cause.toString());
+                respondJson(exchange, 500, error("internal_error", cause.getMessage() == null ? cause.getClass().getSimpleName() : cause.getMessage()));
+            }
         }
     }
 

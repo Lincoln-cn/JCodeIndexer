@@ -497,6 +497,234 @@ class AutoRefreshMcpTest {
         assertEquals("succeeded", after.getAsJsonObject("job").get("status").getAsString(), after.toString());
     }
 
+    /**
+     * #45：9+ 文件改动的增量刷新不再被 8 文件阈值挡在等待之外——core 档在预算内吸收并直接返回 fresh。
+     */
+    @Test
+    void moreThanEightChangedFilesWaitWithinBudgetAndReturnFresh() throws Exception {
+        Config cfg = baseConfig(true);
+        cfg.setToolProfile("core");
+        writeApp("");
+        indexNow(cfg);
+        startServer(cfg, 60_000L, () -> 60_000L, 10_000L);
+
+        JsonObject warm = tool("jcode_routes", "{}");
+        assertEquals("fresh", warm.getAsJsonObject("index").get("state").getAsString(), warm.toString());
+
+        Thread.sleep(50);
+        for (int i = 0; i < 10; i++) {
+            write("src/main/java/demo/Extra" + i + ".java", "package demo;\npublic class Extra" + i
+                + " {\n    public void extraMethod" + i + "() { }\n}\n");
+        }
+        invalidateHealth();
+        long t0 = System.nanoTime();
+        JsonObject res = tool("jcode_routes", "{}");
+        long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+
+        assertEquals("fresh", res.getAsJsonObject("index").get("state").getAsString(), res.toString());
+        assertFalse(res.getAsJsonObject("index").get("refreshing").getAsBoolean(), res.toString());
+        assertFalse(res.has("index_notice"), "10 文件增量等待成功后当次响应应直接 fresh: " + res);
+        List<ReindexJob> jobs = autoJobs();
+        assertEquals(1, jobs.size(), "应只触发一次自动刷新: " + jobs);
+        ReindexJob job = jobs.get(0);
+        assertEquals("incremental", job.mode(), "10 文件改动仍应走增量刷新");
+        assertEquals("succeeded", job.status(), "等待预算内应完成: " + job.toMap());
+        JsonObject index = res.getAsJsonObject("index");
+        assertTrue(index.has("waited_ms"), "等待过刷新的响应应带 waited_ms: " + index);
+        assertTrue(index.get("waited_ms").getAsLong() >= 0L, index.toString());
+        assertEquals("succeeded", index.get("refresh_status").getAsString(), index.toString());
+        assertTrue(elapsedMs < 12_000L, "10 文件增量应在有界预算内完成，实际 " + elapsedMs + "ms");
+
+        // 业务结果必须来自刷新后的索引，而不只是状态字段变成 fresh。
+        JsonObject audit = tool("jcode_audit", "{\"mode\":\"dead_code\",\"limit\":50,\"verbose\":true}");
+        assertTrue(audit.toString().contains("demo.Extra0") || audit.toString().contains("extraMethod0"),
+            "当次业务查询应看到刚新增的文件与方法: " + audit);
+    }
+
+    /**
+     * #45：已有 incremental 任务在跑（single-flight 复用）时，core 档 facade 在预算内等待它完成，不重复提交。
+     */
+    @Test
+    void coreFacadeWaitsForInFlightIncrementalJobWithoutResubmitting() throws Exception {
+        Config cfg = baseConfig(true);
+        cfg.setToolProfile("core");
+        writeApp("");
+        indexNow(cfg);
+        startServer(cfg, 60_000L, () -> 60_000L, 3_000L);
+
+        JsonObject warm = tool("jcode_routes", "{}");
+        assertEquals("fresh", warm.getAsJsonObject("index").get("state").getAsString(), warm.toString());
+
+        ReindexJob inFlight = new ReindexJob("in-flight-incremental", projectName(), "manual", "incremental");
+        inFlight.markRunning("indexing");
+        jobsMap().put(inFlight.jobId(), inFlight);
+        activeJobs().put(projectName(), inFlight);
+        Thread completer = new Thread(() -> {
+            try {
+                Thread.sleep(300);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            inFlight.succeedIncremental(1, 1);
+        }, "test-inflight-completer");
+        completer.start();
+        try {
+            long t0 = System.nanoTime();
+            JsonObject res = tool("jcode_routes", "{}");
+            long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+            completer.join(5_000);
+
+            assertTrue(elapsedMs >= 200L, "应实际等待在跑的增量任务完成，实际 " + elapsedMs + "ms");
+            assertEquals("fresh", res.getAsJsonObject("index").get("state").getAsString(), res.toString());
+            assertFalse(res.getAsJsonObject("index").get("refreshing").getAsBoolean(), res.toString());
+            assertEquals(0, autoJobs().size(), "复用已有任务时不得重复提交 auto_refresh");
+            JsonObject index = res.getAsJsonObject("index");
+            assertEquals("in-flight-incremental", index.get("job_id").getAsString(), index.toString());
+            assertEquals("succeeded", index.get("refresh_status").getAsString(), index.toString());
+            assertTrue(index.get("waited_ms").getAsLong() >= 200L, "应报告等待毫秒数: " + index);
+        } finally {
+            activeJobs().remove(projectName(), inFlight);
+            invalidateHealth();
+        }
+    }
+
+    /**
+     * #45：冷却期内 stale 不伪装成刷新中：index/answer 暴露 stale_reason 与 next_retry_after_ms，冷却到期后恢复自动刷新。
+     */
+    @Test
+    void staleDuringCooldownExposesReasonAndRetryAfterMs() throws Exception {
+        Config cfg = baseConfig(true);
+        cfg.setToolProfile("core");
+        writeApp("");
+        indexNow(cfg);
+        AtomicLong now = new AtomicLong(1_000_000L);
+        startServer(cfg, 60_000L, now::get, 30_000L);
+
+        JsonObject warm = tool("jcode_routes", "{}");
+        assertEquals("fresh", warm.getAsJsonObject("index").get("state").getAsString(), warm.toString());
+
+        Thread.sleep(50);
+        writeApp("    public void firstEdit() { }\n");
+        invalidateHealth();
+        JsonObject first = tool("jcode_routes", "{}");
+        assertEquals("fresh", first.getAsJsonObject("index").get("state").getAsString(), first.toString());
+        assertEquals(1, autoJobs().size());
+
+        Thread.sleep(50);
+        writeApp("    public void secondEdit() { }\n");
+        invalidateHealth();
+        JsonObject second = tool("jcode_routes", "{}");
+        JsonObject index = second.getAsJsonObject("index");
+        assertEquals("stale", index.get("state").getAsString(), second.toString());
+        assertFalse(index.get("refreshing").getAsBoolean(), second.toString());
+        assertEquals("stale", second.getAsJsonObject("index_notice").get("state").getAsString(), second.toString());
+        assertEquals("mtime_changed", index.get("stale_reason").getAsString(), second.toString());
+        assertEquals("cooldown", index.get("refresh_blocked_reason").getAsString(), second.toString());
+        assertEquals(60_000L, index.get("next_retry_after_ms").getAsLong(), second.toString());
+        assertTrue(second.get("answer").getAsString().contains("next_retry_after_ms"), second.toString());
+        assertTrue(second.get("answer").getAsString().contains("stale_reason"), second.toString());
+        assertEquals(1, autoJobs().size(), "冷却期内不得重新调度");
+
+        now.addAndGet(60_000L);
+        JsonObject third = tool("jcode_routes", "{}");
+        assertEquals("fresh", third.getAsJsonObject("index").get("state").getAsString(), third.toString());
+        assertEquals(2, autoJobs().size(), "冷却结束后应重新调度");
+    }
+
+    @Test
+    void controlOverviewDegradesToInMemorySnapshotWhileIndexing() throws Exception {
+        Config cfg = baseConfig(true);
+        writeApp("");
+        ensureDb(cfg);
+        indexNow(cfg);
+        startServer(cfg, 60_000L, () -> 10_000L);
+
+        Map<String, Object> first = server.controlOverview();
+        assertEquals(Boolean.FALSE, first.get("degraded"), "空闲时 overview 正常读取数据库: " + first);
+        Map<?, ?> item0 = (Map<?, ?>) ((List<?>) first.get("projects")).get(0);
+        assertEquals("fresh", item0.get("state"), item0.toString());
+
+        ReindexJob job = new ReindexJob("job-overview", projectName(), "control_refresh");
+        job.markRunning("indexing");
+        jobsMap().put(job.jobId(), job);
+        activeJobs().put(projectName(), job);
+        try {
+            Map<String, Object> overview = server.controlOverview();
+            assertEquals(Boolean.TRUE, overview.get("degraded"), overview.toString());
+            assertEquals("indexing", overview.get("degraded_reason"), overview.toString());
+            Map<?, ?> item = (Map<?, ?>) ((List<?>) overview.get("projects")).get(0);
+            assertEquals("stale", item.get("state"), "索引写入中不得报告 fresh: " + item);
+            assertEquals("indexing", item.get("detection"), item.toString());
+            assertEquals(Boolean.TRUE, item.get("degraded"), item.toString());
+            assertEquals(Boolean.TRUE, item.get("refreshing"), item.toString());
+            assertEquals(Boolean.TRUE, item.get("indexing"), item.toString());
+            assertEquals(Boolean.FALSE, item.get("fresh"), item.toString());
+            assertEquals("running", ((Map<?, ?>) item.get("job")).get("status"), item.toString());
+            assertTrue(((List<?>) overview.get("projects")).size() == 1, overview.toString());
+
+            JsonObject status = tool("index_status", "{}");
+            assertEquals("stale", status.get("state").getAsString(), status.toString());
+            assertTrue(status.get("indexing").getAsBoolean(), status.toString());
+        } finally {
+            activeJobs().remove(projectName(), job);
+            jobsMap().remove(job.jobId());
+            invalidateHealth();
+        }
+
+        Map<String, Object> restored = server.controlOverview();
+        assertEquals(Boolean.FALSE, restored.get("degraded"), restored.toString());
+        Map<?, ?> itemAfter = (Map<?, ?>) ((List<?>) restored.get("projects")).get(0);
+        assertEquals("fresh", itemAfter.get("state"), itemAfter.toString());
+    }
+
+    @Test
+    void indexStatusReportsProvenanceAndRefusesNegativeClaimWithoutSnapshotKind() throws Exception {
+        Config cfg = baseConfig(false);
+        cfg.setToolProfile("core");
+        writeApp("");
+        ensureDb(cfg);
+        indexNow(cfg);
+        startServer(cfg, 60_000L, () -> 1_000L);
+
+        JsonObject facade = tool("jcode_index", "{\"mode\":\"status\"}");
+        JsonObject stamp = facade.getAsJsonObject("index");
+        JsonObject report = facade.getAsJsonObject("report");
+        assertEquals("fresh", stamp.get("state").getAsString(), facade.toString());
+        assertEquals("full", stamp.get("snapshot_kind").getAsString(), stamp.toString());
+        assertTrue(stamp.get("commit_verified").getAsBoolean(), "非 git 项目以快照来源已知作为可核对: " + stamp);
+        assertTrue(stamp.get("negative_claim_safe").getAsBoolean(), "快照来源已知的非 git 项目仍可安全否定: " + stamp);
+        assertEquals("full", report.get("snapshot_kind").getAsString(), report.toString());
+        assertTrue(report.get("commit_verified").getAsBoolean(), report.toString());
+        assertTrue(report.get("negative_claim_safe").getAsBoolean(), report.toString());
+
+        // 老索引没有 snapshot_kind（来源不可证实）：即使状态仍是 fresh，也不能宣称 negative_claim_safe
+        deleteMetadataKey(cfg, "snapshot_kind");
+        deleteMetadataKey(cfg, "last_indexed_commit");
+        invalidateHealth();
+        JsonObject legacyFacade = tool("jcode_index", "{\"mode\":\"status\"}");
+        JsonObject legacyStamp = legacyFacade.getAsJsonObject("index");
+        JsonObject legacyReport = legacyFacade.getAsJsonObject("report");
+        assertEquals("fresh", legacyStamp.get("state").getAsString(), legacyStamp.toString());
+        assertTrue(legacyStamp.get("snapshot_kind") == null || legacyStamp.get("snapshot_kind").isJsonNull(), legacyStamp.toString());
+        assertFalse(legacyStamp.get("commit_verified").getAsBoolean(), legacyStamp.toString());
+        assertFalse(legacyStamp.get("negative_claim_safe").getAsBoolean(), "来源不可证实时不得宣称 negative_claim_safe: " + legacyStamp);
+        assertEquals(Boolean.FALSE, legacyReport.get("negative_claim_safe").getAsBoolean(), legacyReport.toString());
+        assertFalse(legacyReport.get("negative_claim_safe").getAsBoolean(), legacyReport.toString());
+    }
+
+    private void deleteMetadataKey(Config cfg, String key) throws Exception {
+        DatabaseManager db = new DatabaseManager(cfg.getDbPath());
+        try {
+            db.initialize();
+            try (PreparedStatement ps = db.getConnection().prepareStatement("DELETE FROM index_metadata WHERE key = ?")) {
+                ps.setString(1, key);
+                ps.executeUpdate();
+            }
+        } finally {
+            db.close();
+        }
+    }
+
     private String projectName() {
         return projectDir.getFileName().toString();
     }
@@ -517,6 +745,12 @@ class AutoRefreshMcpTest {
         Files.writeString(src, "package demo;\npublic class App {\n    public String legacyApp() { return \"hi\"; }\n"
             + extraMembers + "}\n", StandardCharsets.UTF_8);
         return src;
+    }
+
+    private void write(String relativePath, String content) throws Exception {
+        Path p = projectDir.resolve(relativePath);
+        Files.createDirectories(p.getParent());
+        Files.writeString(p, content, StandardCharsets.UTF_8);
     }
 
     private void ensureDb(Config cfg) throws Exception {
