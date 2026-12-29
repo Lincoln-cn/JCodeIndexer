@@ -48,7 +48,7 @@ JCodeIndex 不只是符号表。它基于 AST 分析、正则适配器解析与�
 | 档位 | 暴露内容 |
 | --- | --- |
 | `core` | `tools/list` 只暴露 6 个任务型 facade；调用旧底层工具（含 `search_code`）返回 `tool_not_available_in_core_profile` |
-| `full`（默认） | 保留既有底层工具（单项目 32 个；多项目 34 个，额外 `list_projects` / `search_all_projects`）；调用 `jcode_*` 返回 `tool_not_available_in_full_profile` |
+| `full`（默认） | 保留现有底层工具（单项目 33 个；多项目 35 个，额外 `list_projects` / `search_all_projects`）；调用 `jcode_*` 返回 `tool_not_available_in_full_profile` |
 
 两种档位基于同一份索引与服务层，可按需切换；完整旧工具清单见 [MCP 工具契约](doc/reference/mcp-tools.md)。
 
@@ -66,7 +66,7 @@ Spring 与主流框架感知：
 
 - **HTTP 路由**：提取 `@RequestMapping` / `@GetMapping` 等注解，建立 URL → handler 方法映射；证据带 HTTP 方法、完整路径、handler、签名、参数与返回类型。
 - **Bean 装配**：`@Autowired` / `@Inject` 等注解决定的依赖、反向依赖与条件装配评估。
-- **配置绑定**：YAML / properties / .env 配置项与 `@ConfigurationProperties` 字段、`@Value` 静态读取点的关联。
+- **配置绑定**：YAML / properties / .env 配置项与 `@ConfigurationProperties` 字段、`@Value` 静态读取点的关联；3.9.0 起 `jcode_config(mode:"chain")` 可沿静态读取点与调用图追踪到 HTTP/MQ/调度等注解入口（见下）。
 - **类型层次与测试映射**：继承/实现关系查询；测试类与源类关联（如 `UserServiceTest` → `UserService`）。
 - 支持 Spring Boot、Spring MVC、JPA、Lombok、Validation、MyBatis、Swagger、Security、Cache、Async、Scheduling 等 30+ 主流框架注解。
 
@@ -131,7 +131,9 @@ java -jar java-code-indexer-VERSION.jar --project-root /path/to/your/java-projec
 
 > `command` 必须指向 Java 21+ 运行时。若 `JAVA_HOME` 已指向 JDK 21，可使用 `"${JAVA_HOME}/bin/java"`。
 
-## 当前版本能力亮点（3.8.2）
+## 当前版本能力亮点（3.9.0）
+
+- **配置到行为链路（`jcode_config mode="chain"`，3.9.0，[#19](https://github.com/Lincoln-cn/JCodeIndexer/issues/19)）**：给定 `config_key`（必填，兼容 `key`/`name`），沿“配置项条目 → 绑定字段 → 静态读取点 → 调用图 → 注解行为入口”输出强关联链路。`direction` 取 `callers`（默认，谁读取并一路调到哪个入口）/ `callees`（读取点调用了什么）/ `both`，`depth` 0–5（默认 3），`limit` 默认 5、上限 200，并沿用 `cursor`/`summary_only`/`verbose`/`fields`/`max_result_bytes` 等统一信封参数。`chains[]` 每项带 `binding_ref`、`confidence`（`exact` > `inferred` > `name_only`，取路径最弱边）、`entry_point`（`http_route`/`scheduled`/`event_listener`/`messaging_listener`；`callees` 起点的 `kind:"config_reader"` 不是注解入口）与逐步 `steps[]`（`from`/`to`/`kind`/`confidence`/`file`/`line`）。同时给出 `bindings[]`、`config_entries[]`、`conditional_usages[]`（`@ConditionalOnProperty` 字面量关系，`inferred`，静态不能确认是否生效）与 `gaps[]`（`no_static_reader` / `no_entry_within_depth` / `dynamic_unknown` / `binding_unresolved`）。四层严格区分：配置项存在 ≠ 绑定字段存在 ≠ 字段被静态读取 ≠ 运行时生效；`parent_prefix`/`child_binding` 只表示前缀匹配，`value_reads=0` 不等于没人用。full 档同时提供底层工具 `trace_config_chain`；索引格式与 schema 不变，无需重建。静态边界见下。
 
 - **3.8.2 稳定性修复**（[#43](https://github.com/Lincoln-cn/JCodeIndexer/issues/43)–[#46](https://github.com/Lincoln-cn/JCodeIndexer/issues/46)）：控制面 `/v1/overview`、`/v1/status` 只读查询默认最多等待 3 秒（`-Djcodeindex.control.readTimeoutMs` 可调，超时返回 HTTP 503 `control_timeout`），索引写入期间 `/v1/overview` 对写入中项目返回内存降级快照（`degraded:true`、`degraded_reason:"indexing"`、`state:"stale"`、`refreshing:true`，附运行中 `job`）；索引记录 `snapshot_kind`（`full`/`refresh_incremental`/`watcher_incremental`），监听增量保留既有 `last_indexed_commit`，`index_status` 与信封 `index` 新增 `snapshot_kind`、`commit_verified`，`negative_claim_safe` 仅在 fresh、未刷新、AST 完整且来源可核对时为 true（git 项目 `last_indexed_commit == head_commit`，非 git 项目有 `snapshot_kind`；**旧索引请完整重建一次**）；`core` 档自动刷新在预算内等待任何 `incremental` 任务（含复用 single-flight 已在跑的任务，不再受 8 个变更文件限制），`index`/`index_notice` 新增 `waited_ms`、`stale_reason`、`refresh_blocked_reason`、`next_retry_after_ms`；工具参数错误（如多项目缺 `project` 的 `PROJECT_REQUIRED`）返回 JSON-RPC `-32602 Invalid params` 并附 `error.data`（含 `available_projects`），不再伪装成 `-32603`。
 - **3.8.1 补丁修复**（[#38](https://github.com/Lincoln-cn/JCodeIndexer/issues/38)–[#42](https://github.com/Lincoln-cn/JCodeIndexer/issues/42)）：`jcode_impact` 的 `tests`/`paths` 还有下一页时 `next` 改为与其他 facade 一致的对象 `{"cursor":"…"}`（无下一页为 `null`），不再返回裸字符串；`summary_only` 的 `answer` 不再提示查看未返回的 `report`/`suggested_commands`，建议命令只给预计条数；`counts`/`report` 新增 `changes_analyzed`，`answer` 区分“命中 N 个变更符号”与“受 `max_changes` 上限仅分析前 M 个、其余未纳入本次测试选择”；改动符号本身是 JUnit 生命周期方法（`@BeforeEach`/`@AfterEach`/`@BeforeAll`/`@AfterAll`、JUnit 4 `@Before`/`@After`/`@BeforeClass`/`@AfterClass`）时，其归属测试类（含 `@Nested` 嵌套类与子类）的 `@Test` 方法计入强关联，`edges[].kind:"lifecycle"`；`@Nested` 测试的 `test`/`test_class`/`selector` 改用可运行的 JVM 二进制名（`pkg.Outer$Inner`），嵌套类中的 `this`/`this.x()` 可解析外层字段与方法。索引格式升到 5，旧索引需要完整重建一次。
@@ -186,13 +188,13 @@ java -jar java-code-indexer-VERSION.jar --project-root /path/to/your/java-projec
 
 ## Roadmap
 
-以下各项中，C1 已在 3.7.0 实现、C2 已在 3.8.0 实现（见上文）；其余为**计划中**或**探索中**的能力，**不是当前已实现的能力**。版本号与优先级只是建议节奏，不构成交付承诺。每项能力的问题、最小形态与验收问题见对应 issue。
+以下各项中，C1 已在 3.7.0 实现、C2 已在 3.8.0 实现、C3 已在 3.9.0 实现（见上文）；其余为**计划中**或**探索中**的能力，**不是当前已实现的能力**。版本号与优先级只是建议节奏，不构成交付承诺。每项能力的问题、最小形态与验收问题见对应 issue。
 
 | 编号 | 能力 | 状态 | 建议目标版本 | Issue |
 | --- | --- | --- | --- | --- |
 | C1 | 传递影响与调用链（Transitive Impact & Call Chains） | Implemented（3.7.0） | 3.7.0 已交付 | [#17](https://github.com/Lincoln-cn/JCodeIndexer/issues/17) |
 | C2 | 最小测试选择（Impacted Test Selection） | Implemented（3.8.0） | 3.8.0 已交付 | [#18](https://github.com/Lincoln-cn/JCodeIndexer/issues/18) |
-| C3 | 配置到行为链路（Config-to-Behavior Trace） | Planned | 3.9.0 | [#19](https://github.com/Lincoln-cn/JCodeIndexer/issues/19) |
+| C3 | 配置到行为链路（Config-to-Behavior Trace） | Implemented（3.9.0） | 3.9.0 已交付 | [#19](https://github.com/Lincoln-cn/JCodeIndexer/issues/19) |
 | C4 | 变更风险摘要（Change Risk Summary） | Planned | 3.10.0（聚合 C1–C3） | [#20](https://github.com/Lincoln-cn/JCodeIndexer/issues/20) |
 | C5 | 跨层契约图（Cross-Layer Contract Map） | Planned | P1 排期 | [#21](https://github.com/Lincoln-cn/JCodeIndexer/issues/21) |
 | C6 | 一致性守卫（Consistency Guards） | Planned | P1 排期 | [#22](https://github.com/Lincoln-cn/JCodeIndexer/issues/22) |
@@ -217,7 +219,7 @@ mvn package -q -DskipTests
 # 索引本项目
 java -jar target/java-code-indexer-*-shaded.jar --project-root . --index
 
-# 运行全量测试（3.8.2：778 tests，JDK 21 离线 mvn -o test）
+# 运行全量测试（3.9.0：793 tests，JDK 21 离线 mvn -o test）
 mvn test
 ```
 

@@ -48,7 +48,7 @@ See the [MCP tool contract](doc/reference/mcp-tools.md) for every facade's param
 | Profile | What is exposed |
 | --- | --- |
 | `core` | `tools/list` exposes exactly the six task facades; calling legacy tools (including `search_code`) returns `tool_not_available_in_core_profile` |
-| `full` (default) | Keeps the legacy tools (32 in single-project mode; 34 in multi-project mode, adding `list_projects` / `search_all_projects`); calling `jcode_*` returns `tool_not_available_in_full_profile` |
+| `full` (default) | Keeps the legacy tools (33 in single-project mode; 35 in multi-project mode, adding `list_projects` / `search_all_projects`); calling `jcode_*` returns `tool_not_available_in_full_profile` |
 
 Both profiles use the same index and service layer and can be switched as needed; for the full legacy tool list see the [MCP tool contract](doc/reference/mcp-tools.md).
 
@@ -66,7 +66,7 @@ Spring and framework awareness:
 
 - **HTTP routes**: extracts `@RequestMapping` / `@GetMapping` and related annotations, building URL → handler method mappings; evidence carries HTTP method, full path, handler, signature, parameters, and return type.
 - **Bean wiring**: dependencies, reverse dependents, and conditional-wiring evaluation driven by annotations such as `@Autowired` / `@Inject`.
-- **Configuration binding**: links YAML / properties / .env entries to `@ConfigurationProperties` fields and `@Value` static read sites.
+- **Configuration binding**: links YAML / properties / .env entries to `@ConfigurationProperties` fields and `@Value` static read sites. Since 3.9.0, `jcode_config(mode:"chain")` follows static read sites and the call graph to annotated entry points (see below).
 - **Type hierarchy and test mapping**: inheritance/implementation queries; test classes linked to source classes (e.g. `UserServiceTest` → `UserService`).
 - Supports 30+ mainstream framework annotations across Spring Boot, Spring MVC, JPA, Lombok, Validation, MyBatis, Swagger, Security, Cache, Async, Scheduling, etc.
 
@@ -131,8 +131,9 @@ CLI options such as `--status`, `--search`, `--init`, and the offline audit subc
 
 > `command` must point to a Java 21+ runtime. If `JAVA_HOME` already points to JDK 21, you can use `"${JAVA_HOME}/bin/java"`.
 
-## Highlights in the current version (3.8.2)
+## Highlights in the current version (3.9.0)
 
+- **Config-to-behavior chains (`jcode_config mode="chain"`, 3.9.0, [#19](https://github.com/Lincoln-cn/JCodeIndexer/issues/19))**: given `config_key` (required; `key`/`name` accepted as aliases), follows config entries → binding fields → static read sites → the bounded call graph → annotated behavior entry points. `direction` is `callers` (default: who reads it and which entry point it reaches) / `callees` / `both`, `depth` is 0–5 (default 3), `limit` defaults to 5 (max 200), and `cursor`/`summary_only`/`verbose`/`fields`/`max_result_bytes` follow the shared envelope. Each `chains[]` item carries `binding_ref`, `confidence` (weakest edge on the path, `exact` > `inferred` > `name_only`), `entry_point` (`http_route` / `scheduled` / `event_listener` / `messaging_listener`; in `callees` a `kind:"config_reader"` entry is only the reader method, not an annotated entry) and ordered `steps[]` (`from`/`to`/`kind`/`confidence`/`file`/`line`). The response also includes `bindings[]`, `config_entries[]`, `conditional_usages[]` (`@ConditionalOnProperty` literal relationships, `inferred`, never a runtime verdict) and `gaps[]` (`no_static_reader` / `no_entry_within_depth` / `dynamic_unknown` / `binding_unresolved`). Four layers stay distinct: the entry exists ≠ the binding exists ≠ the field is statically read ≠ the behavior takes effect at runtime; `parent_prefix`/`child_binding` only describe prefix coverage and `value_reads=0` does not mean unused. The `full` profile adds the underlying `trace_config_chain` tool. Index format and schema are unchanged — no rebuild needed. Static boundaries apply — see below.
 - **Stability fixes in 3.8.2** ([#43](https://github.com/Lincoln-cn/JCodeIndexer/issues/43)–[#46](https://github.com/Lincoln-cn/JCodeIndexer/issues/46)): control-plane read-only queries on `/v1/overview` and `/v1/status` wait at most 3 s by default (`-Djcodeindex.control.readTimeoutMs`, HTTP 503 `control_timeout` on timeout), and while an indexing job is running `/v1/overview` serves an in-memory degraded view of the indexing project (`degraded:true`, `degraded_reason:"indexing"`, `state:"stale"`, `refreshing:true`, with the running `job`); indexes record `snapshot_kind` (`full`/`refresh_incremental`/`watcher_incremental`), watcher incrementals keep the previous `last_indexed_commit`, and `index_status` plus the envelope `index` add `snapshot_kind` and `commit_verified`; `negative_claim_safe` is true only when the index is fresh, not refreshing, AST usage is complete and the provenance is verifiable (git: `last_indexed_commit == head_commit`; non-git: `snapshot_kind` is present) — **existing indexes need one full rebuild**; core-profile auto refresh waits within budget for any incremental job, including a re-used single-flight job and regardless of the former 8-changed-files limit, and `index`/`index_notice` expose `waited_ms`, `stale_reason`, `refresh_blocked_reason` and `next_retry_after_ms`; tool argument errors (e.g. missing `project` in multi-project mode → `PROJECT_REQUIRED`) return JSON-RPC `-32602 Invalid params` with `error.data` (incl. `available_projects`) instead of `-32603`.
 - **Patch fixes in 3.8.1** ([#38](https://github.com/Lincoln-cn/JCodeIndexer/issues/38)–[#42](https://github.com/Lincoln-cn/JCodeIndexer/issues/42)): `jcode_impact` `tests`/`paths` now return `next` as `{"cursor":"…"}` (or `null`) like the other facades; `summary_only` answers no longer point to `report`/`suggested_commands` that are not returned; `counts`/`report` add `changes_analyzed`, and the `answer` separates discovered changes (`changes_total`) from the `max_changes` analysis cutoff (the rest are not analysed); changing a JUnit lifecycle method (`@BeforeEach`/`@AfterEach`/`@BeforeAll`/`@AfterAll`, JUnit 4 `@Before`/`@After`/`@BeforeClass`/`@AfterClass`) is strongly covered by the `@Test` methods of its class (including `@Nested` classes and subclasses), with `edges[].kind:"lifecycle"`; `@Nested` tests use runnable binary names (`pkg.Outer$Inner`) for `test`/`test_class`/`selector`, and `this`/`this.x()` in nested classes resolve outer fields and methods; existing index databases need one full rebuild (index format 5).
 - **Impacted test selection (`jcode_impact mode="tests"`, 3.8.0, [#18](https://github.com/Lincoln-cn/JCodeIndexer/issues/18), in-place upgrade that does not keep the old `tests` response shape)**: inputs are `name` (changed method or class) and/or `files[]`, or a git diff given by `base`/`head` (default compares `HEAD` with the working tree including untracked new files; passing `head` compares two commits); `depth` is 0–5 (default 3) and `max_changes` 1–50 (default 20). Method-level changes walk the same call graph as `paths` backwards to test methods. Each `tests[]` item is `{test, test_class, method, file, line, selector, bucket, confidence, depth, covers[]}`; `covers[]` carries `changed_symbol`, `bucket` (`direct` ≤1 hop / `transitive`), `confidence`, `depth`, `reason` (call path) and `edges[]` (each hop has `from`/`to`/`kind`/`confidence`/`file:line`). Only tests whose weakest edge is `exact` or `inferred` enter `tests[]`; `name_only` paths and class-name inference go only to `weak_candidates[]` and never count as strong links. `changes[]` marks `covered`/`weak_only`/`no_test_found`; `suggested_commands[]` only offers Maven/Gradle commands with `executed:false` (no single command above 50 strong tests) and tests are never executed. Only JUnit 4/5 annotations on Java methods are recognized; MockMvc route strings, config keys and bean names are not semantically linked to tests. Zero strong matches is stated explicitly: no related tests were found and tests must not be skipped on that basis. `summary_only` omits `tests[]` and other details (`counts.returned=0`). **Breaking changes**: legacy parameters `class_name`/`symbol_name`/`interface_name`/`method_name`/`symbol_id`/`direction` are rejected with an explicit error, and the old `related_tests` field is removed; the underlying `find_related_tests` tool remains in the full profile. Static boundaries apply — see below.
@@ -186,13 +187,13 @@ Create `.jindexer/config.yaml` in the project root (optional); see the [configur
 
 ## Roadmap
 
-Among the items below, C1 is implemented in 3.7.0 and C2 is implemented in 3.8.0 (see above); the rest are **planned** or **exploratory** — **not implemented capabilities**. Versions and priorities are only a proposed cadence and do not constitute a commitment. See each issue for the problem, the minimal shape, and acceptance questions.
+Among the items below, C1 is implemented in 3.7.0, C2 in 3.8.0 and C3 in 3.9.0 (see above); the rest are **planned** or **exploratory** — **not implemented capabilities**. Versions and priorities are only a proposed cadence and do not constitute a commitment. See each issue for the problem, the minimal shape, and acceptance questions.
 
 | ID | Capability | Status | Proposed target | Issue |
 | --- | --- | --- | --- | --- |
 | C1 | 传递影响与调用链（Transitive Impact & Call Chains） | Implemented (3.7.0) | shipped in 3.7.0 | [#17](https://github.com/Lincoln-cn/JCodeIndexer/issues/17) |
 | C2 | 最小测试选择（Impacted Test Selection） | Implemented (3.8.0) | shipped in 3.8.0 | [#18](https://github.com/Lincoln-cn/JCodeIndexer/issues/18) |
-| C3 | 配置到行为链路（Config-to-Behavior Trace） | Planned | 3.9.0 | [#19](https://github.com/Lincoln-cn/JCodeIndexer/issues/19) |
+| C3 | 配置到行为链路（Config-to-Behavior Trace） | Implemented (3.9.0) | shipped in 3.9.0 | [#19](https://github.com/Lincoln-cn/JCodeIndexer/issues/19) |
 | C4 | 变更风险摘要（Change Risk Summary） | Planned | 3.10.0 (aggregates C1–C3) | [#20](https://github.com/Lincoln-cn/JCodeIndexer/issues/20) |
 | C5 | 跨层契约图（Cross-Layer Contract Map） | Planned | P1 queue | [#21](https://github.com/Lincoln-cn/JCodeIndexer/issues/21) |
 | C6 | 一致性守卫（Consistency Guards） | Planned | P1 queue | [#22](https://github.com/Lincoln-cn/JCodeIndexer/issues/22) |
@@ -217,7 +218,7 @@ mvn package -q -DskipTests
 # Index this project
 java -jar target/java-code-indexer-*-shaded.jar --project-root . --index
 
-# Run the full test suite (3.8.2: 778 tests, JDK 21, offline mvn -o test)
+# Run the full test suite (3.9.0: 793 tests, JDK 21, offline mvn -o test)
 mvn test
 ```
 

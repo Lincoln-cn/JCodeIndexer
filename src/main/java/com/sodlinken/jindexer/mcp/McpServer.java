@@ -1,6 +1,7 @@
 package com.sodlinken.jindexer.mcp;
 
 import com.google.gson.*;
+import com.sodlinken.jindexer.analysis.ConfigBehaviorAnalyzer;
 import com.sodlinken.jindexer.analysis.ConditionalBeanEvaluator;
 import com.sodlinken.jindexer.analysis.DeadCodeDetector;
 import com.sodlinken.jindexer.analysis.ImpactPathsAnalyzer;
@@ -777,6 +778,26 @@ public class McpServer {
                 + "只统计已索引生产源码（排除 /test/ 路径）；反射读取、SpEL、模板、未索引模块、继承字段与嵌套对象内部字段可能造成误报，条目置信度 medium，必须人工复核。",
             auditConfigParams));
 
+        // 21g. trace_config_chain（C3：配置到行为链路：配置项 → 绑定字段 → 静态读取点 → 调用图 → 行为入口）
+        Map<String, Object> traceConfigChainParams = new LinkedHashMap<>();
+        traceConfigChainParams.put("config_key", Map.of("type", "string", "description", "配置键（如 app.jwt.enabled），按 Spring relaxed binding 规范化后比较（camelCase/kebab-case/snake_case 视为同一键），支持父键/子键前缀关联"));
+        traceConfigChainParams.put("direction", Map.of("type", "string", "enum", List.of("callers", "callees", "both"), "description", "调用图方向：callers（默认，读取点→调用方→行为入口 http_route/scheduled/event_listener/messaging_listener）| callees（读取点调用了什么，入口为读取方法本身 config_reader）| both", "default", "callers"));
+        traceConfigChainParams.put("depth", Map.of("type", "integer", "description", "调用图展开深度 0–5（默认 3，超过 5 截到 5）", "default", 3));
+        traceConfigChainParams.put("limit", Map.of("type", "integer", "description", "chains 分页大小（默认 5，上限 200）", "default", 5));
+        traceConfigChainParams.put("summary_only", Map.of("type", "boolean", "description", "只返回 answer/counts/verify/index 等摘要，不展开 chains 明细", "default", false));
+        traceConfigChainParams.put("cursor", Map.of("type", "string", "description", "分页游标（由上一次结果的 next.cursor 返回，原样传回）"));
+        traceConfigChainParams.put("verbose", Map.of("type", "boolean", "description", "true 时返回底层完整分页结果（含 coverage 等）", "default", false));
+        traceConfigChainParams.put("detail", Map.of("type", "string", "description", "brief（默认）或 full（等同 verbose:true）", "default", "brief"));
+        traceConfigChainParams.put("fields", Map.of("type", "array", "items", Map.of("type", "string"), "description", "可选：按字段名裁剪 chains 条目（只做条目级浅过滤）"));
+        traceConfigChainParams.put("max_result_bytes", Map.of("type", "integer", "description", "可选：响应字节预算（1024..524288，默认 12288 或配置上限）"));
+        if (multiProject) traceConfigChainParams.put("project", projectParam);
+        toolsArray.add(createTool("trace_config_chain",
+            "【配置到行为链路】给定配置键，沿 配置项条目 → @ConfigurationProperties/@Value/Environment 绑定字段 → 静态读取点（getter 调用/字段直读/Environment 读取）→ 调用图 → 注解行为入口（http_route/scheduled/event_listener/messaging_listener）输出强关联链路 chains（含 steps file:line、depth、confidence、entry_point），并列出 conditional_usages（@ConditionalOnProperty 条件关系，inferred；未给假设配置时评估为 unknown）与 gaps（no_static_reader / no_entry_within_depth / dynamic_unknown / binding_unresolved，对应到具体 binding）。"
+                + "四层语义严格区分：配置项存在 ≠ 绑定字段存在 ≠ 字段被静态读取 ≠ 运行时生效；parent_prefix/child_binding/child_condition 只表示前缀或子项匹配，不证明叶子键存在；value_reads=0 不等于运行时未使用。"
+                + "静态覆盖不含 SpEL、反射、动态代理、自定义封装读取（Properties/Binder/条件表达式）与框架隐式调用；record 隐式访问器按名称+接收者类型推断为 inferred。"
+                + "direction=callees 列出读取点下游可达方法，entry_point.kind=config_reader 表示链路起点是配置读取方法本身（非注解行为入口）。只读、不改索引 schema。",
+            traceConfigChainParams));
+
         // 27. complexity_report（复杂度分析）
         Map<String, Object> complexityParams = new LinkedHashMap<>();
         complexityParams.put("class_name", Map.of("type", "string", "description", "类名或限定名（如 UserService）"));
@@ -968,6 +989,7 @@ public class McpServer {
                 case "find_conditional_beans" -> callFindConditionalBeans(callArgs);
                 case "trace_config_key" -> callTraceConfigKey(callArgs);
                 case "audit_config_tree" -> callAuditConfigTree(callArgs);
+                case "trace_config_chain" -> callTraceConfigChain(callArgs);
                 case "complexity_report" -> callComplexityReport(callArgs);
                 case "detect_dead_code" -> callDetectDeadCode(callArgs);
                 case "find_circular_deps" -> callFindCircularDeps(callArgs);
@@ -4980,10 +5002,13 @@ public class McpServer {
             beans));
 
         Map<String, Object> cfg = new LinkedHashMap<>();
-        fpPut(cfg, "mode", "string", "trace（默认，按配置键追踪 YAML→@ConfigurationProperties→读取点）| bindings（按前缀列绑定）| audit（全量配置审计：未绑定键 + 已绑定但未读字段）", "trace");
-        fpPut(cfg, "key", "string", "trace/bindings 模式：配置键或前缀（映射到 config_key/config_prefix）");
-        fpPut(cfg, "config_key", "string", "trace 模式：完整配置键（如 security.jwt.enabled）");
+        fpPut(cfg, "mode", "string", "trace（默认，按配置键追踪 YAML→@ConfigurationProperties→读取点）| bindings（按前缀列绑定）| audit（全量配置审计：未绑定键 + 已绑定但未读字段）| chain（配置到行为链路：配置项→绑定→静态读取点→调用图→注解行为入口，含 gaps 与条件装配关系）", "trace");
+        fpPut(cfg, "key", "string", "trace/bindings/chain 模式：配置键或前缀（映射到 config_key/config_prefix）");
+        fpPut(cfg, "config_key", "string", "trace/chain 模式：完整配置键（如 security.jwt.enabled）");
         fpPut(cfg, "config_prefix", "string", "bindings 模式：绑定前缀");
+        fpPut(cfg, "direction", "string", "chain 模式：callers（默认，读取点→调用方→行为入口）| callees（读取点调用了什么）| both", "callers");
+        fpPut(cfg, "depth", "integer", "chain 模式：调用图展开深度 0–5（默认 3，超过 5 截到 5）", 3);
+        fpPut(cfg, "summary_only", "boolean", "chain 模式：只返回 answer/counts/verify 等摘要，不展开 chains 明细", false);
         facilityCommonParams(cfg, multiProject, projectParam);
         out.add(createTool("jcode_config",
             "【配置追踪与审计】按配置键追 YAML 值→绑定字段→代码读取点；或按前缀列绑定；或做配置树审计（YAML 存在但无人消费的键、已绑定但 getter/字段没有生产读取的字段）。",
@@ -5079,6 +5104,10 @@ public class McpServer {
             sendFacadeToolResult(id, buildImpactTests(args, refreshOutcome, pendingAutoRefresh, summaryOnly, verbose, offset, queryHash));
             return;
         }
+        if ("jcode_config".equals(toolName) && "chain".equals(mode)) {
+            sendFacadeToolResult(id, buildConfigChain(args, refreshOutcome, pendingAutoRefresh, summaryOnly, verbose, offset, queryHash));
+            return;
+        }
         String underlying;
         String primaryKey;
         switch (toolName) {
@@ -5150,7 +5179,7 @@ public class McpServer {
                         underlying = "find_config_bindings"; primaryKey = "bindings";
                     }
                     case "audit" -> { underlying = "audit_config_tree"; primaryKey = "unbound_config_keys"; }
-                    default -> throw new IllegalArgumentException("jcode_config 不支持的 mode: " + mode + "（trace|bindings|audit）");
+                    default -> throw new IllegalArgumentException("jcode_config 不支持的 mode: " + mode + "（trace|bindings|audit|chain）");
                 }
             }
             case "jcode_audit" -> {
@@ -6576,6 +6605,286 @@ public class McpServer {
         return envelope;
     }
 
+    // ============================================================= C3：trace_config_chain / jcode_config chain
+
+    /**
+     * 底层工具 trace_config_chain：配置项 → 绑定字段 → 静态读取点 → 调用图 → 注解行为入口。
+     * chains 的分页与字节预算由 OutputShaper 按原始 limit 负责（此处返回全量 raw）。
+     */
+    private Map<String, Object> callTraceConfigChain(JsonObject args) throws Exception {
+        String rawKey = firstNonBlank(args, "config_key", "key", "name");
+        if (rawKey == null) throw new IllegalArgumentException("trace_config_chain 需要 config_key（或 key/name）");
+        String direction = "callers";
+        if (args.has("direction") && !args.get("direction").isJsonNull() && args.get("direction").isJsonPrimitive()) {
+            String d = args.get("direction").getAsString().trim().toLowerCase(Locale.ROOT);
+            if (!d.isEmpty()) direction = d;
+        }
+        if (!direction.equals("callers") && !direction.equals("callees") && !direction.equals("both")) {
+            throw new IllegalArgumentException("trace_config_chain 的 direction 仅支持 callers|callees|both（收到 " + direction + "）");
+        }
+        int depth = ConfigBehaviorAnalyzer.DEFAULT_DEPTH;
+        if (args.has("depth") && !args.get("depth").isJsonNull()) depth = args.get("depth").getAsInt();
+        if (depth < 0) throw new IllegalArgumentException("trace_config_chain 的 depth 需在 0–5（收到 " + depth + "）");
+        if (depth > ConfigBehaviorAnalyzer.MAX_DEPTH) depth = ConfigBehaviorAnalyzer.MAX_DEPTH;
+        ProjectContext ctx = resolveProject(args);
+        ConfigBehaviorAnalyzer.Result res = ConfigBehaviorAnalyzer.analyze(ctx.storage(), rawKey, direction, depth);
+        return ConfigBehaviorAnalyzer.toRawMap(res);
+    }
+
+    /**
+     * core 档 jcode_config(mode:"chain")：answer-first 信封（answer/evidence/verify/next/index/counts/report + 明细），
+     * summary_only 时不展开 chains/evidence/report；分页与字节预算沿用 OutputShaper 对 trace_config_chain 的底层整形。
+     */
+    private Map<String, Object> buildConfigChain(JsonObject args, AutoRefreshOutcome refreshOutcome, boolean pendingAutoRefresh,
+                                                 boolean summaryOnly, boolean verbose, int offset, String queryHash) throws Exception {
+        String rawKey = firstNonBlank(args, "config_key", "key", "name");
+        if (rawKey == null) throw new IllegalArgumentException("jcode_config chain 需要 config_key（或 key/name）");
+        String direction = "callers";
+        if (args.has("direction") && !args.get("direction").isJsonNull() && args.get("direction").isJsonPrimitive()) {
+            String d = args.get("direction").getAsString().trim().toLowerCase(Locale.ROOT);
+            if (!d.isEmpty()) direction = d;
+        }
+        if (!direction.equals("callers") && !direction.equals("callees") && !direction.equals("both")) {
+            throw new IllegalArgumentException("jcode_config chain 的 direction 仅支持 callers|callees|both（收到 " + direction + "）");
+        }
+        int depth = ConfigBehaviorAnalyzer.DEFAULT_DEPTH;
+        if (args.has("depth") && !args.get("depth").isJsonNull()) depth = args.get("depth").getAsInt();
+        if (depth < 0) throw new IllegalArgumentException("jcode_config chain 的 depth 需在 0–5（收到 " + depth + "）");
+        if (depth > ConfigBehaviorAnalyzer.MAX_DEPTH) depth = ConfigBehaviorAnalyzer.MAX_DEPTH;
+        int limit = ConfigBehaviorAnalyzer.DEFAULT_LIMIT;
+        if (args.has("limit") && !args.get("limit").isJsonNull()) limit = args.get("limit").getAsInt();
+        if (limit < 1) throw new IllegalArgumentException("参数无效: limit 必须是正整数");
+        if (limit > ConfigBehaviorAnalyzer.MAX_LIMIT) limit = ConfigBehaviorAnalyzer.MAX_LIMIT;
+        if (offset < 0) offset = 0;
+
+        Map<String, Object> indexStamp = facadeIndexStamp(args, pendingAutoRefresh, refreshOutcome);
+        boolean indexFresh = Boolean.TRUE.equals(indexStamp.get("fresh"));
+        Map<String, Object> indexNotice = facadeIndexNotice(args, pendingAutoRefresh, refreshOutcome);
+
+        ProjectContext ctx = resolveProject(args);
+        ConfigBehaviorAnalyzer.Result res = ConfigBehaviorAnalyzer.analyze(ctx.storage(), rawKey, direction, depth);
+
+        JsonObject shapeArgs = new JsonObject();
+        shapeArgs.addProperty("offset", offset);
+        shapeArgs.addProperty("limit", limit);
+        shapeArgs.addProperty("detail", verbose ? "full" : "compact");
+        if (args.has("fields") && !args.get("fields").isJsonNull()) shapeArgs.add("fields", args.get("fields"));
+        int budget = Math.min(config.getMaxResultBytes(), verbose ? config.getMaxResultBytes() : 12288);
+        if (args.has("max_result_bytes") && !args.get("max_result_bytes").isJsonNull()) {
+            int requested = args.get("max_result_bytes").getAsInt();
+            if (requested >= 1024) budget = Math.min(requested, config.getMaxResultBytes());
+        }
+        if (budget < 1024) budget = 1024;
+        shapeArgs.addProperty("max_result_bytes", budget);
+
+        Map<String, Object> shaped = OutputShaper.shape("trace_config_chain", ConfigBehaviorAnalyzer.toRawMap(res), shapeArgs, config.getMaxResultBytes());
+
+        int total = res.chains.size();
+        int returned = shaped.get("returned") instanceof Number n ? n.intValue() : 0;
+        boolean hasMore = Boolean.TRUE.equals(shaped.get("has_more"));
+        int nextOffset = shaped.get("next_offset") instanceof Number n ? n.intValue() : -1;
+        String stopReason = shaped.get("stop_reason") instanceof String s ? s : null;
+        int maxTake = Math.min(limit, Math.max(0, total - offset));
+        boolean byteTrimmed = returned < maxTake;
+        boolean truncated = byteTrimmed || hasMore || res.chainsTruncated || res.depthLimited || res.nodeBudgetHit;
+        String truncatedReason;
+        if (byteTrimmed) truncatedReason = "byte_budget";
+        else if (hasMore) truncatedReason = "limit";
+        else if (res.chainsTruncated) truncatedReason = "chains_truncated";
+        else if (res.nodeBudgetHit) truncatedReason = "node_budget";
+        else if (res.depthLimited) truncatedReason = "depth_limit";
+        else truncatedReason = "";
+
+        List<?> page = shaped.get("chains") instanceof List<?> l ? l : List.of();
+        boolean hasMorePages = offset + returned < total;
+
+        // ---- evidence：本页 chains 的读取点证据（最多 5 条）----
+        List<Map<String, Object>> evidenceAll = new ArrayList<>();
+        Set<String> evKeys = new LinkedHashSet<>();
+        for (Object o : page) {
+            if (!(o instanceof Map<?, ?> cm)) continue;
+            Object stepsObj = cm.get("steps");
+            if (!(stepsObj instanceof List<?> steps) || steps.isEmpty() || !(steps.get(0) instanceof Map<?, ?> step)) continue;
+            Object f = step.get("file");
+            Object ln = step.get("line");
+            Object rd = cm.get("reader");
+            String method = rd instanceof Map<?, ?> rm && rm.get("method") instanceof String ms ? ms : "";
+            String evKey = (f == null ? "" : String.valueOf(f)) + ":" + (ln == null ? "" : String.valueOf(ln)) + ":" + method;
+            if (!evKeys.add(evKey)) continue;
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("file", f == null ? JsonNull.INSTANCE : f);
+            item.put("line", ln instanceof Number n ? n.intValue() : 0);
+            item.put("symbol", method);
+            item.put("kind", "config_chain");
+            StringBuilder note = new StringBuilder();
+            if (cm.get("binding_ref") != null) note.append("binding_ref=").append(cm.get("binding_ref")).append(" · ");
+            note.append("direction ").append(res.direction).append(" · depth ").append(cm.get("depth") == null ? res.depth : cm.get("depth"));
+            if (cm.get("confidence") != null) note.append(" · ").append(cm.get("confidence"));
+            if (cm.get("entry_point") instanceof Map<?, ?> ep) {
+                note.append(" · entry ").append(String.valueOf(ep.get("kind")));
+                Object det = ep.get("detail");
+                if (det != null && !String.valueOf(det).isBlank()) note.append(" ").append(det);
+            }
+            item.put("note", note.toString());
+            evidenceAll.add(item);
+        }
+        int evidenceTotal = evidenceAll.size();
+        List<Map<String, Object>> evidence = evidenceTotal > 5 ? new ArrayList<>(evidenceAll.subList(0, 5)) : evidenceAll;
+
+        // ---- verify：最多 2 条，能复现的证据优先于结论 ----
+        List<String> verify = new ArrayList<>();
+        String grepKey = null;
+        if (!res.entries.isEmpty() && res.entries.get(0).get("key") instanceof String k1 && !k1.isBlank()) grepKey = k1;
+        else if (!res.bindings.isEmpty() && res.bindings.get(0).get("config_key") instanceof String k2 && !k2.isBlank()) grepKey = k2;
+        else grepKey = res.rawKey;
+        if (grepKey != null && !grepKey.isBlank()) {
+            verify.add("git grep -n -F '" + grepKey.replace("'", "'\\''") + "'");
+        }
+        Object readFile = null;
+        Object readLine = null;
+        if (!evidence.isEmpty()) {
+            readFile = evidence.get(0).get("file");
+            readLine = evidence.get(0).get("line");
+        } else {
+            for (Object o : res.bindings) {
+                if (o instanceof Map<?, ?> bm && bm.get("file") instanceof String bf && !bf.isBlank()
+                    && bm.get("line") instanceof Number bl && bl.intValue() > 0) {
+                    readFile = bf;
+                    readLine = bl;
+                    break;
+                }
+            }
+        }
+        if (readFile instanceof String rf && !rf.isBlank() && readLine instanceof Number rn && rn.intValue() > 0) {
+            verify.add("read " + rf + ":" + rn.intValue());
+        }
+        if (verify.size() > 2) verify = new ArrayList<>(verify.subList(0, 2));
+
+        // ---- counts / report ----
+        Map<String, Object> counts = new LinkedHashMap<>();
+        counts.put("total", total);
+        counts.put("returned", summaryOnly ? 0 : returned);
+        counts.put("has_more", hasMore);
+        counts.put("chains_total", total);
+        counts.put("chains_listed", res.chains.size());
+        counts.put("chains_discovered", res.chainsDiscovered);
+        counts.put("chains_truncated", res.chainsTruncated);
+        counts.put("chains_returned", summaryOnly ? 0 : returned);
+        counts.put("direction", res.direction);
+        counts.put("depth", res.depth);
+        counts.put("config_entries_total", res.entries.size());
+        counts.put("bindings_total", res.bindingsTotal);
+        counts.put("bindings_listed", res.bindings.size());
+        counts.put("bindings_with_readers", res.bindingsWithReaders);
+        counts.put("bindings_without_readers", res.bindingsWithoutReaders);
+        counts.put("value_reads", res.valueReads);
+        counts.put("getter_refs", res.getterRefs);
+        counts.put("field_reads", res.fieldReads);
+        counts.put("environment_reads", res.environmentReads);
+        counts.put("gaps_total", res.gaps.size());
+        counts.put("conditional_usages_total", res.conditionalUsages.size());
+        counts.put("depth_limited", res.depthLimited);
+        counts.put("node_budget", ImpactPathsAnalyzer.MAX_NODES);
+        counts.put("node_budget_hit", res.nodeBudgetHit);
+
+        Map<String, Object> report = new LinkedHashMap<>();
+        report.put("offset", offset);
+        report.put("limit", limit);
+        report.put("returned", returned);
+        report.put("total", total);
+        report.put("has_more", hasMore);
+        report.put("next_offset", hasMore ? nextOffset : JsonNull.INSTANCE);
+        report.put("stop_reason", stopReason == null ? JsonNull.INSTANCE : stopReason);
+        report.put("truncated_reason", truncatedReason);
+        report.putAll(counts);
+        report.put("coverage", ConfigBehaviorAnalyzer.COVERAGE);
+
+        // ---- answer ----
+        StringBuilder answer = new StringBuilder();
+        answer.append("jcode_config chain（").append(res.direction).append("，depth=").append(res.depth).append("）：配置键 ")
+            .append(res.rawKey).append("（规范化 ").append(res.normalizedKey).append("）命中配置项 ")
+            .append(res.entries.size()).append(" 条、绑定 ").append(res.bindingsTotal).append(" 条（静态读取点 ")
+            .append(res.valueReads).append(" 个：getter 调用 ").append(res.getterRefs).append("、字段直读 ")
+            .append(res.fieldReads).append("、Environment 读取 ").append(res.environmentReads).append("）");
+        if (res.bindingsTotal == 0 && res.entries.isEmpty()) {
+            answer.append("。配置项与绑定均未命中。空结果不是「未使用」的证明：请核对键名/前缀与大小写、索引是否 fresh（旧索引可能尚未绑定），以及是否由 @ConfigurationPropertiesScan、第三方自动配置或自定义 Binder 消费；可按 gaps 与 verify 复核。");
+        } else if (res.bindingsTotal == 0) {
+            answer.append("。未匹配到任何 @ConfigurationProperties / @Value / Environment 静态绑定字段（仅有配置项条目，实际消费方不在 jcode_api 覆盖内）。该键可能未被静态消费、被共享前缀处理、或经自定义 Binder / 自动配置 / 占位符转发消费；不能据此判定为未使用，可查 audit_config_tree 或人工复核。");
+        } else {
+            if (res.valueReads == 0) {
+                answer.append("。未找到静态读取点（value_reads=0）；0 不等于运行时未使用，见 gaps.no_static_reader 与各 binding 的 note。");
+            } else {
+                answer.append("。去重后强关联链路 ").append(res.chainsDiscovered).append(" 条");
+                if (res.chainsTruncated) {
+                    answer.append("（超过上限 ").append(ConfigBehaviorAnalyzer.MAX_CHAINS).append("，仅保留前 ").append(res.chains.size()).append(" 条参与分页；counts.chains_truncated=true）");
+                }
+                if (summaryOnly) {
+                    answer.append("；摘要模式不返回 chains 明细（counts.returned=0），去掉 summary_only 后用同一参数或 next.cursor 展开。");
+                } else {
+                    answer.append("；本页返回 ").append(returned).append(" 条");
+                    if (total > 0 && offset >= total) {
+                        answer.append("（offset 已超出 chains 总数，本页为空；请去掉 cursor 重新查询）");
+                    }
+                    answer.append("。");
+                }
+            }
+            answer.append(" gaps ").append(res.gaps.size()).append(" 条；conditional_usages ").append(res.conditionalUsages.size())
+                .append(" 条（@ConditionalOnProperty 字面量关系，inferred，静态不能确认是否生效）。");
+        }
+        if (!indexFresh) {
+            answer.append(" 索引非 fresh：结果可能过期，请先等待刷新。").append(facadeStaleAdvice(indexStamp));
+        }
+        if (truncated && !summaryOnly) {
+            answer.append(" 结果有截断（").append(truncatedReason).append("）：chains 只是部分链路，请缩小 config_key 范围、降低 depth、去掉 fields 或增大 max_result_bytes/limit，并用 next.cursor 续取。");
+        } else if (res.bindingsTotal > 0 && res.valueReads > 0 && !truncated) {
+            answer.append(" 静态链路只到注解行为入口：配置项存在、绑定存在、字段被静态读取、运行时生效是不同层次，请按 gaps/verify 复核。");
+        }
+        if (!"callers".equals(res.direction)) {
+            answer.append(" callees 方向的 entry_point.kind=config_reader 表示链路起点是配置读取方法本身（非注解行为入口）。");
+        }
+
+        // ---- envelope ----
+        Map<String, Object> envelope = new LinkedHashMap<>();
+        if (verbose && !summaryOnly) envelope.putAll(shaped);
+        envelope.put("answer", answer.toString());
+        if (!summaryOnly) {
+            envelope.put("evidence", evidence);
+            if (evidenceTotal > evidence.size()) {
+                envelope.put("evidence_truncated", true);
+                envelope.put("evidence_total", evidenceTotal);
+                envelope.put("evidence_omitted", evidenceTotal - evidence.size());
+                envelope.put("evidence_note", "仅展示本页前 5 条配置读取点证据；完整链路见 chains[].steps，可用 next.cursor 翻页。");
+            } else if (evidence.isEmpty()) {
+                envelope.put("evidence_note", "本页没有可引用的配置读取点证据（可能没有静态读取点或本页为空）；这不代表配置未被使用，请结合 bindings/gaps/verify。");
+            }
+        }
+        envelope.put("counts", counts);
+        if (!summaryOnly) {
+            envelope.put("chains", shaped.get("chains"));
+            envelope.put("config_entries", shaped.get("config_entries"));
+            envelope.put("bindings", shaped.get("bindings"));
+            envelope.put("conditional_usages", shaped.get("conditional_usages"));
+            envelope.put("gaps", shaped.get("gaps"));
+            envelope.put("coverage", shaped.get("coverage"));
+            if (shaped.containsKey("notes")) envelope.put("notes", shaped.get("notes"));
+        }
+        envelope.put("verify", verify);
+        // 摘要调用不消耗游标：next 指向当前 offset；明细调用才推进到 nextOffset
+        int cursorOffset = summaryOnly ? offset : nextOffset;
+        envelope.put("next", hasMore ? Map.of("cursor", encodeFacadeCursor("jcode_config", cursorOffset, queryHash)) : JsonNull.INSTANCE);
+        envelope.put("index", indexStamp);
+        if (indexNotice != null) envelope.put("index_notice", indexNotice);
+        envelope.put("truncated", truncated);
+        envelope.put("truncated_reason", truncatedReason);
+        if (summaryOnly) {
+            envelope.put("expanded", false);
+            envelope.put("detail_omitted", true);
+        } else {
+            envelope.put("report", report);
+        }
+        return envelope;
+    }
+
     private static List<Map<String, Object>> edgeMaps(List<ImpactPathsAnalyzer.Edge> edges) {
         List<Map<String, Object>> out = new ArrayList<>();
         for (ImpactPathsAnalyzer.Edge e : edges) {
@@ -6679,6 +6988,7 @@ public class McpServer {
             case "trace_config_key" -> callTraceConfigKey(a);
             case "find_config_bindings" -> callFindConfigBindings(a);
             case "audit_config_tree" -> callAuditConfigTree(a);
+            case "trace_config_chain" -> callTraceConfigChain(a);
             case "detect_dead_code" -> callDetectDeadCode(a);
             default -> throw new IllegalArgumentException("core facade 未支持的底层工具: " + name);
         };

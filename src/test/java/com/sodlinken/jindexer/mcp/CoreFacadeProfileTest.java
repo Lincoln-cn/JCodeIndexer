@@ -361,8 +361,9 @@ class CoreFacadeProfileTest {
         server.shutdown();
         server = startServer("full");
         List<String> names = toolNames();
-        // 单项目 full 档 32 个；多项目会额外注册 list_projects/search_all_projects（共 34）
-        assertEquals(32, names.size(), "单项目 full 档工具数应保持 32: " + names);
+        // 单项目 full 档 33 个（3.9.0 C3 新增 trace_config_chain）；多项目会额外注册 list_projects/search_all_projects（共 35）
+        assertEquals(33, names.size(), "单项目 full 档工具数应为 33（含 trace_config_chain）: " + names);
+        assertTrue(names.contains("trace_config_chain"));
         assertTrue(names.contains("detect_dead_code"));
         assertTrue(names.contains("find_references"));
         assertFalse(names.contains("jcode_impact"));

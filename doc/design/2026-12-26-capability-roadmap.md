@@ -1,6 +1,6 @@
 # JCodeIndex 能力路线图（2026-12-26 使用方能力交接）
 
-> 状态：**计划与建议，不构成交付承诺**。优先级仅表示相对顺序；版本号是提议节奏，最终以维护者确认为准。截至 2026-12-28，JCodeIndex 核心 **3.8.2** 已交付 C1（传递影响与调用链，3.7.0）与 C2（最小测试选择，3.8.0；3.8.1 为 C2 的补丁修复，#38–#42；3.8.2 为稳定性修复，#43–#46）；其余 C3–C12 仍为计划中或探索中。
+> 状态：**计划与建议，不构成交付承诺**。优先级仅表示相对顺序；版本号是提议节奏，最终以维护者确认为准。截至 2026-12-30，JCodeIndex 核心 **3.9.0** 已交付 C1（传递影响与调用链，3.7.0）、C2（最小测试选择，3.8.0；3.8.1 为 C2 的补丁修复，#38–#42；3.8.2 为稳定性修复，#43–#46）与 C3（配置到行为链路，3.9.0，#19）；其余 C4–C12 仍为计划中或探索中。
 >
 > 来源：[使用方能力交接（2026-12-26）](https://github.com/Lincoln-cn/JCodeIndexer/issues/32)，基于对 `model-router` 的实测。各能力的正式讨论与验收以对应 issue 为准。
 
@@ -10,17 +10,18 @@
 
 方向结论：JCodeIndex 定位为 **JVM 结构化代码索引与影响分析引擎**（Java / Kotlin / Scala），并对 Java/Spring 提供语义级结构知识：HTTP 路由到 handler、Bean 装配、配置绑定；所有结论以 `file:line` 证据、显式置信度与静态分析边界呈现。不是通用语义搜索 / 知识图谱问答 / 运行期证明，也不以“完整调用图”为承诺能力。
 
-## 2. 当前基线（3.8.2）
+## 2. 当前基线（3.9.0）
 
 - 6 个 core facade：`jcode_index`（索引状态与刷新）、`jcode_impact`（影响分析）、`jcode_routes`（HTTP 路由到 handler）、`jcode_beans`（Bean 装配与依赖）、`jcode_config`（配置绑定与追踪）、`jcode_audit`（死代码与接线审计）。详见 [MCP 工具契约](../reference/mcp-tools.md)。
 - 默认 `brief` 信封：`answer`、`evidence`（`file:line`）、`next`（`cursor` 或 `null`）、`index`（`state`/`commit`）、`truncated`、`counts`/`report` 等；`summary_only` 只返回摘要与 `verify`。
-- `jcode_config` 三类匹配：`exact` / `parent_prefix` / `child_binding`；`value_reads=0` 仅指可静态解析的 `@Value` 读取点。
+- `jcode_config` 三类匹配：`exact` / `parent_prefix` / `child_binding`；`value_reads=0` 仅指可静态解析的 `@Value` 读取点。3.9.0 起新增 `mode:"chain"`（配置到行为链路，见下）。
 - `jcode_audit` 带 `reason_code`、`reason_label`、`review_priority`、`review_bucket`、`confidence_reason` 与 `min_confidence`/`reason` 过滤。
 - 静态分析边界：本地 SQLite；索引基于快照 commit；零结果区分“静态确定没有 / 覆盖不足 / 索引过期”；死代码与读写不对称是待核实候选，不替代测试。
 - 3.7.0（C1）：`jcode_impact mode="paths"` 提供有界多跳调用链，带边类型/置信度/证据、入口归类、环与截断报告；不启用符号求解器，参数/局部变量接收者不做类型解析。契约见 [MCP 工具契约](../reference/mcp-tools.md)。
 - 3.8.0（C2）：`jcode_impact mode="tests"` 原地升级为最小测试选择：沿与 `paths` 相同的有界调用图倒向给出强关联 Java JUnit 4/5 测试方法（`tests[]` 带 `selector`、`bucket`、`confidence`、`depth`、`covers[]` 及逐跳 `edges[]`），`name_only` 路径与 `name_pattern` 只进 `weak_candidates[]`，建议命令只建议不执行；输入支持 `name`、`files[]` 或 `base`/`head` 的 git diff 行级定位。**破坏性变更**：旧 `tests` 参数（`class_name`/`symbol_name`/`interface_name`/`method_name`/`symbol_id`/`direction`）明确报错，`related_tests` 字段移除（`find_related_tests` 仍在 full 档底层保留）。
 - 3.8.1（C2 补丁，2026-12-26）：修复 #38–#42——`tests`/`paths` 的 `next` 改为 `{"cursor"}` 对象；`summary_only` 文案不再指向未返回的 `report`/`suggested_commands`；`counts`/`report` 增加 `changes_analyzed` 并区分命中数与实际分析数；生命周期方法改动映射到归属类（含 `@Nested` 与子类）的 `@Test` 强关联（`edges[].kind:"lifecycle"`）；`@Nested` 测试使用 JVM 二进制名 `Outer$Inner` 且嵌套类可解析外层字段（索引格式 5，旧索引需完整重建一次）。
 - 3.8.2（稳定性修复，2026-12-28）：修复 #43–#46——`/v1/overview`、`/v1/status` 只读查询有界等待（默认 3 s，超时 503 `control_timeout`），索引写入中 `/v1/overview` 对写入中项目返回内存降级快照（`degraded:true`、`state:"stale"`、`detection:"indexing"`）；索引记录 `snapshot_kind`（`full`/`refresh_incremental`/`watcher_incremental`），`negative_claim_safe` 收紧为 fresh + 未刷新 + AST 完整 + 来源可核对（git `last_indexed_commit == head_commit`，非 git 有 `snapshot_kind`）；core 档自动刷新在预算内等待任何 `incremental` 任务（不再受 8 个变更文件限制），`index`/`index_notice` 暴露 `waited_ms`、`stale_reason`、`refresh_blocked_reason`、`next_retry_after_ms`；工具参数错误返回 JSON-RPC `-32602 Invalid params`（`PROJECT_REQUIRED` 附 `error.data.available_projects`）。详见 [CHANGELOG 3.8.2](../../CHANGELOG.md)。
+- 3.9.0（C3，2026-12-30）：`jcode_config mode="chain"`（及 full 档 `trace_config_chain`）沿“配置项 → 绑定字段 → 静态读取点 → 有界调用图 → 注解行为入口（HTTP/调度/事件/MQ）”输出强关联链路与逐步证据，区分配置项存在、绑定存在、字段被静态读取、运行时生效四层；`callees` 方向的 `entry_point.kind:"config_reader"` 只是配置读取方法本身（非注解入口）；`@ConditionalOnProperty` 字面量关系以 `inferred` 单列 `conditional_usages[]`，不判定运行时是否生效；无链路/无入口/歧义/绑定未解析分别进 `gaps[]`。索引格式与 schema 不变。详见 [CHANGELOG 3.9.0](../../CHANGELOG.md)。
 
 ## 3. 能力建议总表（C1–C12）
 
@@ -28,7 +29,7 @@
 | --- | --- | --- | --- | --- | --- |
 | C1 | 传递影响与调用链（Transitive Impact & Call Chains） | P0 | Implemented（3.7.0） | 3.7.0 已交付 | [#17](https://github.com/Lincoln-cn/JCodeIndexer/issues/17) |
 | C2 | 最小测试选择（Impacted Test Selection） | P0 | Implemented（3.8.0） | 3.8.0 已交付 | [#18](https://github.com/Lincoln-cn/JCodeIndexer/issues/18) |
-| C3 | 配置到行为链路（Config-to-Behavior Trace） | P0 | Planned | 3.9.0 | [#19](https://github.com/Lincoln-cn/JCodeIndexer/issues/19) |
+| C3 | 配置到行为链路（Config-to-Behavior Trace） | P0 | Implemented（3.9.0） | 3.9.0 已交付 | [#19](https://github.com/Lincoln-cn/JCodeIndexer/issues/19) |
 | C4 | 变更风险摘要（Change Risk Summary） | P0 | Planned | 3.10.0（聚合 C1–C3） | [#20](https://github.com/Lincoln-cn/JCodeIndexer/issues/20) |
 | C5 | 跨层契约图（Cross-Layer Contract Map） | P1 | Planned | P1 排期 | [#21](https://github.com/Lincoln-cn/JCodeIndexer/issues/21) |
 | C6 | 一致性守卫（Consistency Guards） | P1 | Planned | P1 排期 | [#22](https://github.com/Lincoln-cn/JCodeIndexer/issues/22) |
@@ -53,7 +54,7 @@
 | 3.8.0（已交付） | C2 最小测试选择 | `jcode_impact mode="tests"`：沿与 `paths` 相同的有界调用图倒向给出 Java JUnit 测试方法级强关联集，带覆盖路径/置信度/证据；`name_only` 与 `name_pattern` 只进弱候选，建议命令只建议不执行 |
 | 3.8.1（已交付） | C2 补丁修复 | 修复 #38–#42：`tests`/`paths` 的 `next` 统一为 `{"cursor"}` 对象、`summary_only` 文案、`changes_analyzed`、生命周期方法强覆盖、`@Nested` 二进制名与外层字段解析（索引格式 5） |
 | 3.8.2（已交付） | 稳定性修复 | 修复 #43–#46：控制面只读超时与 overview 降级快照、索引快照来源 `snapshot_kind`/`commit_verified` 与 `negative_claim_safe` 收紧、增量刷新等待与 stale 重试提示、参数错误 -32602 |
-| 3.9.0 | C3 配置到行为链路 | 基于现有 trace 给出“配置项 → 绑定字段 → 读取点 → Bean → 入口路由”链路 |
+| 3.9.0（已交付） | C3 配置到行为链路 | `jcode_config mode="chain"`（full 档 `trace_config_chain`）：配置项 → 绑定字段 → 静态读取点（getter/字段直读/Environment）→ 有界调用图 → 注解行为入口；附 `gaps[]` 与 `@ConditionalOnProperty` 条件关系（inferred），四层语义严格区分 |
 | 3.10.0 | C4 变更风险摘要 | 聚合 C1–C3，输出结构化变更风险摘要与建议关注测试 |
 | 3.11.0+ | P1：C5 / C6 / C7 / C8 | 跨层契约图、一致性守卫、语义/混合检索、跨语言/跨文件类型覆盖；C10、C11 可并行 |
 | 更远 | C9 / C12 探索项 | 运行时数据融合、受限图查询与路径解释，先做小实验 |
@@ -90,11 +91,13 @@
 > 补丁记录（3.8.1，2026-12-26）：修复 #38–#42（`next` 形状、`summary_only` 文案、`changes_analyzed` 截断计数、生命周期方法覆盖、`@Nested` 二进制名与外层字段解析）；`ImpactTestsFacadeTest` 增至 7 个用例，全量 772 个测试通过；索引格式由 4 升为 5（嵌套类型改用 JVM 二进制名，旧索引需完整重建一次）。详见 [CHANGELOG 3.8.1](../../CHANGELOG.md)。
 > 稳定性修复记录（3.8.2，2026-12-28）：修复 #43–#46（控制面只读有界超时与 overview 写入期降级快照、快照来源与 `negative_claim_safe` 收紧、增量等待不再限 8 个变更文件并给出 stale 原因与重试时机、参数错误改 -32602）；`AutoRefreshMcpTest` 18 个用例、`McpProjectRequiredTest` 5 个用例，全量 778 个测试通过。详见 [CHANGELOG 3.8.2](../../CHANGELOG.md)。
 
-### C3 配置到行为链路（P0，3.9.0）
+### C3 配置到行为链路（P0，3.9.0，已实现）
 
 - 问题：`jcode_config` 已能给配置项与绑定字段，但“配置改了到底影响哪个 Bean、哪个入口”仍需手工拼装。
 - 最小形态：以配置项为起点，把配置项 → 绑定字段 → 静态读取点 → 承载 Bean → 入口路由（HTTP/MQ/调度）按置信度分层串联，支持方向/深度限制；不把绑定当“已生效行为”，`value_reads=0` 只限定可静态解析 `@Value` 的范围。
 - 验收要点：fixture 覆盖完整链路并给每跳证据；区分 exact/parent_prefix/child_binding；缺失/动态环节显式标注；先复核并修复 R1–R3（若当前版本仍未修）。
+
+> 交付记录（3.9.0，2026-12-30）：`analysis/ConfigBehaviorAnalyzer`、`mcp/ConfigChainFacadeTest`（12 个用例）与 `McpServer` 的 `jcode_config mode="chain"` / full 档 `trace_config_chain` 已实现；`CoreFacadeProfileTest` 同步 full 档工具数断言（32 → 33）；全量 **793** 个测试通过。入口以 `config_key` 为起点（`direction`=`callers`（默认）/`callees`/`both`，`depth` 默认 3、上限 5），不改变既有 `trace`/`bindings`/`audit` 输出与索引 schema（索引格式 5 不变）。`callers` 方向只归到注解行为入口（`http_route`/`scheduled`/`event_listener`/`messaging_listener`，不含 `test`）；`callees` 方向的 `entry_point.kind:"config_reader"` 只是配置读取方法本身；`@ConditionalOnProperty` 字面量关系列在 `conditional_usages[]`（`confidence:"inferred"`，未给假设配置时 `evaluation:"unknown"`，不判定运行时是否生效）。字段直读按 AST 字段访问统计（无法区分读写）并排除配置类 setter/构造器赋值与 getter 方法；record 隐式访问器按名称与接收者类型推断为 `inferred`。详见 [MCP 工具契约](../reference/mcp-tools.md) 与 [CHANGELOG 3.9.0](../../CHANGELOG.md)。
 
 ### C4 变更风险摘要（P0，3.10.0，聚合 C1–C3）
 
@@ -184,7 +187,7 @@
 
 ## 9. 待确认事项
 
-- 已决：3.7.0 只做 C1（未附带 C12）；R1–R3 已在 3.6/3.6.1 修复并关闭。3.8.0 只做 C2：`mode:"tests"` 原地升级、不保留 `related_tests` 旧字段；`name_only` 与 `name_pattern` 属弱候选不进 `tests[]`；只在 Java 方法上识别 JUnit 4/5；只做基于 C1 调用图的测试选择，不推断路由/配置/Bean 语义关联；`class_name` 等旧测试参数直接报错（新契约只用 `name`）。
+- 已决：3.7.0 只做 C1（未附带 C12）；R1–R3 已在 3.6/3.6.1 修复并关闭。3.8.0 只做 C2：`mode:"tests"` 原地升级、不保留 `related_tests` 旧字段；`name_only` 与 `name_pattern` 属弱候选不进 `tests[]`；只在 Java 方法上识别 JUnit 4/5；只做基于 C1 调用图的测试选择，不推断路由/配置/Bean 语义关联；`class_name` 等旧测试参数直接报错（新契约只用 `name`）。3.9.0 只做 C3：新增 `jcode_config mode:"chain"`（不改既有模式输出），入口以 `config_key` 为起点（`callers` 默认 / `callees` / `both`），`callers` 只归到注解行为入口（不含测试），`callees` 的 `config_reader` 不是注解入口；`@ConditionalOnProperty` 关系不判运行时生效；不修改索引 schema，不扩展到 C4 聚合。
 - C7 的模型与依赖选型（本地 embedding 模型、BM25 库）；C5 先支持哪类前端项目；C8 先接哪种文件类型（TS？Vue？SQL？）。
 - “整图导出/可视化”是否需要单独立一个探索 spike，还是本轮不做？
 
