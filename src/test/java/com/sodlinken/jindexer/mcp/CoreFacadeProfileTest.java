@@ -516,6 +516,10 @@ class CoreFacadeProfileTest {
         JsonObject binding = r.getAsJsonArray("evidence").get(0).getAsJsonObject();
         assertEquals("parent_prefix", binding.get("match_type").getAsString(), binding.toString());
         assertTrue(binding.get("note").getAsString().contains("未证明该子键存在"), binding.toString());
+        assertTrue(answer.contains("不表示该子键已配置、已绑定或已读取"), answer);
+        JsonObject byMatch = summary.getAsJsonObject("bindings_by_match");
+        assertEquals(1, byMatch.get("parent_prefix").getAsInt(), byMatch.toString());
+        assertEquals(0, byMatch.has("exact") ? byMatch.get("exact").getAsInt() : 0, byMatch.toString());
     }
 
     @Test
@@ -543,6 +547,28 @@ class CoreFacadeProfileTest {
             "verbose 应包含第三个 YAML 叶子 sync-interval-ms: " + verbose);
         assertTrue(verbose.get("evidence_truncated").getAsBoolean(), verbose.toString());
         assertTrue(verbose.get("evidence_note").getAsString().contains("verbose"), verbose.get("evidence_note").getAsString());
+
+        // R2 回归：brief evidence 的展示上限固定 5 条（不随 limit 放大，避免大 limit 时 token 膨胀），
+        // 但 limit>=6 时 page 本身已取到全部 3+3 条，绝不能静默少给：必须显式披露省略数量并指向 verbose 全量。
+        JsonObject wide = tool("jcode_config", "{\"mode\":\"trace\",\"config_key\":\"demo.routing.tags-header\",\"limit\":10}");
+        JsonObject wSummary = wide.getAsJsonObject("report").getAsJsonObject("summary");
+        assertEquals(3, wSummary.get("config_entries_returned").getAsInt(), wide.toString());
+        assertEquals(3, wSummary.get("bindings_returned").getAsInt(), wide.toString());
+        assertEquals(5, wide.getAsJsonArray("evidence").size(), wide.toString());
+        assertTrue(wide.get("evidence_truncated").getAsBoolean(), wide.toString());
+        assertEquals(6, wide.get("evidence_total").getAsInt(), wide.toString());
+        assertEquals(1, wide.get("evidence_omitted").getAsInt(), wide.toString());
+        assertTrue(wide.get("evidence_note").getAsString().contains("verbose"), wide.get("evidence_note").getAsString());
+        JsonObject wideVerbose = tool("jcode_config", "{\"mode\":\"trace\",\"config_key\":\"demo.routing.tags-header\",\"limit\":10,\"verbose\":true}");
+        assertTrue(wideVerbose.toString().contains("sync-interval-ms"), "verbose 全量列表应含第 6 条 sync-interval-ms: " + wideVerbose);
+
+        // R2 回归：limit=2 时页被截断 → truncated=true 且有继续方式（next.cursor / report.pagination）；不静默少给。
+        JsonObject narrow = tool("jcode_config", "{\"mode\":\"trace\",\"config_key\":\"demo.routing.tags-header\",\"limit\":2}");
+        assertTrue(narrow.get("truncated").getAsBoolean(), narrow.toString());
+        assertTrue(narrow.has("next") && narrow.get("next").isJsonObject(), narrow.toString());
+        JsonObject pgs = narrow.getAsJsonObject("report").getAsJsonObject("pagination");
+        assertTrue(pgs.getAsJsonObject("bindings").get("has_more").getAsBoolean(), narrow.toString());
+        assertTrue(pgs.getAsJsonObject("config_entries").get("has_more").getAsBoolean(), narrow.toString());
     }
 
     @Test
