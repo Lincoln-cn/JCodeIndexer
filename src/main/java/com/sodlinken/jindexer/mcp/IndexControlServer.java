@@ -356,6 +356,9 @@ public class IndexControlServer implements AutoCloseable {
             Map<String, Object> body = new LinkedHashMap<>();
             body.put("error", "control_timeout");
             body.put("timeout_ms", readTimeoutMs);
+            // 插件据此区分“核心活着但暂时繁忙/过载”与真正的控制面不可用；重试间隔建议 500 ms。
+            body.put("retryable", true);
+            body.put("retry_after_ms", 500);
             body.put("message", "控制面只读查询超过 " + readTimeoutMs
                 + " ms 未完成（索引写入期间 SQLite 读锁可能被占用）；请稍后重试。");
             respondJson(exchange, 503, body);

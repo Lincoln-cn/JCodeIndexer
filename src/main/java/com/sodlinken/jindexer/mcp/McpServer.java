@@ -31,8 +31,13 @@ import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * MCP Server：JSON-RPC over stdio 实现
@@ -53,6 +58,14 @@ public class McpServer {
     private final Map<String, ReindexJob> activeJobsByProject = new ConcurrentHashMap<>();
     /** #43：最近一次成功生成的 overview 项目快照（仅内存）。索引写入期间 /v1/overview 降级返回它，不触碰 SQLite。 */
     private final Map<String, Map<String, Object>> lastOverviewSnapshots = new ConcurrentHashMap<>();
+    /**
+     * #43 补丁：/v1/overview 的内部总时间预算（毫秒）。小于控制面 HTTP 只读硬超时，
+     * 让总览在任何单个项目读库/健康度评估被拖慢时仍能按项目隔离降级并返回 200，而不是整包 503。
+     * 0 表示不设内部预算（沿用旧的逐项目同步读取）。
+     */
+    private final long overviewBudgetMs;
+    /** 总览内部预算相对控制面只读硬超时的安全余量（留给 JSON 序列化与 HTTP 写出）。 */
+    private static final long OVERVIEW_TIMEOUT_MARGIN_MS = 250L;
     /** 自动刷新冷却：同一项目两次自动调度尝试的最小间隔（毫秒）。 */
     static final long DEFAULT_AUTO_REFRESH_COOLDOWN_MS = 15_000L;
     /** core 档入口对增量刷新可吸收的默认等待预算（毫秒）。#45 起对任意规模的增量生效，不再按变更文件数限流。 */
@@ -99,10 +112,17 @@ public class McpServer {
     /** 测试用：额外注入 core 档小增量刷新的有限等待预算（毫秒，内部有硬上限）。 */
     McpServer(Config config, long autoRefreshCooldownMs, java.util.function.LongSupplier autoRefreshClock,
               long coreIncrementalWaitMs) {
+        this(config, autoRefreshCooldownMs, autoRefreshClock, coreIncrementalWaitMs, resolveOverviewBudgetMs());
+    }
+
+    /** 测试用：显式注入 /v1/overview 的内部时间预算（毫秒，<=0 表示关闭内部预算）。 */
+    McpServer(Config config, long autoRefreshCooldownMs, java.util.function.LongSupplier autoRefreshClock,
+              long coreIncrementalWaitMs, long overviewBudgetMs) {
         this.config = config;
         this.autoRefreshCooldownMs = autoRefreshCooldownMs;
         this.autoRefreshClock = autoRefreshClock;
         this.coreIncrementalWaitMs = Math.max(0L, Math.min(coreIncrementalWaitMs, MAX_CORE_INCREMENTAL_WAIT_MS));
+        this.overviewBudgetMs = Math.max(0L, overviewBudgetMs);
 
         if (config.isMultiProject()) {
             // 多项目模式：每个项目使用自己的 .jindexer/ 作为数据目录
@@ -4466,6 +4486,9 @@ public class McpServer {
 
     /**
      * 控制面：进程级总览。默认项目 + 每个项目的 index_status 结果（含健康度、最新任务）。
+     * <p>#43 补丁：逐个项目在总预算内独立有界读取；某个项目读库/评估被写锁或慢 git 拖住时，
+     * 只把该项目降级为内存快照（state=stale / fresh=false / negative_claim_safe=false），
+     * 其它项目仍实时读取，整个请求在控制面硬超时前返回 200。</p>
      */
     Map<String, Object> controlOverview() {
         Map<String, Object> out = new LinkedHashMap<>();
@@ -4474,73 +4497,168 @@ public class McpServer {
         out.put("pid", ProcessHandle.current().pid());
         out.put("default_project", defaultProjectName);
         List<Map<String, Object>> list = new ArrayList<>();
-        boolean anyDegraded = false;
-        for (var entry : projects.entrySet()) {
-            String name = entry.getKey();
-            ProjectContext ctx = entry.getValue();
+        Set<String> degradedReasons = new LinkedHashSet<>();
+        List<String> names = new ArrayList<>(projects.keySet());
+        boolean budgeted = overviewBudgetMs > 0;
+        long deadlineNanos = budgeted ? System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(overviewBudgetMs) : 0L;
+        for (int i = 0; i < names.size(); i++) {
+            String name = names.get(i);
+            ProjectContext ctx = projects.get(name);
             Map<String, Object> item = new LinkedHashMap<>();
             if (isProjectIndexing(name, ctx)) {
                 // #43：项目正在写入索引时，overview 只读内存态（最近一次成功快照 + 活动 job），不访问 SQLite。
                 // 否则多个写线程/读线程共用单连接 accessLock，读请求会无界排队，插件 GET /v1/overview 超时。
-                anyDegraded = true;
-                Map<String, Object> snapshot = lastOverviewSnapshots.get(name);
-                if (snapshot != null) item.putAll(snapshot);
-                item.remove("job");
-                item.remove("job_id");
-                item.remove("refresh_status");
-                item.remove("refresh_error");
-                item.put("project", name);
-                item.put("name", name);
-                try {
-                    if (ctx.config() != null && ctx.config().getProjectRoot() != null) {
-                        item.put("root", ctx.config().getProjectRoot().toString());
-                    }
-                } catch (Exception e) {
-                    log.debug("读取项目 '{}' 根路径失败: {}", name, e.getMessage());
-                }
-                item.put("indexing", true);
-                item.put("refreshing", true);
-                // 与 controlStatus/index_status 的语义保持一致：任务 running 时状态是 stale（不是新造的状态词），
-                // detection=indexing 表示原因；degraded=true 说明这是内存快照而非实时数据库读数。
-                item.put("state", "stale");
-                item.put("fresh", false);
-                item.put("detection", "indexing");
-                item.put("degraded", true);
-                item.put("degraded_reason", "indexing");
-                ReindexJob active = activeJobsByProject.get(name);
-                if (active != null) {
-                    item.put("job", active.toMap());
-                }
+                item.putAll(degradedOverviewItem(name, ctx, "indexing"));
+                degradedReasons.add("indexing");
                 list.add(item);
                 continue;
             }
-            try {
-                JsonObject args = new JsonObject();
-                args.addProperty("project", name);
-                item.putAll(callIndexStatus(args));
-            } catch (Exception e) {
+            int remainingProjects = names.size() - i;
+            long sliceNanos = budgeted ? remainingSliceNanos(deadlineNanos, remainingProjects) : -1L;
+            Future<Map<String, Object>> future = null;
+            if (sliceNanos != 0L) {
+                try {
+                    future = executor.submit(() -> {
+                        JsonObject args = new JsonObject();
+                        args.addProperty("project", name);
+                        return callIndexStatus(args);
+                    });
+                } catch (RejectedExecutionException e) {
+                    log.debug("总览提交项目 '{}' 读取任务被拒绝: {}", name, e.getMessage());
+                }
+            }
+            Map<String, Object> full = null;
+            boolean timedOut = future == null;
+            String errorMessage = null;
+            if (future != null) {
+                try {
+                    full = budgeted ? future.get(sliceNanos, TimeUnit.NANOSECONDS) : future.get();
+                } catch (TimeoutException e) {
+                    // 不 cancel(true)：中断既不能打断 ReentrantLock.lock()，也不能可靠取消执行中的 JDBC 读；
+                    // 放弃本次结果即可。工作线程在锁释放后自行结束，且结果不会再写入 lastOverviewSnapshots。
+                    timedOut = true;
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    timedOut = true;
+                } catch (ExecutionException e) {
+                    Throwable cause = e.getCause() == null ? e : e.getCause();
+                    errorMessage = cause.getMessage() == null ? cause.getClass().getSimpleName() : cause.getMessage();
+                }
+            }
+            if (timedOut) {
+                // 项目可能在读取期间才进入索引：此时按 indexing 标注（与 /v1/status 的 detection 语义对齐）；
+                // 否则是实时读取慢于预算（写锁由其它进程持有、健康度评估慢等），按 overview_timeout 标注。
+                String reason = isProjectIndexing(name, ctx) ? "indexing" : "overview_timeout";
+                item.putAll(degradedOverviewItem(name, ctx, reason));
+                degradedReasons.add(reason);
+                list.add(item);
+                continue;
+            }
+            if (errorMessage != null) {
+                // 读取异常：只返回错误项，不用不完整结果覆盖最近一次成功快照（旧行为会把快照清空）。
                 item.put("project", name);
-                item.put("error", e.getMessage());
+                item.put("error", errorMessage);
+                item.put("name", name);
+                putProjectRoot(item, name, ctx);
+                list.add(item);
+                continue;
+            }
+            if (full != null) {
+                item.putAll(full);
             }
             item.put("name", name);
-            try {
-                if (ctx.config() != null && ctx.config().getProjectRoot() != null) {
-                    item.put("root", ctx.config().getProjectRoot().toString());
-                }
-            } catch (Exception e) {
-                log.debug("读取项目 '{}' 根路径失败: {}", name, e.getMessage());
-            }
+            putProjectRoot(item, name, ctx);
             lastOverviewSnapshots.put(name, new LinkedHashMap<>(item));
             list.add(item);
         }
+        boolean anyDegraded = !degradedReasons.isEmpty();
         out.put("degraded", anyDegraded);
         if (anyDegraded) {
-            out.put("degraded_reason", "indexing");
-            out.put("degraded_message", "索引写入进行中：/v1/overview 对写入中的项目返回内存降级快照（不读取 SQLite），不会等待写锁；请轮询到 degraded=false 且项目 state=fresh 后再判定索引状态。");
+            out.put("degraded_reason", degradedReasons.size() == 1 ? degradedReasons.iterator().next() : "mixed");
+            out.put("degraded_reasons", new ArrayList<>(degradedReasons));
+            List<String> parts = new ArrayList<>();
+            if (degradedReasons.contains("indexing")) {
+                parts.add("索引写入进行中：/v1/overview 对写入中的项目返回内存降级快照（不读取 SQLite），不会等待写锁；");
+            }
+            if (degradedReasons.contains("overview_timeout")) {
+                parts.add("部分项目的实时读取超过总览时间预算，已隔离并降级为内存快照（不等待读锁，也不影响其它项目）；");
+            }
+            parts.add("请轮询到 degraded=false 且项目 state=fresh 后再判定索引状态。");
+            out.put("degraded_message", String.join("", parts));
         }
         out.put("projects", list);
         out.put("total", list.size());
         return out;
+    }
+
+    /**
+     * 总览内部预算：默认取控制面只读硬超时减去安全余量，保证在 HTTP 层 3s 超时返回 503 之前先按项目降级返回 200。
+     * 可用 {@code -Djcodeindex.control.overviewBudgetMs=...} 显式覆盖；硬超时不可用（<=0）时不设内部预算。
+     */
+    private static long resolveOverviewBudgetMs() {
+        long explicit = Long.getLong("jcodeindex.control.overviewBudgetMs", -1L);
+        if (explicit > 0L) {
+            return explicit;
+        }
+        long readTimeoutMs = Long.getLong("jcodeindex.control.readTimeoutMs", IndexControlServer.DEFAULT_READ_TIMEOUT_MS);
+        if (readTimeoutMs <= 0L) {
+            return 0L;
+        }
+        long margin = Math.max(1L, Math.min(OVERVIEW_TIMEOUT_MARGIN_MS, readTimeoutMs / 4));
+        return Math.max(1L, readTimeoutMs - margin);
+    }
+
+    /** 把剩余总预算公平分给尚未读取的项目；预算已耗尽返回 0（该项目直接降级）。 */
+    private static long remainingSliceNanos(long deadlineNanos, int remainingProjects) {
+        long remaining = deadlineNanos - System.nanoTime();
+        if (remaining <= 0L || remainingProjects <= 0) {
+            return 0L;
+        }
+        return Math.max(1L, remaining / remainingProjects);
+    }
+
+    /**
+     * 降级项目项：优先复用最近一次成功快照，但绝不沿用 fresh / negative_claim_safe；
+     * 语义与 controlStatus/index_status 对齐：state=stale、fresh=false、degraded=true、detection=原因。
+     */
+    private Map<String, Object> degradedOverviewItem(String name, ProjectContext ctx, String reason) {
+        Map<String, Object> item = new LinkedHashMap<>();
+        Map<String, Object> snapshot = lastOverviewSnapshots.get(name);
+        if (snapshot != null) {
+            item.putAll(snapshot);
+        }
+        item.remove("job");
+        item.remove("job_id");
+        item.remove("refresh_status");
+        item.remove("refresh_error");
+        item.put("project", name);
+        item.put("name", name);
+        putProjectRoot(item, name, ctx);
+        boolean indexing = isProjectIndexing(name, ctx);
+        item.put("indexing", indexing);
+        item.put("refreshing", indexing);
+        item.put("state", "stale");
+        item.put("fresh", false);
+        item.put("detection", reason);
+        item.put("degraded", true);
+        item.put("degraded_reason", reason);
+        // 降级快照可能源自上一次 fresh 快照，但当前实时状态未知（或正在写入），不能作为负向证据。
+        item.put("negative_claim_safe", false);
+        ReindexJob active = activeJobsByProject.get(name);
+        if (active != null) {
+            item.put("job", active.toMap());
+        }
+        return item;
+    }
+
+    private void putProjectRoot(Map<String, Object> item, String name, ProjectContext ctx) {
+        try {
+            if (ctx.config() != null && ctx.config().getProjectRoot() != null) {
+                item.put("root", ctx.config().getProjectRoot().toString());
+            }
+        } catch (Exception e) {
+            log.debug("读取项目 '{}' 根路径失败: {}", name, e.getMessage());
+        }
     }
 
     private Map<String, Object> callSearchAllProjects(JsonObject args) throws Exception {

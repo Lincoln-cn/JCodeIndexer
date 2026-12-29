@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **索引写入争用期间 `/v1/overview` 仍可能整包 503 超时（#43 后续补丁）**：3.8.2 的索引期降级只检查本进程的 `isProjectIndexing(name, ctx)`（`ctx.indexer().isIndexing()` 或本进程 `activeJobsByProject`）。控制器进程与索引写入不在同一进程/会话（或多个会话共用项目的 `.jindexer`）时不会命中该判断；同时 `overview` 原先逐个项目同步执行 `callIndexStatus`（含 `getDetailedStats`、健康度评估与 git 读取），任一项目在 `DatabaseManager.accessLock` 或 SQLite 写锁上被拖住，后续项目就没有机会执行，直到 3 秒只读硬超时整包返回 `control_timeout`；且 `future.cancel(true)` 打断不了 JDBC/锁等待。现在控制面为 `overview` 使用内部总览预算（默认 `readTimeoutMs - min(250, readTimeoutMs/4)`，即 3000ms → 2750ms；`-Djcodeindex.control.overviewBudgetMs` 可覆盖，0 关闭），**每个项目独立有界等待（剩余时间按剩余项目均分）**：超时或异常的项目单独按内存快照降级（`state:"stale"`、`fresh:false`、`degraded:true`、`degraded_reason:"indexing"|"overview_timeout"`、`detection` 同值、`negative_claim_safe:false`，保留上次成功快照的统计字段如 `symbols`；`indexing` 仍取本进程真实状态），不影响其它项目；没有历史快照时只返回最小降级字段，不伪造 `fresh` 或负向证据。超时任务不再 `cancel(true)`，只放弃结果且不写回 `lastOverviewSnapshots`，失败项也不覆盖旧快照。顶层 `degraded_reason` 在混合原因时返回 `"mixed"` 并附 `degraded_reasons` 数组。只读硬超时的 503 `control_timeout` 响应新增 `retryable:true` 与 `retry_after_ms:500`（其余字段与错误映射不变）。
+
+### Tests
+- 新增 `OverviewBudgetMcpTest`（3 个用例）：单项目在未置位 indexing 标志、只持有同一连接 `accessLock` 的写者存在时，`controlOverview()` 在预算内返回 200 级降级快照（`state=stale`、`negative_claim_safe=false`、保留 `symbols`），锁释放后恢复 `fresh`；多项目时仅慢项目降级、健康项目仍实时 `fresh`；真实 HTTP 控制面下 `GET /v1/overview` 返回 200 降级、`GET /v1/status` 返回 503 `control_timeout` 且 `retryable=true`、`retry_after_ms>0`。相关测试类通过：`OverviewBudgetMcpTest` 3/3、`AutoRefreshMcpTest` 18/18、`IndexControlServerTest` 7/7、`McpControlPlaneTest` 5/5；全量 `mvn -o test`：**781** tests，0 failures / 0 errors / 0 skipped，BUILD SUCCESS（JDK 21）。
+
 ## [3.8.2] - 2026-12-28
 
 ### Fixed
