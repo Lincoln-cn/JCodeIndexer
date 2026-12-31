@@ -399,6 +399,8 @@ class CoreFacadeProfileTest {
         assertFalse(first.has("references"), "brief 模式不应携带底层列表: " + first.keySet());
         JsonObject ev = first.getAsJsonArray("evidence").get(0).getAsJsonObject();
         for (String key : new String[]{"file", "line", "symbol", "kind"}) assertTrue(ev.has(key), "evidence 缺少 " + key + ": " + ev);
+        assertEquals("read " + ev.get("file").getAsString() + ":" + ev.get("line").getAsInt(), ev.get("verify").getAsString(),
+            "每条证据应自带可复核命令: " + ev);
         assertTrue(first.get("next").isJsonObject() && first.getAsJsonObject("next").has("cursor"), first.toString());
         assertTrue(first.get("answer").getAsString().contains("next.cursor"), "还有下一页时 answer 应提示继续: " + first);
 

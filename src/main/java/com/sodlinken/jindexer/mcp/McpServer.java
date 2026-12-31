@@ -7343,6 +7343,16 @@ public class McpServer {
                 if (v != null) ev.put(key, v);
             }
         }
+        // B2（3.9.1）：每条证据自带一条可复核命令，AI 不必再二次 grep/read 才能确认位置；顶层 verify 仍保留。
+        String verifyCommand = null;
+        if (file != null && !file.isBlank()) {
+            verifyCommand = "read " + file + ":" + ev.get("line");
+        } else if (symbol != null && !symbol.isBlank()) {
+            String s = symbol.replaceAll("[\\r\\n\\t]", " ").trim();
+            if (s.length() > 120) s = s.substring(0, 120);
+            if (!s.isEmpty() && !s.contains(" ")) verifyCommand = "git grep -n -F '" + s.replace("'", "'\\''") + "'";
+        }
+        if (verifyCommand != null) ev.put("verify", verifyCommand);
         out.add(ev);
     }
 

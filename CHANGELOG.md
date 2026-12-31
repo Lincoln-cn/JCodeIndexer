@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.9.1] - 2027-01-01
+
+### Added
+- **证据级可复核命令（B2，信任度）**：facade 的 `evidence[]` 每项在既有 `{file,line,symbol,kind,note?}` 之外新增 `verify` 字段——有 `file` 时为 `read <file>:<line>`（与顶层 `verify` 同一格式，`line` 为证据自身的 `line`）；无 `file` 但有 `symbol` 时为 `git grep -n -F '<symbol>'`（符号去换行/截 120 字符、含空格时不生成）；两者皆无则不带该字段。顶层 `verify`（≤2 条：`git grep -n -F '<symbol>'` 与首条证据的 `read <file>:<line>`）保持不变。纯增量字段，不改索引 schema、分页与既有字段语义。
+
+### Tests
+- `CoreFacadeProfileTest.impactBriefEnvelopeAndCursorPaginationHaveNoDuplicatesOrGaps` 增加断言：首条证据的 `verify` 等于 `read <file>:<line>`。相关测试：`CoreFacadeProfileTest` 16/16；全量 `mvn -o test`：**793** tests，0 failures / 0 errors / 0 skipped，BUILD SUCCESS（JDK 21）。
+
 ## [3.9.0] - 2026-12-30
 
 ### Added

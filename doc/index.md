@@ -1,6 +1,6 @@
 # JCodeIndex 文档索引
 
-JCodeIndex（Java Code Indexer）是面向 JVM 项目的本地结构化代码索引与影响分析服务，对 Java/Spring 提供路由、Bean、配置与审计等深度感知，并通过 MCP 暴露给 AI 编程助手。当前版本 3.9.0：`core` 档提供 6 个任务型 facade（含 3.7.0 的传递影响 `paths`、3.8.0 的最小测试选择 `tests`、3.8.1/3.8.2 的补丁与稳定性修复，以及 3.9.0 的配置到行为链路 `jcode_config mode:"chain"`），`full` 档提供 33/35 个底层工具。
+JCodeIndex（Java Code Indexer）是面向 JVM 项目的本地结构化代码索引与影响分析服务，对 Java/Spring 提供路由、Bean、配置与审计等深度感知，并通过 MCP 暴露给 AI 编程助手。当前版本 3.9.1：`core` 档提供 6 个任务型 facade（含 3.7.0 的传递影响 `paths`、3.8.0 的最小测试选择 `tests`、3.8.1/3.8.2 的补丁与稳定性修复，以及 3.9.0 的配置到行为链路 `jcode_config mode:"chain"`），`full` 档提供 33/35 个底层工具。
 
 ## 推荐阅读
 
